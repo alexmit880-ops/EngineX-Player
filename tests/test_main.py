@@ -1508,7 +1508,7 @@ def test_load_calibration_parses_and_defaults():
 
 def test_draw_icon(qapp):
     """Иконки рисуются в прозрачный pixmap и кэшируются."""
-    pixmap = main.draw_icon("play", 24)
+    pixmap = main.draw_icon("play", 24, dpr=1.0)
     assert not pixmap.isNull()
     assert pixmap.size().width() == 24
     image = pixmap.toImage()
@@ -1517,9 +1517,32 @@ def test_draw_icon(qapp):
         1 for y in range(24) for x in range(24) if image.pixelColor(x, y).alpha() > 0
     )
     assert opaque > 20  # треугольник что-то нарисовал
-    assert main.draw_icon("play", 24) is pixmap  # из кэша
-    heart = main.draw_icon("heart_filled", 24, "#ff2d55")
+    assert main.draw_icon("play", 24, dpr=1.0) is pixmap  # из кэша
+    heart = main.draw_icon("heart_filled", 24, "#ff2d55", dpr=1.0)
     assert not heart.isNull() and heart is not pixmap
+
+
+def test_draw_icon_hidpi(qapp):
+    """На масштабе 200% иконка рисуется в увеличенном буфере."""
+    pixmap = main.draw_icon("play", 24, dpr=2.0)
+    assert pixmap.width() == 48
+    assert pixmap.devicePixelRatio() == 2.0
+    assert main.draw_icon("play", 24, dpr=1.0) is not pixmap
+
+
+def test_music_norm_filter_modes():
+    """Нормализация музыки: один выбор из трёх, loudnorm возвращает 48 кГц."""
+    loud = main.music_norm_filter("loudnorm")
+    assert "loudnorm=" in loud and "aresample=48000" in loud
+    assert main.music_norm_filter("dynaudnorm") == "dynaudnorm"
+    assert main.music_norm_filter("off") == ""
+    chain = main.mpv_music_chain("stereo", False, 2, normalize="dynaudnorm")
+    assert "dynaudnorm" in chain and "loudnorm" not in chain
+    chain_off = main.mpv_music_chain("stereo", False, 2, normalize="off")
+    assert "loudnorm" not in chain_off and "dynaudnorm" not in chain_off
+    # нормализация идёт до апмикса 5.1
+    chain_51 = main.mpv_music_chain("stereo", True, 2, normalize="loudnorm")
+    assert chain_51.index("loudnorm") < chain_51.index("surround")
 
 
 def test_mpv_audio_filter_by_profile():

@@ -434,27 +434,44 @@ def safe_name(text: str, limit: int = 120) -> str:
     return cleaned[:limit] or "track"
 
 
-_ICON_CACHE: dict[tuple[str, int, str], QPixmap] = {}
+_ICON_CACHE: dict[tuple, QPixmap] = {}
 
 
-def draw_icon(kind: str, size: int = 20, color: str = "#ffffff") -> QPixmap:
+def _screen_dpr() -> float:
+    """Масштаб экрана Windows (125%, 150%...) для чётких иконок."""
+    app = QApplication.instance()
+    screen = app.primaryScreen() if app is not None else None
+    try:
+        return max(1.0, float(screen.devicePixelRatio())) if screen else 1.0
+    except Exception:
+        return 1.0
+
+
+def draw_icon(
+    kind: str,
+    size: int = 20,
+    color: str = "#ffffff",
+    dpr: Optional[float] = None,
+) -> QPixmap:
     """Векторная монохромная иконка (рисуется QPainter-ом вместо эмодзи)."""
-    key = (kind, size, color)
+    scale = _screen_dpr() if dpr is None else max(1.0, float(dpr))
+    key = (kind, size, color, round(scale, 2))
     cached = _ICON_CACHE.get(key)
     if cached is not None:
         return cached
-    pm = QPixmap(size, size)
+    pm = QPixmap(round(size * scale), round(size * scale))
+    pm.setDevicePixelRatio(scale)
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     col = QColor(color)
     pen = QPen(col)
-    pen.setWidthF(max(1.3, size / 12))
+    pen.setWidthF(max(1.3, size * scale / 12))
     pen.setCapStyle(Qt.PenCapStyle.RoundCap)
     pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
     p.setPen(pen)
     p.setBrush(Qt.BrushStyle.NoBrush)
-    u = float(size)
+    u = float(size) * scale
 
     def pt(x: float, y: float) -> QPointF:
         return QPointF(x * u, y * u)
@@ -1666,6 +1683,19 @@ def _surround_parts(
     return parts
 
 
+def music_norm_filter(mode: str = "loudnorm") -> str:
+    """Нормализация громкости музыки: '' | loudnorm | dynaudnorm.
+
+    loudnorm отдаёт 192 кГц - сразу возвращаем 48 кГц через aresample.
+    dynaudnorm мягче держит громкость в потоке.
+    """
+    if mode == "dynaudnorm":
+        return "dynaudnorm"
+    if mode == "loudnorm":
+        return AUDIO_LOUDNORM + ",aresample=48000"
+    return ""
+
+
 def mpv_music_chain(
     profile: str = "stereo",
     surround: bool = False,
@@ -1673,9 +1703,17 @@ def mpv_music_chain(
     dist_m: Optional[list[float]] = None,
     trim_db: Optional[list[float]] = None,
     center_boost_db: float = 0.0,
+    normalize: str = "loudnorm",
 ) -> str:
-    """Цепочка для музыки из оригинала: EQ, профиль/5.1, громкость, лимитер."""
+    """Цепочка для музыки из оригинала: EQ, нормализация, профиль/5.1, лимитер.
+
+    Нормализация стоит до апмикса: громкость измеряется на стерео-источнике,
+    а не на синтезированных каналах 5.1.
+    """
     parts: list[str] = [AUDIO_EQ]
+    norm = music_norm_filter(normalize)
+    if norm:
+        parts.append(norm)
     if surround:
         parts += _surround_parts(
             source_channels, "auto", dist_m, trim_db, center_boost_db
@@ -1684,7 +1722,6 @@ def mpv_music_chain(
         profile_filter = AUDIO_PROFILE_FILTERS.get(profile, "")
         if profile_filter:
             parts.append(profile_filter)
-    parts.append(AUDIO_LOUDNORM)
     parts.append("alimiter=limit=0.95")
     return "lavfi=[" + ",".join(parts) + "]"
 
@@ -1701,8 +1738,11 @@ def apply_mpv_audio(
     dist, trim, center = load_calibration(settings)
     if music:
         # оригинал без MP3: EQ/громкость/профиль переносим в mpv
+        norm = str(settings.value("music_norm", "loudnorm") or "loudnorm")
         engine.set_audio_filter(
-            mpv_music_chain(profile, surround, source_channels, dist, trim, center)
+            mpv_music_chain(
+                profile, surround, source_channels, dist, trim, center, normalize=norm
+            )
         )
         engine.set_audio_channels("5.1" if surround else "auto")
         return
@@ -2720,6 +2760,8 @@ def download_audio_original(
     found = find_cached_audio(out_dir_p, name)
     if found is not None:
         log_video(f"audio original cached: {found.name}")
+        # не ждём следующего запуска: держим кэш в лимите
+        prune_audio_cache(out_dir_p)
     return str(found) if found is not None else None
 
 
@@ -4288,7 +4330,7 @@ class MpvEngine(QObject):
                 "mpv audio-params "
                 f"format={params.get('format')} "
                 f"channels={params.get('channel-count')} "
-                f"rate={params.get('sample-rate')}"
+                f"rate={params.get('samplerate')}"
             )
         elif request == 12:
             log_video(f"mpv hwdec-current={payload.get('data')}")
@@ -4298,7 +4340,7 @@ class MpvEngine(QObject):
             log_video(
                 "mpv audio-out-params "
                 f"channels={count} format={params.get('format')} "
-                f"rate={params.get('sample-rate')}"
+                f"rate={params.get('samplerate')}"
             )
             if self._requested_channels == "5.1" and count not in (0, 6):
                 log_video(f"mpv 5.1 недоступно: устройство выдаёт {count} каналов")
@@ -4651,6 +4693,7 @@ class LyricsScreen(QWidget):
             _button.setText("")
             _button.setIcon(QIcon(draw_icon(_kind, 15)))
             style_round_button(_button, 30)
+        self.btn_vplay.setToolTip("Играть / пауза")
         vc.addWidget(self.btn_vplay)
         vc.addWidget(self.btn_vstop)
         vc.addWidget(self.btn_vmute)
@@ -6081,14 +6124,15 @@ class MusicWidget(QMainWindow):
         head.addWidget(self.btn_settings)
         head.addWidget(self.btn_hide)
         head.addWidget(self.btn_close)
-        for _button, _kind in (
-            (self.btn_settings, "gear"),
-            (self.btn_hide, "minus"),
-            (self.btn_close, "close"),
+        for _button, _kind, _tip in (
+            (self.btn_settings, "gear", "Настройки"),
+            (self.btn_hide, "minus", "Свернуть в трей"),
+            (self.btn_close, "close", "Закрыть"),
         ):
             _button.setText("")
             _button.setIcon(QIcon(draw_icon(_kind, 13)))
             _button.setIconSize(QSize(13, 13))
+            _button.setToolTip(_tip)
         lay.addLayout(head)
 
         # поиск
@@ -6270,6 +6314,13 @@ class MusicWidget(QMainWindow):
             else:
                 style_round_button(_button, _diameter)
         self.btn_play.setIcon(QIcon(draw_icon("play", 26, "#111111")))
+        for _button, _tip in (
+            (self.btn_prev, "Предыдущий трек"),
+            (self.btn_play, "Играть / пауза"),
+            (self.btn_next, "Следующий трек"),
+            (self.btn_like, "Нравится"),
+        ):
+            _button.setToolTip(_tip)
         self.btn_prev.clicked.connect(self._prev)
         self.btn_play.clicked.connect(self._toggle_play)
         self.btn_next.clicked.connect(self._next)
@@ -8101,6 +8152,19 @@ class MusicWidget(QMainWindow):
             )
         calibration = audio.addAction("Калибровка 5.1…")
         calibration.triggered.connect(self._show_calibration)
+        norm_menu = audio.addMenu("Нормализация музыки")
+        current_norm = str(self.settings.value("music_norm", "loudnorm") or "loudnorm")
+        for key, label in (
+            ("loudnorm", "loudnorm (как было)"),
+            ("dynaudnorm", "dynaudnorm (мягче)"),
+            ("off", "выкл"),
+        ):
+            action = norm_menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(current_norm == key)
+            action.triggered.connect(
+                lambda _checked=False, k=key: self._set_music_norm(k)
+            )
         mpv_audio = audio.addAction("Музыка через mpv (без pygame) — после перезапуска")
         mpv_audio.setCheckable(True)
         mpv_audio.setChecked(
@@ -8150,6 +8214,16 @@ class MusicWidget(QMainWindow):
             dialog.save()
             self._refresh_mpv_audio()
             self.lbl_status.setText("Звук: калибровка 5.1 применена")
+
+    def _set_music_norm(self, mode: str) -> None:
+        self.settings.setValue("music_norm", mode)
+        self._refresh_mpv_audio()
+        labels = {
+            "loudnorm": "loudnorm",
+            "dynaudnorm": "dynaudnorm",
+            "off": "выключена",
+        }
+        self.lbl_status.setText(f"Нормализация музыки: {labels.get(mode, mode)}")
 
     def _set_upmix_mode(self, mode: str) -> None:
         self.settings.setValue("upmix_mode", mode)
