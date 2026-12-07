@@ -1337,6 +1337,81 @@ def test_rank_video_candidates_prefers_official_clip():
     assert ranked and ranked[0][1] == "official1"
 
 
+def test_mpv_music_chain_preserves_sound():
+    """Музыка из оригинала: EQ и нормализация перенесены в mpv."""
+    chain = main.mpv_music_chain("cinema", False, 2)
+    assert chain.startswith("lavfi=[")
+    assert "equalizer=" in chain
+    assert "loudnorm=" in chain
+    assert "stereowiden" in chain
+    assert "alimiter" in chain
+    assert "surround" not in chain
+
+
+def test_mpv_music_chain_surround():
+    """В 5.1 профиль не смешивается, апмикс есть только у стерео-источника."""
+    chain = main.mpv_music_chain("cinema", True, 2)
+    assert "surround" in chain
+    assert "stereowiden" not in chain
+    assert "aformat=channel_layouts=5.1" in chain
+    assert "loudnorm=" in chain
+    assert "surround" not in main.mpv_music_chain("cinema", True, 6)
+
+
+def test_download_audio_original_keeps_format(tmp_path, monkeypatch):
+    """Оригинал качается без постпроцессоров и переиспользуется из кэша."""
+    calls = []
+
+    class FakeYDL:
+        def __init__(self, opts):
+            calls.append(opts)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def download(self, urls):
+            (tmp_path / "orig1.webm").write_bytes(b"x")
+
+    monkeypatch.setattr(main, "_HAS_YTDLP", True)
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", FakeYDL)
+    monkeypatch.setattr(main, "_find_ffmpeg", lambda: None)
+
+    path = main.download_audio_original("orig1", str(tmp_path))
+    assert path is not None and path.endswith(".webm")
+    assert calls[0]["format"].startswith("bestaudio[acodec=opus]")
+    assert "postprocessors" not in calls[0]
+
+    calls.clear()
+    assert main.download_audio_original("orig1", str(tmp_path)) == path
+    assert calls == []  # из кэша, без повторного скачивания
+
+
+def test_find_cached_audio(tmp_path):
+    """Кэш ищет файл по id и не берёт пустые/чужие файлы."""
+    (tmp_path / "abc.mp3").write_bytes(b"")
+    assert main.find_cached_audio(tmp_path, "abc") is None
+    (tmp_path / "abc.webm").write_bytes(b"x")
+    (tmp_path / "abc.txt").write_bytes(b"x")
+    found = main.find_cached_audio(tmp_path, "abc")
+    assert found is not None and found.name == "abc.webm"
+
+
+def test_prune_audio_cache_alias(tmp_path):
+    """Для звукового кэша работает тот же механизм вытеснения."""
+    old = tmp_path / "old.opus"
+    old.write_bytes(b"a" * 100)
+    new = tmp_path / "new.opus"
+    new.write_bytes(b"b" * 100)
+    import os as _os
+
+    _os.utime(old, (1, 1))
+    assert main.prune_audio_cache(tmp_path, max_bytes=150) == 1
+    assert new.exists() and not old.exists()
+
+
 def test_pick_stream_formats():
     """Для потока берутся H.264-видео и лучшее аудио, с учётом лимита высоты."""
     formats = [

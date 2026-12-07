@@ -120,6 +120,8 @@ ENVELOPE_WINDOW = 0.05  # окно анализа (50 мс)
 VIDEO_MAX_HEIGHT = 1080
 VIDEO_QUALITY_LEVELS = ("auto", "360p", "480p", "720p", "1080p", "Максимум")
 VIDEO_OUTPUT_EXTS = (".playable.mp4", ".mp4", ".mkv", ".webm", ".mov")
+AUDIO_CACHE_EXTS = (".opus", ".webm", ".m4a", ".mp3", ".ogg", ".aac", ".flac", ".wav")
+AUDIO_CACHE_BYTES = 2_000_000_000  # 2 ГБ на оригиналы звука
 # мягкая «кинотеатральная» кривая: чуть больше низа, чище середина, воздух сверху
 AUDIO_EQ = (
     "equalizer=f=60:t=q:w=1:g=2,"
@@ -1392,6 +1394,21 @@ def mpv_audio_chain(
     """
     if not surround:
         return profile_filter
+    parts = _surround_parts(
+        source_channels, upmix_mode, dist_m, trim_db, center_boost_db
+    )
+    parts.append(f"alimiter=limit={limiter}")
+    return "lavfi=[" + ",".join(parts) + "]"
+
+
+def _surround_parts(
+    source_channels: int,
+    upmix_mode: str = "auto",
+    dist_m: Optional[list[float]] = None,
+    trim_db: Optional[list[float]] = None,
+    center_boost_db: float = 0.0,
+) -> list[str]:
+    """Апмикс при стерео-источнике, layout 5.1, уровни и задержки."""
     parts: list[str] = []
     channels = int(source_channels)
     if upmix_mode != "off" and (
@@ -1415,19 +1432,50 @@ def mpv_audio_chain(
         delays = [round((max(dist) - d) / 343.0 * 1000) for d in dist]
         if any(ms > 0 for ms in delays):
             parts.append("adelay=" + "|".join(str(ms) for ms in delays))
-    parts.append(f"alimiter=limit={limiter}")
+    return parts
+
+
+def mpv_music_chain(
+    profile: str = "stereo",
+    surround: bool = False,
+    source_channels: int = 0,
+    dist_m: Optional[list[float]] = None,
+    trim_db: Optional[list[float]] = None,
+    center_boost_db: float = 0.0,
+) -> str:
+    """Цепочка для музыки из оригинала: EQ, профиль/5.1, громкость, лимитер."""
+    parts: list[str] = [AUDIO_EQ]
+    if surround:
+        parts += _surround_parts(
+            source_channels, "auto", dist_m, trim_db, center_boost_db
+        )
+    else:
+        profile_filter = AUDIO_PROFILE_FILTERS.get(profile, "")
+        if profile_filter:
+            parts.append(profile_filter)
+    parts.append(AUDIO_LOUDNORM)
+    parts.append("alimiter=limit=0.95")
     return "lavfi=[" + ",".join(parts) + "]"
 
 
-def apply_mpv_audio(engine, settings, source_channels: int) -> None:
+def apply_mpv_audio(
+    engine, settings, source_channels: int, music: bool = False
+) -> None:
     """Применяет профиль/5.1/калибровку/DRC к mpv-движку (видео или музыке)."""
     profile = str(settings.value("audio_profile", "stereo") or "stereo")
     surround = str(settings.value("mpv_51", "false")).lower() == "true"
     drc = str(settings.value("ac3_drc", "movie") or "movie")
     drc_scale = {"off": 0.0, "movie": 0.5, "night": 1.0}.get(drc, 0.5)
     engine.set_property("ad-lavc-o", f"drc_scale={drc_scale}")
+    dist, trim, center = load_calibration(settings)
+    if music:
+        # оригинал без MP3: EQ/громкость/профиль переносим в mpv
+        engine.set_audio_filter(
+            mpv_music_chain(profile, surround, source_channels, dist, trim, center)
+        )
+        engine.set_audio_channels("5.1" if surround else "auto")
+        return
     if surround:
-        dist, trim, center = load_calibration(settings)
         upmix = str(settings.value("upmix_mode", "auto") or "auto")
         engine.set_audio_filter(
             mpv_audio_chain(
@@ -2392,6 +2440,58 @@ def download_audio(
     return None
 
 
+def find_cached_audio(folder: Path, name: str) -> Optional[Path]:
+    """Ищет уже скачанный оригинал трека в кэше."""
+    for candidate in folder.glob(f"{name}.*"):
+        if (
+            candidate.suffix.lower() in AUDIO_CACHE_EXTS
+            and candidate.stat().st_size > 0
+        ):
+            return candidate
+    return None
+
+
+def download_audio_original(
+    video_id: str,
+    out_dir: str,
+    source_url: Optional[str] = None,
+) -> Optional[str]:
+    """Скачивает bestaudio как есть (Opus/m4a), без перекодирования в MP3."""
+    local = Path(source_url) if source_url else None
+    if local is not None and local.exists() and local.is_file():
+        return str(local)  # mpv играет локальный файл в любом формате
+    if not _HAS_YTDLP:
+        raise RuntimeError("yt-dlp не установлен")
+    out_dir_p = Path(out_dir)
+    out_dir_p.mkdir(parents=True, exist_ok=True)
+    name = safe_name(video_id)
+    cached = find_cached_audio(out_dir_p, name)
+    if cached is not None:
+        return str(cached)
+    for leftover in out_dir_p.glob(f"{name}.*.part"):
+        with contextlib.suppress(OSError):
+            leftover.unlink()
+    opts = {
+        # Opus родной для 48 кГц и хорошо склеивается без паузы
+        "format": "bestaudio[acodec=opus]/bestaudio/best",
+        "outtmpl": str(out_dir_p / f"{name}.%(ext)s"),
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "noplaylist": True,
+    }
+    ffmpeg = _find_ffmpeg()
+    if ffmpeg:
+        opts["ffmpeg_location"] = ffmpeg
+    target = source_url or f"https://music.youtube.com/watch?v={video_id}"
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        ydl.download([target])
+    found = find_cached_audio(out_dir_p, name)
+    if found is not None:
+        log_video(f"audio original cached: {found.name}")
+    return str(found) if found is not None else None
+
+
 def decode_pcm(path: str, sample_rate: int = ENVELOPE_RATE) -> bytes:
     """Декодирует аудиофайл в моно PCM s16le (для анализа громкости)."""
     ffmpeg = shutil.which("ffmpeg")
@@ -2432,20 +2532,32 @@ class DownloadWorker(QThread):
 
     finished = pyqtSignal(object)  # (video_id: str, path: str|None, error: str|None)
 
-    def __init__(self, song: Song, out_dir: str, profile: str = "cinema") -> None:
+    def __init__(
+        self,
+        song: Song,
+        out_dir: str,
+        profile: str = "cinema",
+        original: bool = False,
+    ) -> None:
         super().__init__()
         self.song = song
         self.out_dir = out_dir
         self.profile = profile
+        self.original = original
 
     def run(self) -> None:
         try:
-            path = download_audio(
-                self.song.video_id,
-                self.out_dir,
-                self.song.source_url,
-                profile=self.profile,
-            )
+            if self.original:
+                path = download_audio_original(
+                    self.song.video_id, self.out_dir, self.song.source_url
+                )
+            else:
+                path = download_audio(
+                    self.song.video_id,
+                    self.out_dir,
+                    self.song.source_url,
+                    profile=self.profile,
+                )
             self.finished.emit((self.song.video_id, path, None))
         except Exception as exc:  # pragma: no cover
             self.finished.emit((self.song.video_id, None, str(exc)))
@@ -3000,6 +3112,7 @@ class MpvAudioPlayer(QObject):
             self._engine,
             QSettings("SubQ", "YouTubeMusicWidget"),
             self._engine.audio_source_channels(),
+            music=True,
         )
 
     # ----- API как у AudioPlayer -----
@@ -6685,7 +6798,10 @@ class MusicWidget(QMainWindow):
             self.lbl_status.setText("pygame не установлен — откройте в браузере")
             return
         self._download_worker = DownloadWorker(
-            song, self._audio_dir, profile=self._audio_profile
+            song,
+            str(_audio_cache_dir()) if self._mpv_audio else self._audio_dir,
+            profile=self._audio_profile,
+            original=self._mpv_audio,
         )
         self._download_worker.finished.connect(self._on_download_done)
         self._track_worker(self._download_worker)
@@ -6938,7 +7054,10 @@ class MusicWidget(QMainWindow):
             return
         self.lbl_status.setText("Готовлю следующий трек…")
         self._prefetch_worker = DownloadWorker(
-            candidate, self._audio_dir, profile=self._audio_profile
+            candidate,
+            str(_audio_cache_dir()) if self._mpv_audio else self._audio_dir,
+            profile=self._audio_profile,
+            original=self._mpv_audio,
         )
         gen = self._prefetch_gen
         self._prefetch_worker.finished.connect(
@@ -7921,6 +8040,15 @@ def _focus_existing_window() -> bool:
     return True
 
 
+def _audio_cache_dir() -> Path:
+    """Постоянный кэш оригиналов звука (Opus/m4a, без перекодирования)."""
+    folder = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / (
+        "SubQ/YouTubeMusicWidget/audio_cache"
+    )
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
 def _video_cache_dir() -> Path:
     """Постоянный кэш скачанных видео (переживает перезапуск)."""
     folder = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / (
@@ -7930,8 +8058,8 @@ def _video_cache_dir() -> Path:
     return folder
 
 
-def prune_video_cache(folder: Path, max_bytes: int = 2_000_000_000) -> int:
-    """Удаляет самые старые видео, пока кэш не влезет в лимит."""
+def prune_cache(folder: Path, max_bytes: int) -> int:
+    """Удаляет самые старые файлы кэша, пока он не влезет в лимит."""
     files = sorted(
         (f for f in folder.glob("*") if f.is_file()),
         key=lambda f: f.stat().st_mtime,
@@ -7947,6 +8075,14 @@ def prune_video_cache(folder: Path, max_bytes: int = 2_000_000_000) -> int:
             total -= size
             removed += 1
     return removed
+
+
+def prune_video_cache(folder: Path, max_bytes: int = 2_000_000_000) -> int:
+    return prune_cache(folder, max_bytes)
+
+
+def prune_audio_cache(folder: Path, max_bytes: int = AUDIO_CACHE_BYTES) -> int:
+    return prune_cache(folder, max_bytes)
 
 
 def _clean_old_temp_dirs(max_age_hours: int = 24) -> None:
@@ -7982,6 +8118,7 @@ def main() -> None:
 
     _clean_old_temp_dirs()
     prune_video_cache(_video_cache_dir())
+    prune_audio_cache(_audio_cache_dir())
 
     server = QLocalServer()
     if not server.listen(SINGLE_INSTANCE_KEY):
