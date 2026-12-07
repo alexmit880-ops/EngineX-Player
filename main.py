@@ -1980,6 +1980,60 @@ def search_real_video_ids(
     ][:5]
 
 
+def pick_stream_formats(
+    formats: list[dict], max_height: int = 0
+) -> Optional[tuple[str, str]]:
+    """Выбирает отдельные видео- и аудиопотоки (для мгновенного старта в mpv)."""
+    videos = [
+        f
+        for f in formats
+        if f.get("url") and f.get("vcodec") not in (None, "none") and f.get("height")
+    ]
+    audios = [
+        f
+        for f in formats
+        if f.get("url")
+        and f.get("acodec") not in (None, "none")
+        and f.get("vcodec") in (None, "none")
+    ]
+    if not videos or not audios:
+        return None
+    if max_height and max_height > 0:
+        limited = [f for f in videos if int(f["height"]) <= max_height]
+        if limited:
+            videos = limited
+    video = max(
+        videos,
+        key=lambda f: (
+            str(f.get("vcodec") or "").startswith("avc1"),
+            int(f.get("height") or 0),
+        ),
+    )
+    audio = max(audios, key=lambda f: float(f.get("abr") or 0))
+    return str(video["url"]), str(audio["url"])
+
+
+def resolve_stream_urls(
+    video_id: str, max_height: int = 0
+) -> tuple[str, str, list[str]]:
+    """Прямые URL видео и звука для мгновенного старта в mpv."""
+    if not _HAS_YTDLP:
+        raise RuntimeError("yt-dlp не установлен")
+    opts = {"quiet": True, "no_warnings": True, "noplaylist": True}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(
+            f"https://music.youtube.com/watch?v={video_id}", download=False
+        )
+    picked = pick_stream_formats(list((info or {}).get("formats") or []), max_height)
+    if picked is None:
+        raise RuntimeError("нет отдельных видео/аудио потоков")
+    headers = [
+        f"{key}: {value}"
+        for key, value in ((info or {}).get("http_headers") or {}).items()
+    ]
+    return picked[0], picked[1], headers
+
+
 def download_video(
     video_id: str,
     out_dir: str,
@@ -2389,6 +2443,26 @@ class PlaylistTracksWorker(QThread):
             )
         except Exception as exc:
             self.finished.emit((self.playlist_id, exc))
+
+
+class StreamResolveWorker(QThread):
+    """Получает прямые URL потоков, чтобы mpv начал играть сразу."""
+
+    finished = pyqtSignal(object)  # (video_id, video_url, audio_url, headers, error)
+
+    def __init__(self, video_id: str, max_height: int = 0) -> None:
+        super().__init__()
+        self.video_id = video_id
+        self.max_height = max_height
+
+    def run(self) -> None:
+        try:
+            video_url, audio_url, headers = resolve_stream_urls(
+                self.video_id, self.max_height
+            )
+            self.finished.emit((self.video_id, video_url, audio_url, headers, None))
+        except Exception as exc:
+            self.finished.emit((self.video_id, None, None, [], str(exc)))
 
 
 class VideoDownloadWorker(QThread):
@@ -3423,9 +3497,11 @@ class MpvEngine(QObject):
             payload["request_id"] = request_id
         self._socket.write(json.dumps(payload).encode("utf-8") + b"\n")
 
-    def load(self, source: str, audio_source: str = "", headers: str = "") -> None:
+    def load(
+        self, source: str, audio_source: str = "", headers: Optional[list] = None
+    ) -> None:
         if headers:
-            self._send(["set_property", "http-header-fields", headers])
+            self._send(["set_property", "http-header-fields", list(headers)])
         command = ["loadfile", source, "replace"]
         self._send(command)
         if audio_source:
@@ -4147,8 +4223,14 @@ class LyricsScreen(QWidget):
         self._mpv.finished.connect(self.video_finished.emit)
         self._mpv.failed.connect(self._on_mpv_failed)
 
-    def _play_mpv(self, path: str) -> bool:
-        log_video(f"play_video(mpv) path={path}")
+    def play_stream(self, video_url: str, audio_url: str, headers: list) -> None:
+        """Мгновенный старт: mpv играет прямые потоки, пока ничего не скачано."""
+        self._play_mpv(video_url, audio_url, headers)
+
+    def _play_mpv(
+        self, path: str, audio_source: str = "", headers: Optional[list] = None
+    ) -> bool:
+        log_video(f"play_video(mpv) path={path[:120]}")
         if self._player is not None:
             self._player.stop()
         self._ensure_mpv()
@@ -4164,7 +4246,7 @@ class LyricsScreen(QWidget):
         self._mpv.set_volume(self.slider_vol.value())
         if self._speed != 1.0:
             self._mpv.set_speed(self._speed)
-        self._mpv.load(path)
+        self._mpv.load(path, audio_source, headers)
         self.video.show()
         self.video.raise_()
         self._layout_video_overlays()
@@ -4909,6 +4991,9 @@ class MusicWidget(QMainWindow):
         self._video_enabled = (
             str(self.settings.value("video_enabled", "false")).lower() == "true"
         )
+        self._stream_video = (
+            str(self.settings.value("stream_video", "true")).lower() == "true"
+        )
         self._video_quality = str(
             self.settings.value("video_quality", "auto") or "auto"
         )
@@ -4926,6 +5011,7 @@ class MusicWidget(QMainWindow):
         self.player.audio_profile = self._audio_profile
         self._video_active = False
         self._video_worker: Optional[VideoDownloadWorker] = None
+        self._stream_worker: Optional[StreamResolveWorker] = None
         self._local_video_worker: Optional[VideoPrepareWorker] = None
         self._video_pending_id: Optional[str] = None
         self._audio_dir = str(Path(self._temp_dir) / "audio")
@@ -6313,7 +6399,7 @@ class MusicWidget(QMainWindow):
             and self._lyrics_screen.isVisible()
         )
 
-    def _start_video_download(self, song: Song) -> None:
+    def _start_video_download(self, song: Song, allow_stream: bool = True) -> None:
         if not self._video_enabled:
             return
         # не запускаем второй параллельный download того же трека
@@ -6324,6 +6410,16 @@ class MusicWidget(QMainWindow):
         ):
             return
         self._video_pending_id = song.video_id
+        if allow_stream and self._stream_video and _find_mpv():
+            self.lbl_status.setText("Запускаю видео-поток…")
+            self.btn_play.setText("⏸")
+            if self._lyrics_screen is not None:
+                self._lyrics_screen.begin_video_load()
+            max_height, _auto = self._video_quality_params()
+            self._stream_worker = StreamResolveWorker(song.video_id, max_height)
+            self._stream_worker.finished.connect(self._on_stream_resolved)
+            self._stream_worker.start()
+            return
         self.lbl_status.setText(f"Выбираю качество видео ({self._video_quality})…")
         self.btn_play.setText("⏸")
         if self._lyrics_screen is not None:
@@ -6430,6 +6526,21 @@ class MusicWidget(QMainWindow):
         self.lbl_status.setText(text)
         if self._lyrics_screen is not None:
             self._lyrics_screen.set_video_status(text)
+
+    def _on_stream_resolved(self, result) -> None:
+        video_id, video_url, audio_url, headers, error = result
+        if not self.current_song or self.current_song.video_id != video_id:
+            return
+        if error or not video_url:
+            log_video(f"stream resolve failed: {error}")
+            self._start_video_download(self.current_song, allow_stream=False)
+            return
+        self.player.stop()
+        self._video_active = True
+        self._radio_waiting = False
+        if self._lyrics_screen is not None:
+            self._lyrics_screen.play_stream(video_url, audio_url, headers)
+        self.lbl_status.setText("Видео-поток 🎬")
 
     def _on_video_downloaded(self, result) -> None:
         video_id, path, error, height, clip_id = result
@@ -6801,6 +6912,11 @@ class MusicWidget(QMainWindow):
             str(self.settings.value("mpv_51", "false")).lower() == "true"
         )
         surround.triggered.connect(self._toggle_mpv_51)
+        video_menu = menu.addMenu("Видео")
+        stream = video_menu.addAction("Смотреть сразу (поток)")
+        stream.setCheckable(True)
+        stream.setChecked(self._stream_video)
+        stream.toggled.connect(self._set_stream_video)
         menu.addSeparator()
         about = menu.addAction("О виджете…")
         about.triggered.connect(self._show_settings)
@@ -6816,6 +6932,13 @@ class MusicWidget(QMainWindow):
             self._lyrics_screen._apply_mpv_audio()
         labels = {"stereo": "Стерео", "cinema": "Кино", "headphones": "Наушники"}
         self.lbl_status.setText(f"Звук: {labels[profile]}")
+
+    def _set_stream_video(self, enabled: bool) -> None:
+        self._stream_video = enabled
+        self.settings.setValue("stream_video", "true" if enabled else "false")
+        self.lbl_status.setText(
+            "Видео: поток" if enabled else "Видео: с загрузкой и кэшем"
+        )
 
     def _toggle_mpv_51(self, checked: bool) -> None:
         self.settings.setValue("mpv_51", "true" if checked else "false")

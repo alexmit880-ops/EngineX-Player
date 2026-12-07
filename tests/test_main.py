@@ -1337,6 +1337,22 @@ def test_rank_video_candidates_prefers_official_clip():
     assert ranked and ranked[0][1] == "official1"
 
 
+def test_pick_stream_formats():
+    """Для потока берутся H.264-видео и лучшее аудио, с учётом лимита высоты."""
+    formats = [
+        {"url": "v360", "vcodec": "avc1", "acodec": "none", "height": 360},
+        {"url": "v720", "vcodec": "vp9", "acodec": "none", "height": 720},
+        {"url": "v1080", "vcodec": "avc1", "acodec": "none", "height": 1080},
+        {"url": "a1", "vcodec": "none", "acodec": "opus", "abr": 130},
+        {"url": "a2", "vcodec": "none", "acodec": "mp4a", "abr": 128},
+    ]
+    assert main.pick_stream_formats(formats, 0) == ("v1080", "a1")
+    assert main.pick_stream_formats(formats, 720) == ("v360", "a1")
+    assert main.pick_stream_formats(formats, 360) == ("v360", "a1")
+    assert main.pick_stream_formats([], 0) is None
+    assert main.pick_stream_formats(formats[:3], 0) is None  # нет аудио
+
+
 def test_mpv_audio_filter_by_profile():
     """Профили звука переходят в фильтры mpv."""
     assert main.mpv_audio_filter("cinema") == "stereowiden"
