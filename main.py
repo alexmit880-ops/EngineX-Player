@@ -2917,6 +2917,11 @@ class MpvAudioPlayer(QObject):
         self._current_file: Optional[str] = None
         # 100 = полная шкала, как у pygame (1.0), чтобы громкость не прыгала
         self._volume = 100
+        self._retries = 0
+        self._retry_url = ""
+        self._retry_timer = QTimer(self)
+        self._retry_timer.setSingleShot(True)
+        self._retry_timer.timeout.connect(self._retry_stream)
 
     def available(self) -> bool:
         return _find_mpv() is not None
@@ -2940,6 +2945,7 @@ class MpvAudioPlayer(QObject):
     def _on_loaded(self) -> None:
         self._playing = True
         self._paused = False
+        self._retries = 0
 
     def _on_finished(self) -> None:
         self._playing = False
@@ -2947,6 +2953,21 @@ class MpvAudioPlayer(QObject):
     def _on_failed(self, message: str) -> None:
         log_video(f"mpv audio failed: {message}")
         self._playing = False
+        url = self._current_file or ""
+        if url.startswith(("http://", "https://")) and self._retries < 5:
+            # радио/поток: переподключаемся с нарастающей паузой
+            self._retries += 1
+            self._retry_url = url
+            delay = min(5000, 1500 * self._retries)
+            log_video(f"audio stream retry {self._retries}/5 in {delay} ms")
+            self._retry_timer.start(delay)
+
+    def _retry_stream(self) -> None:
+        url = self._retry_url
+        if not url or self._current_file != url or self._playing:
+            return
+        log_video(f"audio stream reconnect {url[:80]}")
+        self.play_stream(url)
 
     def _on_channels(self, _channels: int) -> None:
         self.apply_audio_settings()
@@ -3003,6 +3024,8 @@ class MpvAudioPlayer(QObject):
         self._paused = not playing
 
     def stop(self) -> None:
+        self._retry_timer.stop()
+        self._retry_url = ""
         if self._engine is not None:
             self._engine.stop_media()
         self._playing = False
@@ -3871,6 +3894,8 @@ class MpvEngine(QObject):
                 f"channels={params.get('channel-count')} "
                 f"rate={params.get('sample-rate')}"
             )
+        elif request == 12:
+            log_video(f"mpv hwdec-current={payload.get('data')}")
         elif request == 11 and isinstance(payload.get("data"), dict):
             params = payload["data"]
             count = int(params.get("channel-count") or 0)
@@ -3889,12 +3914,18 @@ class MpvEngine(QObject):
         elif request == 8 and isinstance(payload.get("data"), list):
             channels = 0
             for track in payload["data"]:
-                if track.get("type") == "audio" and track.get("selected", True):
+                kind = track.get("type")
+                if kind in ("audio", "sub"):
+                    log_video(
+                        f"mpv track {kind} id={track.get('id')} "
+                        f"selected={track.get('selected')} "
+                        f"lang={track.get('lang')} title={track.get('title')} "
+                        f"external={track.get('external-filename')}"
+                    )
+                if kind == "audio" and track.get("selected", True):
                     channels = int(
                         track.get("demux-channel-count") or track.get("channels") or 0
                     )
-                    log_video(f"mpv audio track: {track}")
-                    break
             self._source_channels = channels
             log_video(f"mpv source audio channels={channels}")
             self.audio_params_changed.emit(channels)
@@ -3913,6 +3944,7 @@ class MpvEngine(QObject):
             self._send(["get_property", "video-params"], request_id=6)
             self._send(["get_property", "audio-params"], request_id=7)
             self._send(["get_property", "track-list"], request_id=8)
+            self._send(["get_property", "hwdec-current"], request_id=12)
             self.loaded.emit()
         elif event == "end-file":
             reason = payload.get("reason") or ""
@@ -3945,6 +3977,7 @@ class LyricsScreen(QWidget):
     video_finished = pyqtSignal()
     video_failed = pyqtSignal()
     local_video_requested = pyqtSignal(str)
+    stream_retry = pyqtSignal(int)  # позиция, с которой продолжить
     quality_changed = pyqtSignal(str)
     text_toggled = pyqtSignal(bool)
     autoplay_changed = pyqtSignal(bool)
@@ -3962,6 +3995,9 @@ class LyricsScreen(QWidget):
         self._video_active = False
         self._video_loading = False
         self._text_enabled = True
+        self._stream_source = False
+        self._stream_retries = 0
+        self._pending_seek_ms = 0
         self._player = None
         self._audio_out = None
         self._mpv: Optional[MpvEngine] = None
@@ -4573,6 +4609,9 @@ class LyricsScreen(QWidget):
         self, path: str, audio_source: str = "", headers: Optional[list] = None
     ) -> bool:
         log_video(f"play_video(mpv) path={path[:120]}")
+        self._stream_source = bool(audio_source) or path.startswith(
+            ("http://", "https://")
+        )
         if self._player is not None:
             self._player.stop()
         self._ensure_mpv()
@@ -4620,6 +4659,11 @@ class LyricsScreen(QWidget):
     def _on_mpv_loaded(self) -> None:
         self._video_active = True
         self._video_loading = False
+        self._stream_retries = 0
+        if self._pending_seek_ms and self._mpv is not None:
+            # продолжаем с той же секунды после переподключения
+            self._mpv.seek(self._pending_seek_ms / 1000.0)
+            self._pending_seek_ms = 0
         self.video.show()
         self._layout_video_overlays()
         self.lbl_cover.hide()
@@ -4631,6 +4675,13 @@ class LyricsScreen(QWidget):
 
     def _on_mpv_failed(self, message: str) -> None:
         log_video(f"mpv failed: {message}")
+        if self._stream_source and self._stream_retries < 3:
+            self._stream_retries += 1
+            position = self._mpv.position_ms() if self._mpv is not None else 0
+            log_video(f"video stream retry {self._stream_retries}/3 at {position} ms")
+            self.set_video_status(f"Переподключаю поток ({self._stream_retries}/3)…")
+            self.stream_retry.emit(position)
+            return
         self.set_video_status("mpv: видео не открылось")
         self.stop_video()
         self.video_failed.emit()
@@ -5532,6 +5583,7 @@ class MusicWidget(QMainWindow):
         self._video_active = False
         self._video_worker: Optional[VideoDownloadWorker] = None
         self._stream_worker: Optional[StreamResolveWorker] = None
+        self._resume_position_ms = 0
         self._local_video_worker: Optional[VideoPrepareWorker] = None
         self._video_pending_id: Optional[str] = None
         self._audio_dir = str(Path(self._temp_dir) / "audio")
@@ -5678,6 +5730,7 @@ class MusicWidget(QMainWindow):
         self._lyrics_screen.video_finished.connect(self._on_video_finished)
         self._lyrics_screen.video_failed.connect(self._on_video_failed)
         self._lyrics_screen.local_video_requested.connect(self._prepare_local_video)
+        self._lyrics_screen.stream_retry.connect(self._on_video_stream_retry)
         self._lyrics_screen.quality_changed.connect(self._on_quality_changed)
         self._lyrics_screen.text_toggled.connect(self._on_text_toggled)
         self._lyrics_screen.cmb_quality.blockSignals(True)
@@ -7057,6 +7110,13 @@ class MusicWidget(QMainWindow):
         if self._lyrics_screen is not None:
             self._lyrics_screen.set_video_status(text)
 
+    def _on_video_stream_retry(self, position_ms: int) -> None:
+        """Поток оборвался: заново получаем URL и продолжаем с той же секунды."""
+        if not self.current_song:
+            return
+        self._resume_position_ms = max(0, int(position_ms))
+        self._start_video_download(self.current_song, allow_stream=True)
+
     def _on_stream_resolved(self, result) -> None:
         video_id, video_url, audio_url, headers, error = result
         if not self.current_song or self.current_song.video_id != video_id:
@@ -7070,6 +7130,9 @@ class MusicWidget(QMainWindow):
         self._radio_waiting = False
         if self._lyrics_screen is not None:
             self._lyrics_screen.play_stream(video_url, audio_url, headers)
+            if self._resume_position_ms:
+                self._lyrics_screen._pending_seek_ms = self._resume_position_ms
+                self._resume_position_ms = 0
         self.lbl_status.setText("Видео-поток 🎬")
 
     def _on_video_downloaded(self, result) -> None:
