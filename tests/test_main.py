@@ -1362,6 +1362,15 @@ def test_mpv_audio_chain_stereo_upmix():
     assert "alimiter" in chain
 
 
+def test_mpv_audio_chain_upmix_modes():
+    """Режимы апмикса: авто - только стерео, всегда - и при неизвестных каналах."""
+    assert "surround" in main.mpv_audio_chain(True, 2, upmix_mode="auto")
+    assert "surround" not in main.mpv_audio_chain(True, 2, upmix_mode="off")
+    assert "surround" in main.mpv_audio_chain(True, 0, upmix_mode="always")
+    assert "surround" not in main.mpv_audio_chain(True, 0, upmix_mode="auto")
+    assert "surround" not in main.mpv_audio_chain(True, 6, upmix_mode="always")
+
+
 def test_mpv_audio_chain_true_51_no_upmix():
     """Настоящий 5.1 не апмиксуется."""
     chain = main.mpv_audio_chain(True, 6)

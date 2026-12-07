@@ -1382,6 +1382,7 @@ def mpv_audio_chain(
     trim_db: Optional[list[float]] = None,
     center_boost_db: float = 0.0,
     limiter: float = 0.97,
+    upmix_mode: str = "auto",
 ) -> str:
     """Строка af для mpv.
 
@@ -1392,7 +1393,10 @@ def mpv_audio_chain(
     if not surround:
         return profile_filter
     parts: list[str] = []
-    if 0 < int(source_channels) <= 2:
+    channels = int(source_channels)
+    if upmix_mode != "off" and (
+        (0 < channels <= 2) or (channels == 0 and upmix_mode == "always")
+    ):
         parts.append("surround")  # стерео -> 5.1 (центр, тыл и LFE)
     parts.append("aformat=channel_layouts=5.1")
     dist = list(dist_m or [0.0] * 6)
@@ -1424,8 +1428,11 @@ def apply_mpv_audio(engine, settings, source_channels: int) -> None:
     engine.set_property("ad-lavc-o", f"drc_scale={drc_scale}")
     if surround:
         dist, trim, center = load_calibration(settings)
+        upmix = str(settings.value("upmix_mode", "auto") or "auto")
         engine.set_audio_filter(
-            mpv_audio_chain(True, source_channels, profile, dist, trim, center)
+            mpv_audio_chain(
+                True, source_channels, profile, dist, trim, center, upmix_mode=upmix
+            )
         )
         engine.set_audio_channels("5.1")
     else:
@@ -3787,6 +3794,8 @@ class MpvEngine(QObject):
         # af заменяется целиком, а не дописывается к предыдущему
         log_video(f"mpv af={name or '(off)'}")
         self._send(["set_property", "af", name or ""])
+        # читаем обратно: видно, принял ли mpv фильтр
+        self._send(["get_property", "af"], request_id=10)
 
     def set_audio_channels(self, channels: str) -> None:
         self._send(["set_property", "audio-channels", channels])
@@ -3847,6 +3856,8 @@ class MpvEngine(QObject):
                 f"channels={params.get('channel-count')} "
                 f"rate={params.get('sample-rate')}"
             )
+        elif request == 10:
+            log_video(f"mpv af accepted={payload.get('data')!r} error={payload.get('error')}")
         elif request == 8 and isinstance(payload.get("data"), list):
             channels = 0
             for track in payload["data"]:
@@ -7379,6 +7390,19 @@ class MusicWidget(QMainWindow):
             str(self.settings.value("mpv_51", "false")).lower() == "true"
         )
         surround.triggered.connect(self._toggle_mpv_51)
+        upmix_menu = audio.addMenu("Апмикс стерео в 5.1")
+        current_upmix = str(self.settings.value("upmix_mode", "auto") or "auto")
+        for key, label in (
+            ("auto", "Авто (только стерео-источники)"),
+            ("always", "Всегда (даже если каналы неизвестны)"),
+            ("off", "Выключено"),
+        ):
+            action = upmix_menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(current_upmix == key)
+            action.triggered.connect(
+                lambda _checked=False, k=key: self._set_upmix_mode(k)
+            )
         calibration = audio.addAction("Калибровка 5.1…")
         calibration.triggered.connect(self._show_calibration)
         mpv_audio = audio.addAction("Музыка через mpv (без pygame)")
@@ -7430,6 +7454,12 @@ class MusicWidget(QMainWindow):
             dialog.save()
             self._refresh_mpv_audio()
             self.lbl_status.setText("Звук: калибровка 5.1 применена")
+
+    def _set_upmix_mode(self, mode: str) -> None:
+        self.settings.setValue("upmix_mode", mode)
+        self._refresh_mpv_audio()
+        labels = {"auto": "авто", "always": "всегда", "off": "выключен"}
+        self.lbl_status.setText(f"Апмикс 5.1: {labels.get(mode, mode)}")
 
     def _toggle_mpv_51(self, checked: bool) -> None:
         self.settings.setValue("mpv_51", "true" if checked else "false")
