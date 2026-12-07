@@ -1229,6 +1229,8 @@ def _install_crash_logging() -> None:
             "SubQ/YouTubeMusicWidget"
         )
         folder.mkdir(parents=True, exist_ok=True)
+        _rotate_log(folder / "crash.log")
+        _rotate_log(folder / "qt.log")
         _CRASH_LOG_HANDLE = open(folder / "crash.log", "a", encoding="utf-8")
         faulthandler.enable(file=_CRASH_LOG_HANDLE, all_threads=True)
 
@@ -1361,6 +1363,18 @@ def measure_speed_bps(
     return total / elapsed
 
 
+def _rotate_log(path: Path, max_bytes: int = 1_000_000) -> None:
+    """Ограничивает размер лога: старый файл становится .1."""
+    try:
+        if path.exists() and path.stat().st_size > max_bytes:
+            backup = path.with_name(path.name + ".1")
+            with contextlib.suppress(OSError):
+                backup.unlink()
+            path.rename(backup)
+    except OSError:
+        pass
+
+
 def log_video(message: str) -> None:
     """Пишет шаги видео-конвейера в файл для диагностики."""
     try:
@@ -1368,6 +1382,7 @@ def log_video(message: str) -> None:
             "SubQ/YouTubeMusicWidget"
         )
         folder.mkdir(parents=True, exist_ok=True)
+        _rotate_log(folder / "video.log")
         stamp = __import__("datetime").datetime.now().isoformat(timespec="seconds")
         with open(folder / "video.log", "a", encoding="utf-8") as handle:
             handle.write(f"{stamp} {message}\n")
@@ -1494,6 +1509,8 @@ def video_transcode_args(
         "veryfast",
         "-crf",
         "23",
+        "-pix_fmt",
+        "yuv420p",
         "-c:a",
         "aac",
         "-b:a",
@@ -1525,6 +1542,8 @@ def ensure_playable_video(path: str, out_dir: str) -> Optional[str]:
         )
     except Exception as exc:
         log_video(f"transcode failed: {exc}")
+        with contextlib.suppress(OSError):
+            target.unlink(missing_ok=True)
         return path
     return str(target) if target.exists() else path
 
@@ -2147,6 +2166,10 @@ class VideoDownloadWorker(QThread):
                         log_video(f"real clip found id={candidate} path={clip}")
                         self.status.emit("Нашёл настоящий клип 🎬")
                         break
+                    if clip:
+                        log_video(f"candidate is static, removing {clip}")
+                        with contextlib.suppress(OSError):
+                            Path(clip).unlink(missing_ok=True)
                 if not clip_id:
                     self.status.emit("Клип не найден — показываю обложку")
             self.finished.emit((self.video_id, path, None, self.height, clip_id))
@@ -3064,6 +3087,7 @@ class LyricsScreen(QWidget):
                         selection-background-color:#ff2d55; }
         """
         )
+        self.cmb_quality.setParent(self)
         self.cmb_quality.hide()
         self.btn_text = QPushButton("CC")
         self.btn_text.setCheckable(True)
@@ -3386,6 +3410,9 @@ class LyricsScreen(QWidget):
             import math
 
             self._breath += 0.033
+            self._idle_ticks = getattr(self, "_idle_ticks", 0) + 1
+            if self._idle_ticks % 3:
+                return  # дыхание фона медленное - хватит ~10 кадров/сек
             self._pulse = 0.18 + 0.12 * (1 + math.sin(self._breath * 2.1)) / 2
         self.update()
 
@@ -4177,6 +4204,7 @@ class MusicWidget(QMainWindow):
         self._replay_mix_date: str = str(
             self.settings.value("replay_mix_date", "") or ""
         )
+        self._bg_workers: list = []
         self._lyrics_screen: Optional[LyricsScreen] = None
         self._lyrics_worker: Optional[LyricsWorker] = None
         self._envelope_worker: Optional[EnvelopeWorker] = None
@@ -4807,6 +4835,7 @@ class MusicWidget(QMainWindow):
             self.lbl_status.setText("Ищу на SoundCloud…")
             self._soundcloud_worker = SoundCloudSearchWorker(q)
             self._soundcloud_worker.finished.connect(self._on_search_done)
+            self._track_worker(self._soundcloud_worker)
             self._soundcloud_worker.start()
             return
         if not self.service.available():
@@ -4821,6 +4850,7 @@ class MusicWidget(QMainWindow):
         self.lbl_status.setText("Ищу…")
         self._search_worker = SearchWorker(self.service, q)
         self._search_worker.finished.connect(self._on_search_done)
+        self._track_worker(self._search_worker)
         self._search_worker.start()
 
     def _on_search_done(self, result) -> None:
@@ -4867,6 +4897,7 @@ class MusicWidget(QMainWindow):
         # обложка
         self._cover_loader = CoverLoader(song, COVER_SIZE, self.service)
         self._cover_loader.finished.connect(self._on_cover_loaded)
+        self._track_worker(self._cover_loader)
         self._cover_loader.start()
 
         # скачиваем и конвертируем аудио в фоне
@@ -4885,6 +4916,11 @@ class MusicWidget(QMainWindow):
             self._lyrics_screen.clear_envelope()
             self._load_screen_cover(song)
             self._load_lyrics(song.video_id if song.source == "youtube" else "")
+
+    def _track_worker(self, worker) -> None:
+        """Держит ссылки на работающие потоки: иначе GC убьёт QThread на ходу."""
+        self._bg_workers = [w for w in self._bg_workers if not w.isFinished()]
+        self._bg_workers.append(worker)
 
     def _start_download(self, song: Song) -> None:
         if self._should_play_video(song):
@@ -4906,6 +4942,7 @@ class MusicWidget(QMainWindow):
             return
         self._download_worker = DownloadWorker(song, self._audio_dir)
         self._download_worker.finished.connect(self._on_download_done)
+        self._track_worker(self._download_worker)
         self._download_worker.start()
 
     def _on_download_done(self, result) -> None:
@@ -4956,6 +4993,7 @@ class MusicWidget(QMainWindow):
         self.lbl_status.setText("Подбираю похожие…")
         self._related_worker = RelatedWorker(self.service, video_id)
         self._related_worker.finished.connect(self._on_related_done)
+        self._track_worker(self._related_worker)
         self._related_worker.start()
 
     def _on_related_done(self, result) -> None:
@@ -5243,6 +5281,7 @@ class MusicWidget(QMainWindow):
             title=song.title,
             artists=song.artists,
         )
+        self._track_worker(self._video_worker)
         self._video_worker.finished.connect(self._on_video_downloaded)
         self._video_worker.status.connect(self._on_video_status)
         self._video_worker.start()
@@ -5321,6 +5360,7 @@ class MusicWidget(QMainWindow):
             self._lyrics_screen.set_video_status("Подготавливаю видео…")
         self._local_video_worker = VideoPrepareWorker(path, self._video_dir)
         self._local_video_worker.finished.connect(self._on_local_video_prepared)
+        self._track_worker(self._local_video_worker)
         self._local_video_worker.start()
 
     def _on_local_video_prepared(self, result) -> None:
@@ -5430,6 +5470,7 @@ class MusicWidget(QMainWindow):
             return
         self._screen_cover_loader = CoverLoader(song, 220, self.service)
         self._screen_cover_loader.finished.connect(self._on_screen_cover_loaded)
+        self._track_worker(self._screen_cover_loader)
         self._screen_cover_loader.start()
 
     def _on_screen_cover_loaded(self, result) -> None:
@@ -5454,6 +5495,7 @@ class MusicWidget(QMainWindow):
             return
         self._lyrics_worker = LyricsWorker(self.service, video_id)
         self._lyrics_worker.finished.connect(self._on_lyrics_loaded)
+        self._track_worker(self._lyrics_worker)
         self._lyrics_worker.start()
 
     def _on_lyrics_loaded(self, result) -> None:
@@ -5472,6 +5514,7 @@ class MusicWidget(QMainWindow):
             return
         self._envelope_worker = EnvelopeWorker(video_id, path)
         self._envelope_worker.finished.connect(self._on_envelope_loaded)
+        self._track_worker(self._envelope_worker)
         self._envelope_worker.start()
 
     def _on_envelope_loaded(self, result) -> None:
@@ -5694,8 +5737,9 @@ class MusicWidget(QMainWindow):
             self._lyrics_screen.stop_video()
         with contextlib.suppress(Exception):
             self.player.stop()
-        if self._download_worker and self._download_worker.isRunning():
-            self._download_worker.wait(2000)
+        for worker in getattr(self, "_bg_workers", []):
+            if worker.isRunning():
+                worker.wait(1000)
         shutil.rmtree(self._temp_dir, ignore_errors=True)
         if self._tray is not None:
             self._tray.hide()
@@ -5754,6 +5798,23 @@ def _focus_existing_window() -> bool:
     return True
 
 
+def _clean_old_temp_dirs(max_age_hours: int = 24) -> None:
+    """Удаляет временные папки прошлых запусков (после падений они остаются)."""
+    import time
+
+    root = Path(tempfile.gettempdir())
+    now = time.time()
+    for folder in root.glob("ytmusic_widget_*"):
+        try:
+            if not folder.is_dir():
+                continue
+            if now - folder.stat().st_mtime < max_age_hours * 3600:
+                continue
+            shutil.rmtree(folder, ignore_errors=True)
+        except OSError:
+            continue
+
+
 def main() -> None:
     _install_crash_logging()
     _patch_subprocess_hidden()
@@ -5767,6 +5828,8 @@ def main() -> None:
         if not (_notify_existing_instance() or _focus_existing_window()):
             pass  # всё равно выходим: две копии не нужны
         return
+
+    _clean_old_temp_dirs()
 
     server = QLocalServer()
     if not server.listen(SINGLE_INSTANCE_KEY):

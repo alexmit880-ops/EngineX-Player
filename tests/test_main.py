@@ -1153,6 +1153,75 @@ def test_ensure_ffmpeg_uses_existing(monkeypatch):
     assert main.ensure_ffmpeg() == r"C:\ffmpeg\bin"
 
 
+def test_video_format_selector_unlimited():
+    """Максимум качества - без ограничения высоты."""
+    selector = main.video_format_selector(0)
+    assert "height<=" not in selector
+    assert "bestvideo" in selector
+
+
+def test_rotate_log_limits_size(tmp_path):
+    """Большой лог уезжает в .1, а не растёт бесконечно."""
+    log = tmp_path / "video.log"
+    log.write_text("x" * 1_100_000, encoding="utf-8")
+    main._rotate_log(log)
+    assert not log.exists()
+    assert (tmp_path / "video.log.1").exists()
+
+
+def test_rotate_log_keeps_small_file(tmp_path):
+    log = tmp_path / "video.log"
+    log.write_text("short", encoding="utf-8")
+    main._rotate_log(log)
+    assert log.exists() and not (tmp_path / "video.log.1").exists()
+
+
+def test_clean_old_temp_dirs(monkeypatch, tmp_path):
+    """Старые временные папки прошлых запусков удаляются, свежие остаются."""
+    import os
+    import time
+
+    old = tmp_path / "ytmusic_widget_old"
+    fresh = tmp_path / "ytmusic_widget_new"
+    old.mkdir()
+    fresh.mkdir()
+    stamp = time.time() - 2 * 24 * 3600
+    os.utime(old, (stamp, stamp))
+    monkeypatch.setattr(main.tempfile, "gettempdir", lambda: str(tmp_path))
+    main._clean_old_temp_dirs(max_age_hours=24)
+    assert not old.exists()
+    assert fresh.exists()
+
+
+def test_video_frame_diffs():
+    """Одинаковые кадры дают нулевую разницу, разные - большую."""
+    frame = bytes([10] * 16)
+    assert main.video_frame_diffs([frame, frame]) == [0.0]
+    other = bytes([200] * 16)
+    assert main.video_frame_diffs([frame, other])[0] > 100
+
+
+def test_rank_video_candidates_prefers_official_clip():
+    """Официальный клип оценивается выше лириков и лайвов."""
+    entries = [
+        {
+            "id": "lyrics1",
+            "title": "Song (Lyrics)",
+            "channel": "Lyrics",
+            "duration": 200,
+        },
+        {
+            "id": "official1",
+            "title": "Artist - Song (Official Video)",
+            "channel": "Artist",
+            "duration": 210,
+        },
+        {"id": "live1", "title": "Song live", "channel": "Fan", "duration": 500},
+    ]
+    ranked = main.rank_video_candidates(entries, "Song", "Artist", "orig", 205)
+    assert ranked and ranked[0][1] == "official1"
+
+
 def test_pick_auto_height_by_speed():
     """Авто-качество растёт вместе со скоростью сети."""
     assert main.pick_auto_height(0) == 360
