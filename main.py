@@ -3785,6 +3785,10 @@ class MpvEngine(QObject):
     def position_ms(self) -> int:
         return self._position_ms
 
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
     def audio_source_channels(self) -> int:
         return self._source_channels
 
@@ -4788,17 +4792,19 @@ class LyricsScreen(QWidget):
         """Прячет управление, когда видео идёт и мышь не рядом (как YouTube)."""
         if not self._video_active:
             return
-        if (
-            self.video_controls.underMouse()
-            or self.lbl_video_status.underMouse()
-            or self.video.underMouse()
-        ):
+        # видео в полном экране занимает всё, поэтому underMouse() у него
+        # всегда True - учитываем только панель управления и строку статуса
+        if self.video_controls.underMouse() or self.lbl_video_status.underMouse():
             self._controls_timer.start()
             return
-        if (
-            self._player is not None
-            and self._player.playbackState() == QMediaPlayer.PlaybackState.PausedState
-        ):
+        paused = False
+        if self._engine == "mpv" and self._mpv is not None:
+            paused = self._mpv.paused
+        elif self._player is not None:
+            paused = (
+                self._player.playbackState() == QMediaPlayer.PlaybackState.PausedState
+            )
+        if paused:
             self._controls_timer.start()
             return
         self.video_controls.hide()
