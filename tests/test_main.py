@@ -862,7 +862,7 @@ def test_widget_toggle_compact(qapp, qtbot):
 
 def test_constants():
     """Проверка констант приложения."""
-    assert APP_TITLE == "YouTube Music — Виджет"
+    assert APP_TITLE == "EngineX Player"
     assert isinstance(WINDOW_W, int)
     assert WINDOW_W > 0
     assert isinstance(COVER_SIZE, int)

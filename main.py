@@ -109,7 +109,7 @@ except Exception:  # pragma: no cover
 
 
 SINGLE_INSTANCE_KEY = "SubQ.YouTubeMusicWidget"
-APP_TITLE = "YouTube Music — Виджет"
+APP_TITLE = "EngineX Player"
 WINDOW_W = 480
 COVER_SIZE = 64
 HISTORY_LIMIT = 20
