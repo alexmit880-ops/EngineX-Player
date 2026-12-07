@@ -1412,6 +1412,46 @@ def test_prune_audio_cache_alias(tmp_path):
     assert new.exists() and not old.exists()
 
 
+def test_pick_url_media_video_and_audio():
+    """Ссылка: выбираются H.264-видео и лучшее аудио, метаданные для UI."""
+    info = {
+        "title": "Song",
+        "uploader": "Artist",
+        "duration": 200,
+        "formats": [
+            {"url": "v360", "vcodec": "avc1", "acodec": "none", "height": 360},
+            {"url": "v1080", "vcodec": "vp9", "acodec": "none", "height": 1080},
+            {"url": "a1", "vcodec": "none", "acodec": "opus", "abr": 120},
+        ],
+    }
+    media = main.pick_url_media(info)
+    assert media is not None
+    assert media["video_url"] == "v360"  # H.264 предпочтительнее
+    assert media["audio_url"] == "a1"
+    assert media["title"] == "Song" and media["artist"] == "Artist"
+    assert media["duration"] == 200
+
+
+def test_pick_url_media_entries_and_progressive():
+    """Плейлист-ответ берётся первой записью, прогрессивный поток - одним URL."""
+    media = main.pick_url_media({"entries": [{"title": "E", "url": "direct"}]})
+    assert media is not None and media["audio_url"] == "direct"
+    assert media["video_url"] is None
+
+    progressive = {
+        "title": "P",
+        "formats": [{"url": "both", "vcodec": "avc1", "acodec": "aac", "height": 720}],
+    }
+    media = main.pick_url_media(progressive)
+    assert media is not None
+    assert media["video_url"] == "both"
+    assert media["audio_url"] is None
+
+    assert main.pick_url_media({}) is None
+    assert main.pick_url_media({"entries": []}) is None
+    assert main.pick_url_media({"formats": []}) is None
+
+
 def test_pick_stream_formats():
     """Для потока берутся H.264-видео и лучшее аудио, с учётом лимита высоты."""
     formats = [

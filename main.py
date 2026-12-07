@@ -2544,6 +2544,65 @@ def resolve_stream_urls(
     return picked[0], picked[1], headers
 
 
+def pick_url_media(info: dict) -> Optional[dict]:
+    """Из результата yt-dlp для ссылки выбирает поток и данные для интерфейса."""
+    if not isinstance(info, dict):
+        return None
+    if info.get("entries"):
+        entries = [entry for entry in info["entries"] if isinstance(entry, dict)]
+        if not entries:
+            return None
+        info = entries[0]
+    formats = [f for f in (info.get("formats") or []) if f.get("url")]
+    headers = [
+        f"{key}: {value}" for key, value in (info.get("http_headers") or {}).items()
+    ]
+    base = {
+        "title": info.get("title") or "Поток",
+        "artist": info.get("artist")
+        or info.get("uploader")
+        or info.get("channel")
+        or "",
+        "thumb": info.get("thumbnail"),
+        "duration": info.get("duration"),
+        "headers": headers,
+    }
+    if not formats:
+        url = info.get("url")
+        if not url:
+            return None
+        return {**base, "video_url": None, "audio_url": str(url)}
+    videos = [
+        f for f in formats if f.get("vcodec") not in (None, "none") and f.get("height")
+    ]
+    audios = [
+        f
+        for f in formats
+        if f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none")
+    ]
+    video = (
+        max(
+            videos,
+            key=lambda f: (
+                str(f.get("vcodec") or "").startswith("avc1"),
+                int(f.get("height") or 0),
+            ),
+        )
+        if videos
+        else None
+    )
+    audio = max(audios, key=lambda f: float(f.get("abr") or 0)) if audios else None
+    if video is None and audio is None:
+        # прогрессивный формат «видео+звук одним потоком»
+        best = max(formats, key=lambda f: int(f.get("height") or 0))
+        return {**base, "video_url": str(best["url"]), "audio_url": None}
+    return {
+        **base,
+        "video_url": str(video["url"]) if video else None,
+        "audio_url": str(audio["url"]) if audio else None,
+    }
+
+
 def download_video(
     video_id: str,
     out_dir: str,
@@ -3021,6 +3080,32 @@ class PlaylistTracksWorker(QThread):
             self.finished.emit((self.playlist_id, exc))
 
 
+class UrlResolveWorker(QThread):
+    """Разбирает ссылку на медиа через yt-dlp (любой поддерживаемый сайт)."""
+
+    finished = pyqtSignal(object)  # (url, info | None, error | None)
+
+    def __init__(self, url: str) -> None:
+        super().__init__()
+        self.url = url
+
+    def run(self) -> None:
+        try:
+            if not _HAS_YTDLP:
+                raise RuntimeError("yt-dlp не установлен")
+            opts = {
+                "quiet": True,
+                "no_warnings": True,
+                "skip_download": True,
+                "noprogress": True,
+            }
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(self.url, download=False)
+            self.finished.emit((self.url, info, None))
+        except Exception as exc:
+            self.finished.emit((self.url, None, str(exc)))
+
+
 class StreamResolveWorker(QThread):
     """Получает прямые URL потоков, чтобы mpv начал играть сразу."""
 
@@ -3270,7 +3355,7 @@ class AudioPlayer:
         except Exception:  # pragma: no cover
             return False
 
-    def play_stream(self, url: str) -> bool:
+    def play_stream(self, url: str, headers: Optional[list] = None) -> bool:
         """Потоковое воспроизведение (интернет-радио)."""
         self._stop_stream_proc()
         if self._mixer:
@@ -3507,7 +3592,7 @@ class MpvAudioPlayer(QObject):
         self._paused = False
         return True
 
-    def play_stream(self, url: str) -> bool:
+    def play_stream(self, url: str, headers: Optional[list] = None) -> bool:
         engine = self._ensure_engine()
         if engine is None:
             return False
@@ -3518,7 +3603,7 @@ class MpvAudioPlayer(QObject):
         engine.set_property("cache-secs", 10)
         engine.set_volume(self._volume)
         self.apply_audio_settings()
-        engine.load(url)
+        engine.load(url, headers=headers)
         self._current_file = url
         self._paused = False
         return True
@@ -6200,6 +6285,7 @@ class MusicWidget(QMainWindow):
         self._video_active = False
         self._video_worker: Optional[VideoDownloadWorker] = None
         self._stream_worker: Optional[StreamResolveWorker] = None
+        self._url_worker: Optional[UrlResolveWorker] = None
         self._resume_position_ms = 0
         self._prefetched_song: Optional[Song] = None
         self._prefetched_file: Optional[str] = None
@@ -6307,7 +6393,7 @@ class MusicWidget(QMainWindow):
         # поиск
         search_lay = QHBoxLayout()
         self.ed_search = QLineEdit()
-        self.ed_search.setPlaceholderText("Поиск песен, артистов…")
+        self.ed_search.setPlaceholderText("Поиск песен, артистов или ссылка…")
         self.ed_search.returnPressed.connect(self._do_search)
         self.ed_search.installEventFilter(self)
         self._completer = QCompleter(self._history_model, self)
@@ -7298,9 +7384,64 @@ class MusicWidget(QMainWindow):
             QTimer.singleShot(0, self._completer.complete)
         return super().eventFilter(obj, event)
 
+    def _open_url(self, url: str) -> None:
+        """Ссылка на любой сервис, который умеет yt-dlp."""
+        self.lbl_status.setText("Открываю ссылку…")
+        self._url_worker = UrlResolveWorker(url)
+        self._url_worker.finished.connect(self._on_url_resolved)
+        self._track_worker(self._url_worker)
+        self._url_worker.start()
+
+    def _on_url_resolved(self, result) -> None:
+        url, info, error = result
+        if error or not info:
+            self.lbl_status.setText(f"Ссылка не открылась: {(error or '')[:80]}")
+            return
+        media = pick_url_media(info)
+        if not media:
+            self.lbl_status.setText("Не нашёл воспроизводимый поток")
+            return
+        song = Song(
+            video_id=f"url:{url}",
+            title=media["title"],
+            artists=media["artist"],
+            thumbnail=media["thumb"] or None,
+            source="url",
+            source_url=url,
+        )
+        if media.get("duration"):
+            song.duration = format_duration(media["duration"])
+        self._clear_prefetch()
+        self.current_song = song
+        self.lbl_now_title.setText(song.title)
+        self.lbl_now_artists.setText(song.artists or url)
+        self.lbl_now_album.setText("")
+        self.lbl_cover.setPixmap(draw_icon("note", 32, "#666"))
+        self._set_play_icon(True)
+        self._remember_played(song)
+        headers = media.get("headers") or []
+        video_url = media.get("video_url")
+        audio_url = media.get("audio_url")
+        if video_url and self._lyrics_screen is not None and _find_mpv():
+            self.player.stop()
+            self._video_active = True
+            self._radio_waiting = False
+            self._lyrics_screen.play_stream(video_url, audio_url or "", headers)
+            self.lbl_status.setText("Видео-поток")
+            return
+        source = audio_url or video_url
+        if source and self.player.play_stream(source, headers):
+            self._current_file = source
+            self.lbl_status.setText("Поток играет")
+        else:
+            self.lbl_status.setText("Не удалось включить поток")
+
     def _do_search(self) -> None:
         q = self.ed_search.text().strip()
         if not q:
+            return
+        if q.startswith(("http://", "https://")):
+            self._open_url(q)
             return
         self._last_search_query = q
         source = self.cmb_source.currentData()
