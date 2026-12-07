@@ -2940,6 +2940,7 @@ class LyricsScreen(QWidget):
     local_video_requested = pyqtSignal(str)
     quality_changed = pyqtSignal(str)
     text_toggled = pyqtSignal(bool)
+    autoplay_changed = pyqtSignal(bool)
 
     def __init__(self, position_provider, parent=None) -> None:
         super().__init__(parent)
@@ -2962,13 +2963,14 @@ class LyricsScreen(QWidget):
             )
             self.resize(480, 720)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self._build_ui()
         if _HAS_MULTIMEDIA:
             self._player = QMediaPlayer(self)
             self._audio_out = QAudioOutput(self)
             self._player.setAudioOutput(self._audio_out)
             self._player.setVideoSink(self.video.videoSink())
-            self.video.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self.video.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
             self.video.setMouseTracking(True)
             self.video.installEventFilter(self)
             self._player.mediaStatusChanged.connect(self._on_media_status)
@@ -3000,6 +3002,7 @@ class LyricsScreen(QWidget):
         self._status_timer.setSingleShot(True)
         self._status_timer.setInterval(3000)
         self._status_timer.timeout.connect(self._auto_hide_status)
+        self._speed = 1.0
 
     def _build_ui(self) -> None:
         lay = QVBoxLayout(self)
@@ -3014,7 +3017,7 @@ class LyricsScreen(QWidget):
         )
         head.addWidget(self.lbl_head)
         head.addStretch()
-        self.btn_video = QPushButton("🎬 видео")
+        self.btn_video = QPushButton("🎬")
         self.btn_video.setCheckable(True)
         self.btn_video.setFixedHeight(24)
         self.btn_video.setToolTip(
@@ -3061,12 +3064,12 @@ class LyricsScreen(QWidget):
                         selection-background-color:#ff2d55; }
         """
         )
-        head.addWidget(self.cmb_quality)
-        self.btn_text = QPushButton("📝")
+        self.cmb_quality.hide()
+        self.btn_text = QPushButton("CC")
         self.btn_text.setCheckable(True)
         self.btn_text.setChecked(True)
-        self.btn_text.setFixedHeight(24)
-        self.btn_text.setToolTip("Субтитры и текст песни (выключить на полном экране)")
+        self.btn_text.setFixedSize(28, 24)
+        self.btn_text.setToolTip("Субтитры и текст песни (C)")
         self.btn_text.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_text.setStyleSheet(
             """
@@ -3076,12 +3079,10 @@ class LyricsScreen(QWidget):
             QPushButton:checked { background:#ff2d55; color:#fff; }
         """
         )
-        head.addWidget(self.btn_text)
         self.btn_video.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_video.toggled.connect(self._on_video_toggled)
         self.cmb_quality.currentIndexChanged.connect(self._on_quality_selected)
         self.btn_text.toggled.connect(self._on_text_toggled)
-        head.addWidget(self.btn_video)
         self.btn_close = QPushButton("✕")
         self.btn_close.setFixedSize(28, 28)
         self.btn_close.setStyleSheet(
@@ -3105,7 +3106,7 @@ class LyricsScreen(QWidget):
         self.lbl_video_status.setStyleSheet("color:#ff0; font-size:11px;")
         self.lbl_video_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_video_status.hide()
-        lay.addWidget(self.lbl_video_status)
+        self.lbl_video_status.setParent(self)
 
         # элементы управления как на YouTube
         self.video_controls = QWidget()
@@ -3125,8 +3126,8 @@ class LyricsScreen(QWidget):
                                          border-radius:5px; background:#ffffff; }
             """
         )
-        vc = QHBoxLayout(self.video_controls)
-        vc.setContentsMargins(10, 4, 10, 4)
+        vc = QHBoxLayout()
+        vc.setContentsMargins(0, 0, 0, 0)
         vc.setSpacing(6)
         self.btn_vplay = QPushButton("⏸")
         self.btn_vplay.setFixedSize(28, 24)
@@ -3155,9 +3156,26 @@ class LyricsScreen(QWidget):
         self.btn_vmute.clicked.connect(self._toggle_mute)
         self.btn_full = QPushButton("⛶")
         self.btn_full.setFixedSize(28, 24)
-        self.btn_full.setToolTip("Полный экран (Esc - выйти)")
+        self.btn_full.setToolTip("Полный экран (F, Esc - выйти)")
         self.btn_full.clicked.connect(self._toggle_fullscreen)
-        for b in (self.btn_vplay, self.btn_vstop, self.btn_vmute, self.btn_full):
+        self.btn_autoplay = QPushButton("🔁")
+        self.btn_autoplay.setCheckable(True)
+        self.btn_autoplay.setChecked(True)
+        self.btn_autoplay.setFixedSize(28, 24)
+        self.btn_autoplay.setToolTip("Автовоспроизведение следующего трека")
+        self.btn_autoplay.toggled.connect(self._on_autoplay_toggled)
+        self.btn_settings = QPushButton("⚙")
+        self.btn_settings.setFixedSize(28, 24)
+        self.btn_settings.setToolTip("Настройки видео: качество, скорость, субтитры")
+        self.btn_settings.clicked.connect(self._show_video_menu)
+        for b in (
+            self.btn_vplay,
+            self.btn_vstop,
+            self.btn_vmute,
+            self.btn_full,
+            self.btn_autoplay,
+            self.btn_settings,
+        ):
             b.setStyleSheet(
                 """
                 QPushButton { color:#fff; background:rgba(255,255,255,0.10);
@@ -3167,15 +3185,39 @@ class LyricsScreen(QWidget):
             )
         vc.addWidget(self.btn_vplay)
         vc.addWidget(self.btn_vstop)
-        vc.addWidget(self.slider_pos, 1)
-        vc.addWidget(self.lbl_time)
         vc.addWidget(self.btn_vmute)
         vc.addWidget(self.slider_vol)
+        vc.addStretch()
+        vc.addWidget(self.btn_video)
+        vc.addWidget(self.btn_autoplay)
+        vc.addWidget(self.btn_text)
+        vc.addWidget(self.btn_settings)
         vc.addWidget(self.btn_full)
+        outer = QVBoxLayout(self.video_controls)
+        outer.setContentsMargins(10, 5, 10, 5)
+        outer.setSpacing(3)
+        progress_row = QHBoxLayout()
+        progress_row.setContentsMargins(0, 0, 0, 0)
+        progress_row.addWidget(self.slider_pos, 1)
+        progress_row.addWidget(self.lbl_time)
+        outer.addLayout(progress_row)
+        outer.addLayout(vc)
         self.video_controls.hide()
+        self.video_controls.setParent(self)
         self._esc_fullscreen = QShortcut(QKeySequence("Escape"), self)
         self._esc_fullscreen.setContext(Qt.ShortcutContext.ApplicationShortcut)
         self._esc_fullscreen.activated.connect(self._exit_fullscreen)
+        self._video_shortcuts = []
+        for key, handler in (
+            ("K", self._toggle_video_play),
+            ("M", self._toggle_mute),
+            ("C", lambda: self.btn_text.toggle()),
+            ("F", self._toggle_fullscreen),
+        ):
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(handler)
+            self._video_shortcuts.append(shortcut)
 
         self.lbl_subtitle = QLabel("")
         self.lbl_subtitle.setWordWrap(True)
@@ -3185,8 +3227,7 @@ class LyricsScreen(QWidget):
             "background:rgba(0,0,0,0.35); border-radius:8px; padding:6px 10px;"
         )
         self.lbl_subtitle.hide()
-        lay.addWidget(self.lbl_subtitle)
-        lay.addWidget(self.video_controls)
+        self.lbl_subtitle.setParent(self)
         lay.addLayout(head)
 
         self.lbl_cover = QLabel("🎵")
@@ -3367,6 +3408,59 @@ class LyricsScreen(QWidget):
             )
 
     # ----- видео -----
+    def _show_video_menu(self) -> None:
+        """Меню настроек как у YouTube: качество, скорость, субтитры, автовоспр."""
+        menu = QMenu(self)
+        quality = menu.addMenu("Качество")
+        for level in VIDEO_QUALITY_LEVELS:
+            action = quality.addAction(level)
+            action.setCheckable(True)
+            action.setChecked(level == self.cmb_quality.currentText())
+            action.triggered.connect(
+                lambda _checked=False, lvl=level: self._set_quality(lvl)
+            )
+        speed = menu.addMenu("Скорость")
+        for rate, label in (
+            (0.5, "0.5x"),
+            (0.75, "0.75x"),
+            (1.0, "Обычная"),
+            (1.25, "1.25x"),
+            (1.5, "1.5x"),
+            (2.0, "2x"),
+        ):
+            action = speed.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(abs(self._speed - rate) < 0.01)
+            action.triggered.connect(
+                lambda _checked=False, r=rate: self._set_speed(r)
+            )
+        menu.addSeparator()
+        subtitles = menu.addAction("Субтитры (C)")
+        subtitles.setCheckable(True)
+        subtitles.setChecked(self.btn_text.isChecked())
+        subtitles.toggled.connect(self.btn_text.setChecked)
+        autoplay = menu.addAction("Автовоспроизведение")
+        autoplay.setCheckable(True)
+        autoplay.setChecked(self.btn_autoplay.isChecked())
+        autoplay.toggled.connect(self.btn_autoplay.setChecked)
+        menu.addSeparator()
+        local = menu.addAction("Открыть локальное видео…")
+        local.triggered.connect(self._open_local_video)
+        menu.exec(self.btn_settings.mapToGlobal(self.btn_settings.rect().topLeft()))
+
+    def _set_quality(self, level: str) -> None:
+        index = self.cmb_quality.findText(level)
+        if index >= 0:
+            self.cmb_quality.setCurrentIndex(index)
+
+    def _set_speed(self, rate: float) -> None:
+        self._speed = float(rate)
+        if self._player is not None:
+            self._player.setPlaybackRate(self._speed)
+
+    def _on_autoplay_toggled(self, checked: bool) -> None:
+        self.autoplay_changed.emit(checked)
+
     def _on_quality_selected(self, _index: int) -> None:
         self.quality_changed.emit(self.cmb_quality.currentText())
 
@@ -3390,7 +3484,10 @@ class LyricsScreen(QWidget):
                 self.lbl_empty.show()
 
     def _update_video_text(self) -> None:
-        self.btn_video.setText("🎬 вкл" if self.btn_video.isChecked() else "🎬 видео")
+        self.btn_video.setText("🎬")
+        self.btn_video.setToolTip(
+            "Видео включено" if self.btn_video.isChecked() else "Видео выключено"
+        )
 
     def _on_video_toggled(self, checked: bool) -> None:
         import time
@@ -3425,6 +3522,7 @@ class LyricsScreen(QWidget):
         self._player.setSource(QUrl.fromLocalFile(path))
         self._player.play()
         self.video_controls.show()
+        QTimer.singleShot(0, self._layout_video_overlays)
 
     def _open_local_video(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -3442,6 +3540,7 @@ class LyricsScreen(QWidget):
             return
         self.video.show()
         self.video.raise_()
+        self._layout_video_overlays()
         self.lbl_cover.hide()
         self._video_loading = True
         self.update()
@@ -3492,6 +3591,8 @@ class LyricsScreen(QWidget):
                 self._video_loading = False
                 self.video.show()
                 self.video.raise_()
+                self._layout_video_overlays()
+                self._controls_timer.start()
                 self.lbl_cover.hide()
                 self.set_video_status("Видео играет")
                 log_video("video sink ready (hasVideo=True)")
@@ -3575,10 +3676,11 @@ class LyricsScreen(QWidget):
         """Показывает управление и перезапускает таймер автоскрытия."""
         if self._video_active:
             self.video_controls.show()
+            self.video_controls.raise_()
             if self.lbl_video_status.text():
                 self.lbl_video_status.show()
+                self.lbl_video_status.raise_()
                 self._status_timer.start()
-        if self.window().isFullScreen():
             self._controls_timer.start()
 
     def _auto_hide_status(self) -> None:
@@ -3597,9 +3699,14 @@ class LyricsScreen(QWidget):
         self.lbl_video_status.hide()
 
     def _hide_controls_if_fullscreen(self) -> None:
-        if not self.window().isFullScreen() or not self._video_active:
+        """Прячет управление, когда видео идёт и мышь не рядом (как YouTube)."""
+        if not self._video_active:
             return
-        if self.video_controls.underMouse():
+        if (
+            self.video_controls.underMouse()
+            or self.lbl_video_status.underMouse()
+            or self.video.underMouse()
+        ):
             self._controls_timer.start()
             return
         if (
@@ -3609,6 +3716,7 @@ class LyricsScreen(QWidget):
             self._controls_timer.start()
             return
         self.video_controls.hide()
+        self.lbl_video_status.hide()
 
     def _toggle_fullscreen(self) -> None:
         if self.window().isFullScreen():
@@ -3616,35 +3724,47 @@ class LyricsScreen(QWidget):
         else:
             self._enter_fullscreen()
 
-    def _layout_fullscreen_overlays(self) -> None:
-        """Располагает управление и субтитры поверх видео без полей."""
-        if not self.window().isFullScreen():
+    def _layout_video_overlays(self) -> None:
+        """Располагает управление, статус и субтитры поверх видео."""
+        fullscreen = self.window().isFullScreen()
+        if fullscreen:
+            self.video.setGeometry(0, 0, self.width(), self.height())
+            self.video.lower()
+        if not self.video.isVisible():
             return
-        margin = 24
-        self.video.setGeometry(0, 0, self.width(), self.height())
-        self.video.lower()
-        controls_h = max(34, self.video_controls.sizeHint().height())
+        video = self.video.geometry()
+        if video.width() <= 0 or video.height() <= 0:
+            return
+        margin = 24 if fullscreen else 8
+        controls_h = max(38, self.video_controls.sizeHint().height())
         self.video_controls.setGeometry(
-            margin,
-            self.height() - controls_h - margin,
-            max(100, self.width() - 2 * margin),
+            video.x() + margin,
+            video.y() + video.height() - controls_h - margin,
+            max(100, video.width() - 2 * margin),
             controls_h,
         )
         self.video_controls.raise_()
+        self.lbl_video_status.setGeometry(
+            video.x() + margin,
+            video.y() + 6,
+            max(100, video.width() - 2 * margin),
+            16,
+        )
+        self.lbl_video_status.raise_()
         if self.lbl_subtitle.isVisible():
             hint = self.lbl_subtitle.sizeHint()
             height = max(30, min(72, hint.height()))
             self.lbl_subtitle.setGeometry(
-                margin,
-                self.height() - controls_h - margin - height - 10,
-                max(100, self.width() - 2 * margin),
+                video.x() + margin,
+                video.y() + video.height() - controls_h - margin - height - 8,
+                max(100, video.width() - 2 * margin),
                 height,
             )
             self.lbl_subtitle.raise_()
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
-        self._layout_fullscreen_overlays()
+        self._layout_video_overlays()
 
     def _enter_fullscreen(self) -> None:
         if not self._video_active:
@@ -3711,7 +3831,7 @@ class LyricsScreen(QWidget):
         )
         self.video.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatioByExpanding)
         self.window().showFullScreen()
-        self._layout_fullscreen_overlays()
+        self._layout_video_overlays()
         self._controls_timer.start()
 
     def _exit_fullscreen(self) -> None:
@@ -3795,6 +3915,8 @@ class LyricsScreen(QWidget):
             return True
         if obj is self.video and event.type() == QEvent.Type.MouseMove:
             self._show_controls_temp()
+        if obj is self.video and event.type() == QEvent.Type.Resize:
+            self._layout_video_overlays()
         return super().eventFilter(obj, event)
 
     def mouseDoubleClickEvent(self, event) -> None:  # type: ignore[override]
@@ -4070,6 +4192,9 @@ class MusicWidget(QMainWindow):
         self._text_enabled = (
             str(self.settings.value("show_text", "true")).lower() == "true"
         )
+        self._autoplay = (
+            str(self.settings.value("autoplay", "true")).lower() == "true"
+        )
         self._video_active = False
         self._video_worker: Optional[VideoDownloadWorker] = None
         self._local_video_worker: Optional[VideoPrepareWorker] = None
@@ -4222,6 +4347,10 @@ class MusicWidget(QMainWindow):
         self._lyrics_screen.cmb_quality.setCurrentIndex(max(0, index))
         self._lyrics_screen.cmb_quality.blockSignals(False)
         self._lyrics_screen.set_text_enabled(self._text_enabled)
+        self._lyrics_screen.autoplay_changed.connect(self._on_autoplay_toggled)
+        self._lyrics_screen.btn_autoplay.blockSignals(True)
+        self._lyrics_screen.btn_autoplay.setChecked(self._autoplay)
+        self._lyrics_screen.btn_autoplay.blockSignals(False)
         lay.addWidget(self._lyrics_screen, 3)
 
         # результаты поиска
@@ -5139,6 +5268,10 @@ class MusicWidget(QMainWindow):
         self._text_enabled = enabled
         self.settings.setValue("show_text", "true" if enabled else "false")
 
+    def _on_autoplay_toggled(self, enabled: bool) -> None:
+        self._autoplay = enabled
+        self.settings.setValue("autoplay", "true" if enabled else "false")
+
     def _on_video_status(self, text: str) -> None:
         self.lbl_status.setText(text)
         if self._lyrics_screen is not None:
@@ -5245,10 +5378,14 @@ class MusicWidget(QMainWindow):
             self._start_audio(self.current_song)
 
     def _on_video_finished(self) -> None:
-        log_video("video_finished -> next")
         self._video_active = False
         if self._lyrics_screen is not None:
             self._lyrics_screen.stop_video()
+        if not getattr(self, "_autoplay", True):
+            log_video("video_finished -> autoplay off")
+            self.btn_play.setText("▶")
+            return
+        log_video("video_finished -> next")
         self._next()
 
     # ----- экран текста -----
