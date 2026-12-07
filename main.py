@@ -1681,6 +1681,17 @@ def _find_mpv() -> Optional[str]:
     return None
 
 
+def has_network(timeout: float = 1.5) -> bool:
+    """Быстрая проверка: сеть отвечает (чтобы не дёргать yt-dlp впустую)."""
+    import socket
+
+    try:
+        socket.create_connection(("1.1.1.1", 53), timeout=timeout).close()
+        return True
+    except OSError:
+        return False
+
+
 def mpv_audio_filter(profile: str) -> str:
     """Аудио-фильтр mpv под выбранный звуковой профиль."""
     return {
@@ -5476,7 +5487,7 @@ class LyricsScreen(QWidget):
         self._mpv.duration_changed.connect(self._on_video_duration)
         self._mpv.playing_changed.connect(self._on_mpv_playing)
         self._mpv.loaded.connect(self._on_mpv_loaded)
-        self._mpv.finished.connect(self.video_finished.emit)
+        self._mpv.finished.connect(self._on_mpv_finished)
         self._mpv.failed.connect(self._on_mpv_failed)
         self._mpv.audio_params_changed.connect(self._on_audio_params)
         self._mpv.surround_unavailable.connect(self._on_surround_unavailable)
@@ -5503,6 +5514,14 @@ class LyricsScreen(QWidget):
         if not self._mpv.start():
             self._engine = "qt"
             return False
+        if self._stream_source:
+            # сетевые потоки (IPTV, HLS): переподключение и запас кэша
+            self._mpv.set_property(
+                "stream-lavf-o",
+                "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
+            )
+            self._mpv.set_property("cache-secs", 15)
+            self._mpv.set_property("demuxer-readahead-secs", 10)
         self._apply_mpv_audio()
         self._mpv.set_volume(self.slider_vol.value())
         if self._speed != 1.0:
@@ -5539,7 +5558,11 @@ class LyricsScreen(QWidget):
     def _on_mpv_loaded(self) -> None:
         self._video_active = True
         self._video_loading = False
-        self._stream_retries = 0
+        if self._stream_source:
+            # счётчик сбрасываем только после устойчивого воспроизведения
+            QTimer.singleShot(30000, self._maybe_reset_stream_retries)
+        else:
+            self._stream_retries = 0
         if self._pending_seek_ms and self._mpv is not None:
             # продолжаем с той же секунды после переподключения
             self._mpv.seek(self._pending_seek_ms / 1000.0)
@@ -5553,13 +5576,27 @@ class LyricsScreen(QWidget):
     def _on_mpv_playing(self, playing: bool) -> None:
         self._set_vplay_icon(playing)
 
+    def _maybe_reset_stream_retries(self) -> None:
+        if self._video_active and self._stream_source:
+            self._stream_retries = 0
+
+    def _on_mpv_finished(self) -> None:
+        """Конец файла: у живого потока это обрыв - переподключаемся."""
+        if self._stream_source and self._stream_retries < 5:
+            self._stream_retries += 1
+            log_video(f"stream ended, reconnect {self._stream_retries}/5")
+            self.set_video_status(f"Переподключаю поток ({self._stream_retries}/5)…")
+            self.stream_retry.emit(0)
+            return
+        self.video_finished.emit()
+
     def _on_mpv_failed(self, message: str) -> None:
         log_video(f"mpv failed: {message}")
-        if self._stream_source and self._stream_retries < 3:
+        if self._stream_source and self._stream_retries < 5:
             self._stream_retries += 1
             position = self._mpv.position_ms() if self._mpv is not None else 0
-            log_video(f"video stream retry {self._stream_retries}/3 at {position} ms")
-            self.set_video_status(f"Переподключаю поток ({self._stream_retries}/3)…")
+            log_video(f"video stream retry {self._stream_retries}/5 at {position} ms")
+            self.set_video_status(f"Переподключаю поток ({self._stream_retries}/5)…")
             self.stream_retry.emit(position)
             return
         self.set_video_status("mpv: видео не открылось")
@@ -8729,11 +8766,38 @@ class MusicWidget(QMainWindow):
             self._lyrics_screen.set_video_status(text)
 
     def _on_video_stream_retry(self, position_ms: int) -> None:
-        """Поток оборвался: заново получаем URL и продолжаем с той же секунды."""
+        """Поток оборвался: переподключаемся или заново получаем URL."""
         if not self.current_song:
             return
         self._resume_position_ms = max(0, int(position_ms))
+        if self.current_song.source == "radio" and self.current_song.source_url:
+            # IPTV/радио: тот же прямой URL, без yt-dlp, с паузой на восстановление
+            QTimer.singleShot(1500, self._reconnect_direct_stream)
+            return
+        if not has_network():
+            self.lbl_status.setText("Нет сети — жду восстановления…")
+            self._network_waits = getattr(self, "_network_waits", 0) + 1
+            if self._network_waits <= 6:
+                QTimer.singleShot(5000, self._retry_stream_when_online)
+            return
+        self._network_waits = 0
         self._start_video_download(self.current_song, allow_stream=True)
+
+    def _retry_stream_when_online(self) -> None:
+        if not self.current_song or self._video_active:
+            return
+        self._on_video_stream_retry(self._resume_position_ms)
+
+    def _reconnect_direct_stream(self) -> None:
+        """Переподключает IPTV/радио-поток по тому же URL."""
+        if (
+            not self.current_song
+            or self.current_song.source != "radio"
+            or not self.current_song.source_url
+            or self._lyrics_screen is None
+        ):
+            return
+        self._lyrics_screen.play_stream(self.current_song.source_url, "", [])
 
     def _on_stream_resolved(self, result) -> None:
         video_id, video_url, audio_url, headers, error = result

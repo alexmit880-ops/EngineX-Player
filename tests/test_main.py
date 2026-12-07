@@ -1412,6 +1412,24 @@ def test_prune_audio_cache_alias(tmp_path):
     assert new.exists() and not old.exists()
 
 
+def test_has_network(monkeypatch):
+    """Проверка сети не падает и различает доступность."""
+    import socket
+
+    class Conn:
+        def close(self):
+            return None
+
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: Conn())
+    assert main.has_network() is True
+
+    def down(*a, **k):
+        raise OSError("network down")
+
+    monkeypatch.setattr(socket, "create_connection", down)
+    assert main.has_network() is False
+
+
 def test_parse_m3u():
     """M3U-плейлист разбирается в каналы с группой и логотипом."""
     text = (
