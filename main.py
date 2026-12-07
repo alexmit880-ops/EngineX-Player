@@ -654,6 +654,18 @@ def draw_icon(
         p.drawLine(pt(0.2, 0.62), pt(0.2, 0.84))
         p.drawLine(pt(0.2, 0.84), pt(0.8, 0.84))
         p.drawLine(pt(0.8, 0.84), pt(0.8, 0.62))
+    elif kind == "sliders":
+        # три ползунка - понятнее шестерёнки на маленьком размере
+        for y, knob in ((0.3, 0.62), (0.5, 0.36), (0.7, 0.54)):
+            p.drawLine(pt(0.18, y), pt(0.82, y))
+            p.setBrush(QBrush(col))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawEllipse(QPointF(knob * u, y * u), 0.07 * u, 0.07 * u)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+    elif kind == "mix":
+        p.drawEllipse(QPointF(0.38 * u, 0.5 * u), 0.2 * u, 0.2 * u)
+        p.drawEllipse(QPointF(0.62 * u, 0.5 * u), 0.2 * u, 0.2 * u)
     p.end()
     _ICON_CACHE[key] = pm
     return pm
@@ -4732,7 +4744,7 @@ class LyricsScreen(QWidget):
             (self.btn_vmute, "volume"),
             (self.btn_full, "expand"),
             (self.btn_autoplay, "repeat"),
-            (self.btn_settings, "gear"),
+            (self.btn_settings, "sliders"),
         ):
             _button.setText("")
             set_button_icon(_button, _kind, 15)
@@ -6226,7 +6238,7 @@ class MusicWidget(QMainWindow):
         head.addWidget(self.btn_hide)
         head.addWidget(self.btn_close)
         for _button, _kind, _tip in (
-            (self.btn_settings, "gear", "Настройки"),
+            (self.btn_settings, "sliders", "Настройки"),
             (self.btn_hide, "minus", "Свернуть в трей"),
             (self.btn_close, "close", "Закрыть"),
         ):
@@ -6272,10 +6284,28 @@ class MusicWidget(QMainWindow):
         self.btn_stations.setFixedWidth(34)
         self.btn_stations.setToolTip("Интернет-радио (бесплатные станции)")
         self.btn_stations.clicked.connect(self._open_radio_stations)
+        # один стиль и одна высота у всех инструментов
+        for _button, _kind in (
+            (self.btn_history, "clock"),
+            (self.btn_liked, "heart_filled"),
+            (self.btn_replay, "repeat"),
+            (self.btn_radio_builder, "mix"),
+            (self.btn_local, "folder"),
+            (self.btn_stations, "radio"),
+        ):
+            _button.setText("")
+            set_button_icon(
+                _button,
+                _kind,
+                16,
+                "#ff2d55" if _button is self.btn_liked else "#ffffff",
+            )
+            style_round_button(_button, 32)
         self.cmb_source = QComboBox()
         self.cmb_source.addItem("YouTube", "youtube")
         self.cmb_source.addItem("SoundCloud", "soundcloud")
         self.cmb_source.setFixedWidth(96)
+        self.cmb_source.setFixedHeight(32)
         self.cmb_source.setStyleSheet(
             """
             QComboBox { color:#fff; background:rgba(255,255,255,0.10);
@@ -6293,6 +6323,9 @@ class MusicWidget(QMainWindow):
             QLineEdit:focus { border-color:#ff0; }
         """
         )
+        # строка поиска и кнопка - той же высоты, что и инструменты
+        self.ed_search.setFixedHeight(32)
+        self.btn_search.setFixedHeight(32)
         search_lay.addWidget(self.ed_search)
         search_lay.addWidget(self.btn_search)
         lay.addLayout(search_lay)
