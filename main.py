@@ -434,6 +434,22 @@ def safe_name(text: str, limit: int = 120) -> str:
     return cleaned[:limit] or "track"
 
 
+def splitter_proportions(sizes: list[int]) -> list[float]:
+    """Размеры панелей -> доли (чтобы пропорции не зависели от размера окна)."""
+    total = sum(max(0, int(x)) for x in sizes)
+    if total <= 0:
+        return []
+    return [round(max(0, int(x)) / total, 4) for x in sizes]
+
+
+def proportions_to_sizes(proportions: list[float], total: int) -> list[int]:
+    """Доли -> размеры панелей под текущую высоту/ширину."""
+    if not proportions or total <= 0:
+        return []
+    sizes = [max(1, int(total * p)) for p in proportions]
+    return sizes
+
+
 _ICON_CACHE: dict[tuple, QPixmap] = {}
 
 
@@ -5510,13 +5526,38 @@ class LyricsScreen(QWidget):
         if root_layout is not None:
             root_layout.setContentsMargins(0, 0, 0, 0)
             root_layout.setSpacing(0)
+        ancestors: set[int] = set()
+        parent = self.parentWidget()
+        while parent is not None:
+            ancestors.add(id(parent))
+            parent = parent.parentWidget()
         if central is not None:
             for child in central.findChildren(
                 QWidget, options=Qt.FindChildOption.FindDirectChildrenOnly
             ):
-                if child is not self and child.isVisible():
+                if (
+                    child is not self
+                    and id(child) not in ancestors
+                    and child.isVisible()
+                ):
                     child.hide()
                     self._fullscreen_hidden_main.append(child)
+        # видео живёт в главном сплиттере: прячем соседнюю панель, не сам сплиттер
+        main_split = getattr(self.window(), "main_split", None)
+        if main_split is not None:
+            self._saved_main_split_handle = main_split.handleWidth()
+            self._saved_main_split_sizes = main_split.sizes()
+            main_split.setHandleWidth(0)
+            for index in range(main_split.count()):
+                pane = main_split.widget(index)
+                if (
+                    pane is not None
+                    and pane is not self
+                    and not pane.isAncestorOf(self)
+                ):
+                    if pane.isVisible():
+                        pane.hide()
+                        self._fullscreen_hidden_main.append(pane)
         lay = self.layout()
         self._saved_panel_margins = lay.contentsMargins() if lay is not None else None
         self._saved_panel_spacing = lay.spacing() if lay is not None else 0
@@ -5562,6 +5603,9 @@ class LyricsScreen(QWidget):
         self.window().showFullScreen()
         set_button_icon(self.btn_full, "compress", 15)
         self.split_video.setSizes([1, 0])
+        main_split = getattr(self.window(), "main_split", None)
+        if main_split is not None:
+            main_split.setSizes([1, 0])
         self._layout_video_overlays()
         self._controls_timer.start()
 
@@ -5621,6 +5665,11 @@ class LyricsScreen(QWidget):
         self.split_video.setHandleWidth(getattr(self, "_saved_split_handle", 8))
         if getattr(self, "_saved_split_sizes", None):
             self.split_video.setSizes(self._saved_split_sizes)
+        main_split = getattr(self.window(), "main_split", None)
+        if main_split is not None:
+            main_split.setHandleWidth(getattr(self, "_saved_main_split_handle", 8))
+            if getattr(self, "_saved_main_split_sizes", None):
+                main_split.setSizes(self._saved_main_split_sizes)
         for grip in getattr(self, "_fullscreen_grips", []):
             grip.show()
             grip.raise_()
@@ -6102,6 +6151,19 @@ class MusicWidget(QMainWindow):
         saved_geometry = self.settings.value("window_geometry")
         if saved_geometry is not None:
             self.restoreGeometry(saved_geometry)
+        self._layout_save_timer = QTimer(self)
+        self._layout_save_timer.setSingleShot(True)
+        self._layout_save_timer.setInterval(800)
+        self._layout_save_timer.timeout.connect(self._save_layout_state)
+        self.main_split.splitterMoved.connect(
+            lambda *_: self._layout_save_timer.start()
+        )
+        if self._lyrics_screen is not None:
+            self._lyrics_screen.split_video.splitterMoved.connect(
+                lambda *_: self._layout_save_timer.start()
+            )
+        # пропорции применяем после show(): до него у сплиттеров нет размера
+        QTimer.singleShot(0, self._restore_splitter_proportions)
         self._log_ui_metrics()
         self._build_tray()
         self._check_dependencies()
@@ -6277,19 +6339,17 @@ class MusicWidget(QMainWindow):
         self._lyrics_screen.btn_autoplay.blockSignals(True)
         self._lyrics_screen.btn_autoplay.setChecked(self._autoplay)
         self._lyrics_screen.btn_autoplay.blockSignals(False)
-        lay.addWidget(self._lyrics_screen, 3)
+        # видео-панель попадёт в главный сплиттер ниже (вместе со списками)
 
         # результаты поиска
         self.lbl_results = QLabel("Результаты поиска")
         self.lbl_results.setStyleSheet(
             "color:#aaa; font-size:11px; font-weight:600; letter-spacing:1px;"
         )
-        lay.addWidget(self.lbl_results)
+        self.lbl_results.setText("Результаты поиска")
 
         self.list_results = SongListWidget()
         self.list_results.song_clicked.connect(self._play_song)
-        self.list_results.setMaximumHeight(160)
-        lay.addWidget(self.list_results)
 
         # === сейчас играет ===
         self.frame_now = QFrame()
@@ -6442,19 +6502,39 @@ class MusicWidget(QMainWindow):
         self.lbl_status.setStyleSheet("color:#ff0; font-size:11px;")
         now_lay.addWidget(self.lbl_status, 0, Qt.AlignmentFlag.AlignBottom)
 
-        lay.addWidget(self.frame_now)
-
         # === похожие треки ===
         self.lbl_similar = QLabel("Похожие треки")
         self.lbl_similar.setStyleSheet(
             "color:#aaa; font-size:11px; font-weight:600; letter-spacing:1px;"
         )
-        lay.addWidget(self.lbl_similar)
 
         self.list_similar = SongListWidget()
         self.list_similar.song_clicked.connect(self._play_song)
-        self.list_similar.setMaximumHeight(120)
-        lay.addWidget(self.list_similar)
+
+        # нижняя область (списки + сейчас играет) в одном сплиттере с видео:
+        # границы тянутся мышкой, пропорции сохраняются
+        self.lower_panel = QWidget()
+        lower_lay = QVBoxLayout(self.lower_panel)
+        lower_lay.setContentsMargins(0, 0, 0, 0)
+        lower_lay.setSpacing(8)
+        lower_lay.addWidget(self.lbl_results)
+        lower_lay.addWidget(self.list_results, 3)
+        lower_lay.addWidget(self.frame_now, 0)
+        lower_lay.addWidget(self.lbl_similar)
+        lower_lay.addWidget(self.list_similar, 2)
+
+        self.main_split = QSplitter(Qt.Orientation.Vertical)
+        self.main_split.setChildrenCollapsible(False)
+        self.main_split.setHandleWidth(8)
+        self.main_split.setStyleSheet(
+            "QSplitter::handle { background: rgba(255,255,255,0.14); }"
+            "QSplitter::handle:hover { background: #ff2d55; }"
+        )
+        self.main_split.addWidget(self._lyrics_screen)
+        self.main_split.addWidget(self.lower_panel)
+        self.main_split.setStretchFactor(0, 3)
+        self.main_split.setStretchFactor(1, 1)
+        lay.addWidget(self.main_split, 3)
 
         # === библиотека: понравившиеся, дизлайки, история, replay ===
         self.library_panel = QWidget()
@@ -6545,8 +6625,8 @@ class MusicWidget(QMainWindow):
         lay.addWidget(self.home_panel)
 
         # нижняя навигация как в Spotify
-        nav_bar = QWidget()
-        nav_lay = QHBoxLayout(nav_bar)
+        self.nav_bar = QWidget()
+        nav_lay = QHBoxLayout(self.nav_bar)
         nav_lay.setContentsMargins(0, 2, 0, 2)
         nav_lay.setSpacing(4)
         self.btn_nav_home = QPushButton("🏠  Главная")
@@ -6568,7 +6648,7 @@ class MusicWidget(QMainWindow):
         self.btn_nav_search.clicked.connect(lambda: self._set_view("search"))
         self.btn_nav_library.clicked.connect(lambda: self._set_view("library"))
         self.btn_nav_search.setChecked(True)
-        lay.addWidget(nav_bar)
+        lay.addWidget(self.nav_bar)
 
         # компактный режим
         self.btn_compact = QPushButton("▲ компакт")
@@ -6584,7 +6664,8 @@ class MusicWidget(QMainWindow):
 
         self._compact = False
         self._full_height = 700
-        self._compact_height = 200
+        # хватает на шапку, экран видео и панель управления
+        self._compact_height = 400
 
         # невидимые ручки по краям: окно растягивается мышкой, как в MPC
         self._grips: list[ResizeGrip] = []
@@ -6628,6 +6709,32 @@ class MusicWidget(QMainWindow):
         # другой монитор = другой DPI: перерисовываем иконки заново
         refresh_all_icons()
         self._log_ui_metrics()
+
+    def _splitter_pairs(self) -> list[tuple[str, QSplitter]]:
+        pairs = [("main_split_ratio", self.main_split)]
+        if self._lyrics_screen is not None:
+            pairs.append(("video_split_ratio", self._lyrics_screen.split_video))
+        return pairs
+
+    def _restore_splitter_proportions(self) -> None:
+        for key, splitter in self._splitter_pairs():
+            raw = str(self.settings.value(key, "") or "")
+            try:
+                proportions = [float(x) for x in raw.split(",") if x.strip()]
+            except ValueError:
+                continue
+            if proportions:
+                splitter.setSizes(
+                    proportions_to_sizes(proportions, max(1, splitter.height()))
+                )
+
+    def _save_layout_state(self) -> None:
+        if self._compact:
+            return  # в компакте пропорции не те
+        for key, splitter in self._splitter_pairs():
+            proportions = splitter_proportions(splitter.sizes())
+            if proportions:
+                self.settings.setValue(key, ",".join(f"{p:.4f}" for p in proportions))
 
     def _log_ui_metrics(self) -> None:
         screen = self.screen() or QApplication.primaryScreen()
@@ -8312,6 +8419,7 @@ class MusicWidget(QMainWindow):
         self._compact = not self._compact
         if self._compact:
             self._full_height = self.height()
+            self._compact_split_sizes = self.main_split.sizes()
         target = self._compact_height if self._compact else self._full_height
         self.btn_compact.setText("▼ развернуть" if self._compact else "▲ компакт")
         for w in (
@@ -8330,6 +8438,18 @@ class MusicWidget(QMainWindow):
             self.list_similar,
         ):
             w.setVisible(not self._compact)
+        # в компакте остаются только экран и транспорт
+        self.home_panel.setVisible(not self._compact and self._view == "home")
+        self.library_panel.setVisible(not self._compact and self._view == "library")
+        self.nav_bar.setVisible(not self._compact)
+        if self._compact:
+            # видео забирает всё, снизу - только «сейчас играет» с кнопками
+            self.main_split.setHandleWidth(0)
+            self.main_split.setSizes([max(140, self.height() - 230), 120])
+        else:
+            self.main_split.setHandleWidth(8)
+            if getattr(self, "_compact_split_sizes", None):
+                self.main_split.setSizes(self._compact_split_sizes)
         self._compact_anim = QPropertyAnimation(self, b"maximumHeight")
         self._compact_anim.setDuration(250)
         self._compact_anim.setEasingCurve(QEasingCurve.Type.InOutQuad)
@@ -8389,6 +8509,7 @@ class MusicWidget(QMainWindow):
     def closeEvent(self, event) -> None:  # type: ignore[override]
         if not self.isFullScreen() and not self._compact:
             self.settings.setValue("window_geometry", self.saveGeometry())
+        self._save_layout_state()
         # если есть трей — сворачиваемся туда, а не завершаемся
         if not self._force_quit and self._tray is not None:
             event.ignore()

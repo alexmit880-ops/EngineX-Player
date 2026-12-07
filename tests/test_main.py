@@ -1530,6 +1530,17 @@ def test_draw_icon_hidpi(qapp):
     assert main.draw_icon("play", 24, dpr=1.0) is not pixmap
 
 
+def test_splitter_proportions_roundtrip():
+    """Пропорции сплиттера сохраняются и восстанавливаются при другом размере."""
+    props = main.splitter_proportions([600, 200])
+    assert props == [0.75, 0.25]
+    assert main.proportions_to_sizes(props, 800) == [600, 200]
+    assert main.proportions_to_sizes(props, 1600) == [1200, 400]
+    assert main.splitter_proportions([0, 0]) == []
+    assert main.proportions_to_sizes([], 800) == []
+    assert main.proportions_to_sizes([1.0], 0) == []
+
+
 def test_music_norm_filter_modes():
     """Нормализация музыки: один выбор из трёх, loudnorm возвращает 48 кГц."""
     loud = main.music_norm_filter("loudnorm")
