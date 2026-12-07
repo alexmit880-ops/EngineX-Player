@@ -1353,6 +1353,75 @@ def test_pick_stream_formats():
     assert main.pick_stream_formats(formats[:3], 0) is None  # нет аудио
 
 
+def test_mpv_audio_chain_stereo_upmix():
+    """Стерео-источник в 5.1 сначала апмиксуется, потом приводится к layout."""
+    chain = main.mpv_audio_chain(True, 2)
+    assert chain.startswith("lavfi=[")
+    assert "surround" in chain
+    assert chain.index("surround") < chain.index("aformat=channel_layouts=5.1")
+    assert "alimiter" in chain
+
+
+def test_mpv_audio_chain_true_51_no_upmix():
+    """Настоящий 5.1 не апмиксуется."""
+    chain = main.mpv_audio_chain(True, 6)
+    assert "surround" not in chain
+    assert "aformat=channel_layouts=5.1" in chain
+
+
+def test_mpv_audio_chain_calibration():
+    """Калибровка добавляет уровни (pan) и задержки (adelay)."""
+    chain = main.mpv_audio_chain(
+        True,
+        6,
+        dist_m=[2.5, 2.5, 2.4, 2.0, 1.4, 1.4],
+        trim_db=[0, 0, 0, 0, 0, 0],
+        center_boost_db=2.0,
+    )
+    assert "pan=5.1|" in chain
+    assert "FC=1.259*FC" in chain
+    assert "adelay=" in chain
+
+    plain = main.mpv_audio_chain(True, 6)
+    assert "pan=" not in plain
+    assert "adelay=" not in plain
+
+
+def test_mpv_audio_chain_non_surround_uses_profile():
+    """Без 5.1 используется только профиль stereowiden/crossfeed."""
+    assert main.mpv_audio_chain(False, 2, "crossfeed") == "crossfeed"
+    assert main.mpv_audio_chain(False, 2, "") == ""
+
+
+def test_load_calibration_parses_and_defaults():
+    """Калибровка читается из настроек с разумными значениями по умолчанию."""
+
+    class Fake:
+        def __init__(self, data):
+            self.data = data
+
+        def value(self, key, default=None):
+            return self.data.get(key, default)
+
+    dist, trim, center = main.load_calibration(
+        Fake(
+            {
+                "calib_dist": "1.0,2.0,3.0,4.0,5.0,6.0",
+                "calib_trim": "1,2",
+                "calib_center": "1.5",
+            }
+        )
+    )
+    assert dist == [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    assert trim == [1.0, 2.0, 0.0, 0.0, 0.0, 0.0]
+    assert center == 1.5
+
+    dist, trim, center = main.load_calibration(Fake({}))
+    assert dist == [2.0] * 6
+    assert trim == [0.0] * 6
+    assert center == 0.0
+
+
 def test_mpv_audio_filter_by_profile():
     """Профили звука переходят в фильтры mpv."""
     assert main.mpv_audio_filter("cinema") == "stereowiden"

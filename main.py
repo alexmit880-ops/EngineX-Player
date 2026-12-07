@@ -70,6 +70,7 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QSplitter,
     QGridLayout,
+    QDoubleSpinBox,
 )
 
 try:
@@ -1350,6 +1351,68 @@ def mpv_audio_filter(profile: str) -> str:
         "cinema": "stereowiden",
         "headphones": "crossfeed",
     }.get(profile or "stereo", "")
+
+
+MPV_CHANNELS = ["FL", "FR", "FC", "LFE", "BL", "BR"]
+
+
+def load_calibration(settings) -> tuple[list[float], list[float], float]:
+    """Читает калибровку 5.1: расстояния (м), уровни (дБ), буст центра (дБ)."""
+
+    def parse(key: str, default: float) -> list[float]:
+        raw = str(settings.value(key, "") or "")
+        try:
+            values = [float(x) for x in raw.split(",") if x.strip()]
+        except ValueError:
+            values = []
+        return (values + [default] * 6)[:6]
+
+    try:
+        center = float(settings.value("calib_center", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        center = 0.0
+    return parse("calib_dist", 2.0), parse("calib_trim", 0.0), center
+
+
+def mpv_audio_chain(
+    surround: bool,
+    source_channels: int = 0,
+    profile_filter: str = "",
+    dist_m: Optional[list[float]] = None,
+    trim_db: Optional[list[float]] = None,
+    center_boost_db: float = 0.0,
+    limiter: float = 0.97,
+) -> str:
+    """Строка af для mpv.
+
+    В 5.1: стерео-источник апмиксуется (surround), для настоящего 5.1 -
+    только приведение layout. Затем уровни (pan), задержки (adelay) и лимитер.
+    Профили stereowiden/crossfeed в 5.1 не применяются: они для стерео/наушников.
+    """
+    if not surround:
+        return profile_filter
+    parts: list[str] = []
+    if 0 < int(source_channels) <= 2:
+        parts.append("surround")  # стерео -> 5.1 (центр, тыл и LFE)
+    parts.append("aformat=channel_layouts=5.1")
+    dist = list(dist_m or [0.0] * 6)
+    trim = list(trim_db or [0.0] * 6)
+    gains = [
+        10 ** ((db + (center_boost_db if i == 2 else 0.0)) / 20)
+        for i, db in enumerate(trim)
+    ]
+    if any(abs(g - 1.0) > 0.005 for g in gains):
+        pan = "pan=5.1|" + "|".join(
+            f"{ch}={gain:.3f}*{ch}"
+            for ch, gain in zip(MPV_CHANNELS, gains, strict=False)
+        )
+        parts.append(pan)
+    if dist and max(dist) > 0:
+        delays = [round((max(dist) - d) / 343.0 * 1000) for d in dist]
+        if any(ms > 0 for ms in delays):
+            parts.append("adelay=" + "|".join(str(ms) for ms in delays))
+    parts.append(f"alimiter=limit={limiter}")
+    return "lavfi=[" + ",".join(parts) + "]"
 
 
 def mpv_launch_args(
@@ -3394,6 +3457,7 @@ class MpvEngine(QObject):
 
     position_changed = pyqtSignal(int)
     duration_changed = pyqtSignal(int)
+    audio_params_changed = pyqtSignal(int)  # число каналов источника
     playing_changed = pyqtSignal(bool)
     loaded = pyqtSignal()
     finished = pyqtSignal()
@@ -3410,6 +3474,7 @@ class MpvEngine(QObject):
         self._pipe = ""
         self._duration_ms = 0
         self._position_ms = 0
+        self._source_channels = 0
         self._paused = False
         self._muted = False
         self._volume = 80
@@ -3564,6 +3629,8 @@ class MpvEngine(QObject):
         self._send(["set_property", name, value])
 
     def set_audio_filter(self, name: str) -> None:
+        # af заменяется целиком, а не дописывается к предыдущему
+        log_video(f"mpv af={name or '(off)'}")
         self._send(["set_property", "af", name or ""])
 
     def set_audio_channels(self, channels: str) -> None:
@@ -3571,6 +3638,9 @@ class MpvEngine(QObject):
 
     def position_ms(self) -> int:
         return self._position_ms
+
+    def audio_source_channels(self) -> int:
+        return self._source_channels
 
     def duration_ms(self) -> int:
         return self._duration_ms
@@ -3610,6 +3680,26 @@ class MpvEngine(QObject):
             log_video(f"mpv vo-configured={payload.get('data')}")
         elif request == 5:
             log_video(f"mpv current-vo={payload.get('data')}")
+        elif request == 7 and isinstance(payload.get("data"), dict):
+            params = payload["data"]
+            log_video(
+                "mpv audio-params "
+                f"format={params.get('format')} "
+                f"channels={params.get('channel-count')} "
+                f"rate={params.get('sample-rate')}"
+            )
+        elif request == 8 and isinstance(payload.get("data"), list):
+            channels = 0
+            for track in payload["data"]:
+                if track.get("type") == "audio" and track.get("selected", True):
+                    channels = int(
+                        track.get("demux-channel-count") or track.get("channels") or 0
+                    )
+                    log_video(f"mpv audio track: {track}")
+                    break
+            self._source_channels = channels
+            log_video(f"mpv source audio channels={channels}")
+            self.audio_params_changed.emit(channels)
         elif request == 6 and isinstance(payload.get("data"), dict):
             params = payload["data"]
             log_video(
@@ -3623,6 +3713,8 @@ class MpvEngine(QObject):
             self._send(["get_property", "vo-configured"], request_id=4)
             self._send(["get_property", "current-vo"], request_id=5)
             self._send(["get_property", "video-params"], request_id=6)
+            self._send(["get_property", "audio-params"], request_id=7)
+            self._send(["get_property", "track-list"], request_id=8)
             self.loaded.emit()
         elif event == "end-file":
             reason = payload.get("reason") or ""
@@ -4260,6 +4352,7 @@ class LyricsScreen(QWidget):
         self._mpv.loaded.connect(self._on_mpv_loaded)
         self._mpv.finished.connect(self.video_finished.emit)
         self._mpv.failed.connect(self._on_mpv_failed)
+        self._mpv.audio_params_changed.connect(self._on_audio_params)
 
     def play_stream(self, video_url: str, audio_url: str, headers: list) -> None:
         """Мгновенный старт: mpv играет прямые потоки, пока ничего не скачано."""
@@ -4300,16 +4393,31 @@ class LyricsScreen(QWidget):
         settings = QSettings("SubQ", "YouTubeMusicWidget")
         profile = str(settings.value("audio_profile", "stereo") or "stereo")
         surround = str(settings.value("mpv_51", "false")).lower() == "true"
+        drc = str(settings.value("ac3_drc", "movie") or "movie")
+        drc_scale = {"off": 0.0, "movie": 0.5, "night": 1.0}.get(drc, 0.5)
+        self._mpv.set_property("ad-lavc-o", f"drc_scale={drc_scale}")
         if surround:
-            # 5.1: приводим к нужному layout, страхуем от клиппинга, DRC как в кино
+            dist, trim, center = load_calibration(settings)
             self._mpv.set_audio_filter(
-                "lavfi=[aformat=channel_layouts=5.1,alimiter=limit=0.97]"
+                mpv_audio_chain(
+                    True,
+                    self._mpv.audio_source_channels(),
+                    profile,
+                    dist,
+                    trim,
+                    center,
+                )
             )
-            self._mpv.set_property("ad-lavc-o", "drc_scale=0.5")
             self._mpv.set_audio_channels("5.1")
         else:
+            # stereowiden/crossfeed - только для стерео/наушников
             self._mpv.set_audio_filter(mpv_audio_filter(profile))
             self._mpv.set_audio_channels("auto")
+
+    def _on_audio_params(self, _channels: int) -> None:
+        settings = QSettings("SubQ", "YouTubeMusicWidget")
+        if str(settings.value("mpv_51", "false")).lower() == "true":
+            self._apply_mpv_audio()
 
     def _on_mpv_loaded(self) -> None:
         self._video_active = True
@@ -4986,6 +5094,113 @@ class ResizeGrip(QWidget):
         self._start_pos = None
         self._start_geo = None
         super().mouseReleaseEvent(event)
+
+
+class MpvCalibrationDialog(QDialog):
+    """Калибровка 5.1: расстояния до колонок, уровни, центр и DRC."""
+
+    NAMES = [
+        "FL левый",
+        "FR правый",
+        "FC центр",
+        "LFE сабвуфер",
+        "BL тыл левый",
+        "BR тыл правый",
+    ]
+
+    def __init__(self, settings, parent=None) -> None:
+        super().__init__(parent)
+        self.settings = settings
+        self.setWindowTitle("Калибровка звука 5.1")
+        self.resize(440, 460)
+        lay = QVBoxLayout(self)
+
+        info = QLabel(
+            "Измерьте рулеткой расстояние от места прослушивания до каждой "
+            "колонки. Уровни задаются по шумомеру (или на слух) в дБ. "
+            "Задержки компенсируют разницу расстояний."
+        )
+        info.setWordWrap(True)
+        lay.addWidget(info)
+
+        dist, trim, center = load_calibration(settings)
+        grid = QGridLayout()
+        grid.addWidget(QLabel("Канал"), 0, 0)
+        grid.addWidget(QLabel("Расстояние"), 0, 1)
+        grid.addWidget(QLabel("Уровень"), 0, 2)
+        self.dist_spins: list[QDoubleSpinBox] = []
+        self.trim_spins: list[QDoubleSpinBox] = []
+        for i, name in enumerate(self.NAMES):
+            grid.addWidget(QLabel(name), i + 1, 0)
+            distance = QDoubleSpinBox()
+            distance.setRange(0.3, 15.0)
+            distance.setDecimals(2)
+            distance.setSingleStep(0.1)
+            distance.setSuffix(" м")
+            distance.setValue(dist[i])
+            level = QDoubleSpinBox()
+            level.setRange(-12.0, 12.0)
+            level.setDecimals(1)
+            level.setSingleStep(0.5)
+            level.setSuffix(" дБ")
+            level.setValue(trim[i])
+            grid.addWidget(distance, i + 1, 1)
+            grid.addWidget(level, i + 1, 2)
+            self.dist_spins.append(distance)
+            self.trim_spins.append(level)
+        lay.addLayout(grid)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Буст центра:"))
+        self.center_spin = QDoubleSpinBox()
+        self.center_spin.setRange(-12.0, 12.0)
+        self.center_spin.setDecimals(1)
+        self.center_spin.setSingleStep(0.5)
+        self.center_spin.setSuffix(" дБ")
+        self.center_spin.setValue(center)
+        row.addWidget(self.center_spin)
+        row.addWidget(QLabel("DRC AC-3:"))
+        self.drc_combo = QComboBox()
+        self.drc_combo.addItems(["off", "movie", "night"])
+        current = str(settings.value("ac3_drc", "movie") or "movie")
+        self.drc_combo.setCurrentText(
+            current if current in ("off", "movie", "night") else "movie"
+        )
+        row.addWidget(self.drc_combo)
+        row.addStretch()
+        lay.addLayout(row)
+        lay.addStretch()
+
+        buttons = QHBoxLayout()
+        reset = QPushButton("Сброс")
+        reset.clicked.connect(self._reset)
+        cancel = QPushButton("Отмена")
+        cancel.clicked.connect(self.reject)
+        apply_button = QPushButton("Применить")
+        apply_button.clicked.connect(self.accept)
+        buttons.addWidget(reset)
+        buttons.addStretch()
+        buttons.addWidget(cancel)
+        buttons.addWidget(apply_button)
+        lay.addLayout(buttons)
+
+    def _reset(self) -> None:
+        for spin in self.dist_spins:
+            spin.setValue(2.0)
+        for spin in self.trim_spins:
+            spin.setValue(0.0)
+        self.center_spin.setValue(0.0)
+        self.drc_combo.setCurrentText("movie")
+
+    def save(self) -> None:
+        self.settings.setValue(
+            "calib_dist", ",".join(f"{s.value():.2f}" for s in self.dist_spins)
+        )
+        self.settings.setValue(
+            "calib_trim", ",".join(f"{s.value():.1f}" for s in self.trim_spins)
+        )
+        self.settings.setValue("calib_center", self.center_spin.value())
+        self.settings.setValue("ac3_drc", self.drc_combo.currentText())
 
 
 class MusicWidget(QMainWindow):
@@ -6961,6 +7176,8 @@ class MusicWidget(QMainWindow):
             str(self.settings.value("mpv_51", "false")).lower() == "true"
         )
         surround.triggered.connect(self._toggle_mpv_51)
+        calibration = audio.addAction("Калибровка 5.1…")
+        calibration.triggered.connect(self._show_calibration)
         video_menu = menu.addMenu("Видео")
         stream = video_menu.addAction("Смотреть сразу (поток)")
         stream.setCheckable(True)
@@ -6988,6 +7205,14 @@ class MusicWidget(QMainWindow):
         self.lbl_status.setText(
             "Видео: поток" if enabled else "Видео: с загрузкой и кэшем"
         )
+
+    def _show_calibration(self) -> None:
+        dialog = MpvCalibrationDialog(self.settings, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            dialog.save()
+            if self._lyrics_screen is not None:
+                self._lyrics_screen._apply_mpv_audio()
+            self.lbl_status.setText("Звук: калибровка 5.1 применена")
 
     def _toggle_mpv_51(self, checked: bool) -> None:
         self.settings.setValue("mpv_51", "true" if checked else "false")
