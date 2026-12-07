@@ -1468,6 +1468,7 @@ def mpv_launch_args(
         "--hwdec=auto-safe",
         "--cache=yes",
         "--demuxer-max-bytes=64MiB",
+        "--audio-samplerate=48000",
         # качество картинки: лучшее масштабирование, плавность, HDR->SDR
         "--profile=high-quality",
         "--scale=ewa_lanczossharp",
@@ -5642,6 +5643,7 @@ class MusicWidget(QMainWindow):
         self._prefetched_song: Optional[Song] = None
         self._prefetched_file: Optional[str] = None
         self._prefetch_worker: Optional[DownloadWorker] = None
+        self._prefetch_gen = 0
         self._local_video_worker: Optional[VideoPrepareWorker] = None
         self._video_pending_id: Optional[str] = None
         self._audio_dir = str(Path(self._temp_dir) / "audio")
@@ -6908,6 +6910,8 @@ class MusicWidget(QMainWindow):
     def _clear_prefetch(self) -> None:
         self._prefetched_song = None
         self._prefetched_file = None
+        self._prefetch_worker = None
+        self._prefetch_gen += 1
         if hasattr(self.player, "clear_playlist"):
             self.player.clear_playlist()
 
@@ -6936,11 +6940,18 @@ class MusicWidget(QMainWindow):
         self._prefetch_worker = DownloadWorker(
             candidate, self._audio_dir, profile=self._audio_profile
         )
-        self._prefetch_worker.finished.connect(self._on_prefetch_done)
+        gen = self._prefetch_gen
+        self._prefetch_worker.finished.connect(
+            lambda result, g=gen: self._on_prefetch_done(result, g)
+        )
         self._track_worker(self._prefetch_worker)
         self._prefetch_worker.start()
 
-    def _on_prefetch_done(self, result) -> None:
+    def _on_prefetch_done(self, result, gen: int = -1) -> None:
+        if gen != self._prefetch_gen:
+            # пока качали, трек сменили/остановили - не вставляем в новый плейлист
+            log_video("prefetch discarded (generation changed)")
+            return
         video_id, path, error = result
         self._prefetch_worker = None
         if not self.current_song or not self._radio_enabled:
