@@ -23,6 +23,7 @@ from PyQt6.QtCore import (
     QStringListModel,
     pyqtSignal,
     QPoint,
+    QPointF,
     QRect,
     QSize,
     QUrl,
@@ -38,6 +39,7 @@ from PyQt6.QtGui import (
     QFont,
     QIcon,
     QPainter,
+    QPen,
     QColor,
     QBrush,
     QPainterPath,
@@ -430,6 +432,235 @@ def safe_name(text: str, limit: int = 120) -> str:
 
     cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", text or "").strip("_")
     return cleaned[:limit] or "track"
+
+
+_ICON_CACHE: dict[tuple[str, int, str], QPixmap] = {}
+
+
+def draw_icon(kind: str, size: int = 20, color: str = "#ffffff") -> QPixmap:
+    """Векторная монохромная иконка (рисуется QPainter-ом вместо эмодзи)."""
+    key = (kind, size, color)
+    cached = _ICON_CACHE.get(key)
+    if cached is not None:
+        return cached
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    col = QColor(color)
+    pen = QPen(col)
+    pen.setWidthF(max(1.3, size / 12))
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    u = float(size)
+
+    def pt(x: float, y: float) -> QPointF:
+        return QPointF(x * u, y * u)
+
+    def poly(points: list[tuple[float, float]], fill: bool = True) -> None:
+        if fill:
+            p.setBrush(QBrush(col))
+            p.setPen(Qt.PenStyle.NoPen)
+        p.drawPolygon([pt(x, y) for x, y in points])
+        if fill:
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+
+    if kind in ("play", "pause", "stop"):
+        if kind == "play":
+            poly([(0.34, 0.22), (0.78, 0.5), (0.34, 0.78)])
+        elif kind == "pause":
+            p.setBrush(QBrush(col))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawRoundedRect(QRectF(0.3 * u, 0.24 * u, 0.13 * u, 0.52 * u), 2, 2)
+            p.drawRoundedRect(QRectF(0.57 * u, 0.24 * u, 0.13 * u, 0.52 * u), 2, 2)
+        else:
+            p.setBrush(QBrush(col))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawRoundedRect(QRectF(0.3 * u, 0.3 * u, 0.4 * u, 0.4 * u), 2, 2)
+    elif kind in ("prev", "next"):
+        if kind == "next":
+            poly([(0.3, 0.25), (0.64, 0.5), (0.3, 0.75)])
+            p.setBrush(QBrush(col))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawRoundedRect(QRectF(0.67 * u, 0.25 * u, 0.07 * u, 0.5 * u), 2, 2)
+        else:
+            poly([(0.7, 0.25), (0.36, 0.5), (0.7, 0.75)])
+            p.setBrush(QBrush(col))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawRoundedRect(QRectF(0.26 * u, 0.25 * u, 0.07 * u, 0.5 * u), 2, 2)
+    elif kind in ("heart", "heart_filled"):
+        heart = QPainterPath()
+        heart.moveTo(pt(0.5, 0.82))
+        heart.cubicTo(pt(0.08, 0.56), pt(0.15, 0.16), pt(0.5, 0.35))
+        heart.cubicTo(pt(0.85, 0.16), pt(0.92, 0.56), pt(0.5, 0.82))
+        if kind == "heart_filled":
+            p.setBrush(QBrush(col))
+            p.setPen(Qt.PenStyle.NoPen)
+        p.drawPath(heart)
+    elif kind == "thumb_down":
+        p.drawRoundedRect(QRectF(0.18 * u, 0.22 * u, 0.2 * u, 0.34 * u), 2, 2)
+        thumb = QPainterPath()
+        thumb.moveTo(pt(0.42, 0.56))
+        thumb.lineTo(pt(0.58, 0.82))
+        thumb.lineTo(pt(0.72, 0.56))
+        thumb.lineTo(pt(0.72, 0.22))
+        thumb.lineTo(pt(0.42, 0.22))
+        thumb.closeSubpath()
+        p.drawPath(thumb)
+    elif kind in ("volume", "mute"):
+        p.setBrush(QBrush(col))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawPolygon(
+            [
+                pt(0.14, 0.38),
+                pt(0.3, 0.38),
+                pt(0.48, 0.22),
+                pt(0.48, 0.78),
+                pt(0.3, 0.62),
+                pt(0.14, 0.62),
+            ]
+        )
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        if kind == "volume":
+            p.drawArc(QRectF(0.4 * u, 0.32 * u, 0.34 * u, 0.36 * u), -60 * 16, 120 * 16)
+            p.drawArc(QRectF(0.3 * u, 0.22 * u, 0.54 * u, 0.56 * u), -60 * 16, 120 * 16)
+        else:
+            p.drawLine(pt(0.62, 0.38), pt(0.82, 0.62))
+            p.drawLine(pt(0.82, 0.38), pt(0.62, 0.62))
+    elif kind == "cc":
+        p.drawRoundedRect(QRectF(0.12 * u, 0.25 * u, 0.76 * u, 0.5 * u), 3, 3)
+        font = QFont()
+        font.setPixelSize(max(6, int(0.22 * u)))
+        font.setBold(True)
+        p.setFont(font)
+        p.drawText(QRectF(0, 0.25 * u, u, 0.5 * u), Qt.AlignmentFlag.AlignCenter, "CC")
+    elif kind == "gear":
+        import math
+
+        p.drawEllipse(QPointF(0.5 * u, 0.5 * u), 0.13 * u, 0.13 * u)
+        for i in range(8):
+            ang = i * math.pi / 4
+            p.drawLine(
+                pt(0.5 + 0.21 * math.cos(ang), 0.5 + 0.21 * math.sin(ang)),
+                pt(0.5 + 0.31 * math.cos(ang), 0.5 + 0.31 * math.sin(ang)),
+            )
+    elif kind in ("expand", "compress"):
+        inset = 0.34 if kind == "compress" else 0.16
+        sign = -1 if kind == "compress" else 1
+        for cx, cy, dx, dy in (
+            (inset, inset, 1, 1),
+            (1 - inset, inset, -1, 1),
+            (inset, 1 - inset, 1, -1),
+            (1 - inset, 1 - inset, -1, -1),
+        ):
+            p.drawLine(pt(cx, cy), pt(cx + sign * dx * 0.18, cy))
+            p.drawLine(pt(cx, cy), pt(cx, cy + sign * dy * 0.18))
+    elif kind == "repeat":
+        p.drawArc(QRectF(0.22 * u, 0.28 * u, 0.56 * u, 0.44 * u), 30 * 16, 300 * 16)
+        poly([(0.66, 0.24), (0.82, 0.3), (0.7, 0.44)])
+    elif kind == "shuffle":
+        p.drawLine(pt(0.2, 0.3), pt(0.78, 0.7))
+        p.drawLine(pt(0.2, 0.7), pt(0.78, 0.3))
+        poly([(0.7, 0.22), (0.84, 0.3), (0.74, 0.42)])
+        poly([(0.7, 0.78), (0.84, 0.7), (0.74, 0.58)])
+    elif kind == "mic":
+        p.drawRoundedRect(
+            QRectF(0.38 * u, 0.16 * u, 0.24 * u, 0.36 * u), 0.12 * u, 0.12 * u
+        )
+        p.drawArc(QRectF(0.26 * u, 0.32 * u, 0.48 * u, 0.38 * u), 180 * 16, 180 * 16)
+        p.drawLine(pt(0.5, 0.7), pt(0.5, 0.84))
+    elif kind == "film":
+        p.drawRoundedRect(QRectF(0.14 * u, 0.24 * u, 0.72 * u, 0.52 * u), 2, 2)
+        p.setBrush(QBrush(col))
+        p.setPen(Qt.PenStyle.NoPen)
+        for x in (0.2, 0.72):
+            for y in (0.3, 0.47, 0.64):
+                p.drawRect(QRectF(x * u, y * u, 0.07 * u, 0.07 * u))
+    elif kind == "folder":
+        folder = QPainterPath()
+        folder.moveTo(pt(0.14, 0.3))
+        folder.lineTo(pt(0.4, 0.3))
+        folder.lineTo(pt(0.46, 0.38))
+        folder.lineTo(pt(0.86, 0.38))
+        folder.lineTo(pt(0.86, 0.74))
+        folder.lineTo(pt(0.14, 0.74))
+        folder.closeSubpath()
+        p.drawPath(folder)
+    elif kind == "radio":
+        p.setBrush(QBrush(col))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QPointF(0.5 * u, 0.56 * u), 0.09 * u, 0.09 * u)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawArc(QRectF(0.26 * u, 0.32 * u, 0.48 * u, 0.48 * u), 140 * 16, 260 * 16)
+        p.drawArc(QRectF(0.14 * u, 0.2 * u, 0.72 * u, 0.72 * u), 140 * 16, 260 * 16)
+        p.drawLine(pt(0.38, 0.3), pt(0.68, 0.16))
+    elif kind == "search":
+        p.drawEllipse(QPointF(0.44 * u, 0.44 * u), 0.22 * u, 0.22 * u)
+        p.drawLine(pt(0.6, 0.6), pt(0.82, 0.82))
+    elif kind == "clock":
+        p.drawEllipse(QPointF(0.5 * u, 0.5 * u), 0.34 * u, 0.34 * u)
+        p.drawLine(pt(0.5, 0.3), pt(0.5, 0.52))
+        p.drawLine(pt(0.5, 0.52), pt(0.66, 0.6))
+    elif kind == "close":
+        p.drawLine(pt(0.3, 0.3), pt(0.7, 0.7))
+        p.drawLine(pt(0.7, 0.3), pt(0.3, 0.7))
+    elif kind == "minus":
+        p.drawLine(pt(0.28, 0.5), pt(0.72, 0.5))
+    elif kind == "plus":
+        p.drawLine(pt(0.28, 0.5), pt(0.72, 0.5))
+        p.drawLine(pt(0.5, 0.28), pt(0.5, 0.72))
+    elif kind == "save":
+        p.drawLine(pt(0.5, 0.14), pt(0.5, 0.54))
+        p.drawLine(pt(0.34, 0.38), pt(0.5, 0.56))
+        p.drawLine(pt(0.66, 0.38), pt(0.5, 0.56))
+        p.drawLine(pt(0.2, 0.62), pt(0.2, 0.84))
+        p.drawLine(pt(0.2, 0.84), pt(0.8, 0.84))
+        p.drawLine(pt(0.8, 0.84), pt(0.8, 0.62))
+    p.end()
+    _ICON_CACHE[key] = pm
+    return pm
+
+
+class IconButton(QPushButton):
+    """Круглая кнопка с векторной иконкой вместо эмодзи."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._icon_size = 18
+        self._icon_color = "#ffffff"
+
+    def configure(self, icon_size: int = 18, color: str = "#ffffff") -> "IconButton":
+        self._icon_size = icon_size
+        self._icon_color = color
+        self.setIconSize(QSize(icon_size, icon_size))
+        return self
+
+    def set_icon(self, kind: str, color: Optional[str] = None) -> None:
+        self.setIcon(QIcon(draw_icon(kind, self._icon_size, color or self._icon_color)))
+
+
+def style_round_button(
+    button: QPushButton,
+    diameter: int,
+    background: str = "rgba(255,255,255,0.08)",
+    hover: str = "rgba(255,255,255,0.20)",
+    checked: str = "#ff2d55",
+) -> None:
+    """Круглая кнопка-иконка в стиле мобильного плеера."""
+    button.setFixedSize(diameter, diameter)
+    button.setStyleSheet(
+        f"""
+        QPushButton {{ background: {background}; border: none;
+                       border-radius: {diameter // 2}px; padding: 0; }}
+        QPushButton:hover {{ background: {hover}; }}
+        QPushButton:checked {{ background: {checked}; }}
+        """
+    )
 
 
 def format_duration(seconds) -> str:
@@ -4312,6 +4543,16 @@ class LyricsScreen(QWidget):
         self.btn_close.clicked.connect(self.close)
         head.addWidget(self.btn_close)
         head.setContentsMargins(10, 0, 10, 0)
+        # векторные иконки вместо эмодзи
+        for _button, _kind in (
+            (self.btn_video, "film"),
+            (self.btn_local_video, "folder"),
+            (self.btn_text, "cc"),
+            (self.btn_close, "close"),
+        ):
+            _button.setText("")
+            _button.setIcon(QIcon(draw_icon(_kind, 14)))
+            _button.setIconSize(QSize(14, 14))
 
         self.video = VideoCanvas() if _HAS_MULTIMEDIA else QWidget()
         self.video.setFixedHeight(self._normal_video_height())
@@ -4399,6 +4640,17 @@ class LyricsScreen(QWidget):
                 QPushButton:hover { background:rgba(255,255,255,0.25); }
             """
             )
+        for _button, _kind in (
+            (self.btn_vplay, "pause"),
+            (self.btn_vstop, "stop"),
+            (self.btn_vmute, "volume"),
+            (self.btn_full, "expand"),
+            (self.btn_autoplay, "repeat"),
+            (self.btn_settings, "gear"),
+        ):
+            _button.setText("")
+            _button.setIcon(QIcon(draw_icon(_kind, 15)))
+            style_round_button(_button, 30)
         vc.addWidget(self.btn_vplay)
         vc.addWidget(self.btn_vstop)
         vc.addWidget(self.btn_vmute)
@@ -4724,10 +4976,15 @@ class LyricsScreen(QWidget):
             self.split_video.setSizes([int(total * 0.6), int(total * 0.4)])
 
     def _update_video_text(self) -> None:
-        self.btn_video.setText("🎬")
         self.btn_video.setToolTip(
             "Видео включено" if self.btn_video.isChecked() else "Видео выключено"
         )
+
+    def _set_vplay_icon(self, playing: bool) -> None:
+        self.btn_vplay.setIcon(QIcon(draw_icon("pause" if playing else "play", 15)))
+
+    def _set_vmute_icon(self, muted: bool) -> None:
+        self.btn_vmute.setIcon(QIcon(draw_icon("mute" if muted else "volume", 15)))
 
     def _on_video_toggled(self, checked: bool) -> None:
         import time
@@ -4840,7 +5097,7 @@ class LyricsScreen(QWidget):
         self._controls_timer.start()
 
     def _on_mpv_playing(self, playing: bool) -> None:
-        self.btn_vplay.setText("⏸" if playing else "▶")
+        self._set_vplay_icon(playing)
 
     def _on_mpv_failed(self, message: str) -> None:
         log_video(f"mpv failed: {message}")
@@ -5007,7 +5264,7 @@ class LyricsScreen(QWidget):
 
     def _toggle_video_play(self) -> None:
         playing = self.toggle_video_pause()
-        self.btn_vplay.setText("⏸" if playing else "▶")
+        self._set_vplay_icon(playing)
 
     def _seek_by(self, delta_ms: int) -> None:
         if self._engine == "mpv" and self._mpv is not None:
@@ -5024,23 +5281,23 @@ class LyricsScreen(QWidget):
         if self._engine == "mpv" and self._mpv is not None:
             self._mpv.pause()
             self._mpv.seek(0)
-            self.btn_vplay.setText("▶")
+            self._set_vplay_icon(False)
             return
         if self._player is not None:
             self._player.stop()
             self._player.setPosition(0)
-        self.btn_vplay.setText("▶")
+        self._set_vplay_icon(False)
 
     def _toggle_mute(self) -> None:
         if self._engine == "mpv" and self._mpv is not None:
             muted = self._mpv.toggle_mute()
-            self.btn_vmute.setText("🔇" if muted else "🔊")
+            self._set_vmute_icon(muted)
             return
         if self._audio_out is None:
             return
         muted = not self._audio_out.isMuted()
         self._audio_out.setMuted(muted)
-        self.btn_vmute.setText("🔇" if muted else "🔊")
+        self._set_vmute_icon(muted)
 
     def _nudge_volume(self, delta: int) -> None:
         """Громкость колесом мыши: -5..+5 за щелчок."""
@@ -5232,6 +5489,7 @@ class LyricsScreen(QWidget):
         )
         self.video.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatioByExpanding)
         self.window().showFullScreen()
+        self.btn_full.setIcon(QIcon(draw_icon("compress", 15)))
         self.split_video.setSizes([1, 0])
         self._layout_video_overlays()
         self._controls_timer.start()
@@ -5286,6 +5544,7 @@ class LyricsScreen(QWidget):
             widget.show()
         self._fullscreen_hidden_main = []
         self.video_controls.show()
+        self.btn_full.setIcon(QIcon(draw_icon("expand", 15)))
         self._controls_timer.stop()
         self.window().unsetCursor()
         self.split_video.setHandleWidth(getattr(self, "_saved_split_handle", 8))
@@ -5822,6 +6081,14 @@ class MusicWidget(QMainWindow):
         head.addWidget(self.btn_settings)
         head.addWidget(self.btn_hide)
         head.addWidget(self.btn_close)
+        for _button, _kind in (
+            (self.btn_settings, "gear"),
+            (self.btn_hide, "minus"),
+            (self.btn_close, "close"),
+        ):
+            _button.setText("")
+            _button.setIcon(QIcon(draw_icon(_kind, 13)))
+            _button.setIconSize(QSize(13, 13))
         lay.addLayout(head)
 
         # поиск
@@ -5981,21 +6248,28 @@ class MusicWidget(QMainWindow):
         self.btn_dislike = QPushButton("👎")
         self.btn_dislike.setCheckable(True)
         self.btn_dislike.setToolTip("Дизлайк: не рекомендовать этот трек")
-        for b in (
-            self.btn_prev,
-            self.btn_play,
-            self.btn_next,
-            self.btn_like,
-            self.btn_dislike,
+        for _button, _kind, _diameter in (
+            (self.btn_prev, "prev", 38),
+            (self.btn_play, "play", 54),
+            (self.btn_next, "next", 38),
+            (self.btn_like, "heart", 36),
+            (self.btn_dislike, "thumb_down", 36),
         ):
-            b.setFixedSize(34, 34)
-            b.setStyleSheet(
-                """
-                QPushButton { color:#fff; font-size:16px; border-radius:17px;
-                              background:rgba(255,255,255,0.10); }
-                QPushButton:hover { background:rgba(255,255,255,0.25); }
-            """
+            _button.setText("")
+            _button.setIcon(QIcon(draw_icon(_kind, 18 if _diameter < 50 else 26)))
+            _button.setIconSize(
+                QSize(18 if _diameter < 50 else 26, 18 if _diameter < 50 else 26)
             )
+            if _diameter >= 50:
+                style_round_button(
+                    _button,
+                    _diameter,
+                    background="#ffffff",
+                    hover="#e6e6e6",
+                )
+            else:
+                style_round_button(_button, _diameter)
+        self.btn_play.setIcon(QIcon(draw_icon("play", 26, "#111111")))
         self.btn_prev.clicked.connect(self._prev)
         self.btn_play.clicked.connect(self._toggle_play)
         self.btn_next.clicked.connect(self._next)
@@ -6003,9 +6277,9 @@ class MusicWidget(QMainWindow):
         self.btn_dislike.clicked.connect(self._toggle_dislike)
         self.btn_dislike.setStyleSheet(
             """
-            QPushButton { color:#fff; font-size:16px; border-radius:17px;
-                          background:rgba(255,255,255,0.10); }
-            QPushButton:hover { background:rgba(255,255,255,0.25); }
+            QPushButton { background: rgba(255,255,255,0.08); border:none;
+                          border-radius: 18px; }
+            QPushButton:hover { background: rgba(255,255,255,0.20); }
             QPushButton:checked { background:#2f3542; }
         """
         )
@@ -6055,6 +6329,15 @@ class MusicWidget(QMainWindow):
         """
         )
         self.btn_save.clicked.connect(self._save_current_media)
+        for _button, _kind in (
+            (self.btn_radio, "radio"),
+            (self.btn_lyrics, "mic"),
+            (self.btn_video_main, "film"),
+            (self.btn_save, "save"),
+        ):
+            _button.setText("")
+            _button.setIcon(QIcon(draw_icon(_kind, 16)))
+            style_round_button(_button, 34)
         ctrl_lay.addWidget(self.btn_save)
         ctrl_lay.addWidget(self.btn_prev)
         ctrl_lay.addWidget(self.btn_play)
@@ -6744,11 +7027,11 @@ class MusicWidget(QMainWindow):
         self.lbl_now_title.setText(song.title)
         self.lbl_now_artists.setText(song.artists or "—")
         self.lbl_now_album.setText(song.album or "")
-        self.btn_like.setText("♥" if song.liked else "♡")
+        self._set_like_icon(song.liked)
         self.btn_dislike.blockSignals(True)
         self.btn_dislike.setChecked(song.disliked)
         self.btn_dislike.blockSignals(False)
-        self.btn_play.setText("⏸")
+        self._set_play_icon(True)
 
         self.lbl_status.setText("Загружаю трек…")
         # обложка
@@ -6789,7 +7072,7 @@ class MusicWidget(QMainWindow):
         if song.source == "radio" and song.source_url:
             if self.player.play_stream(song.source_url):
                 self._current_file = song.source_url
-                self.btn_play.setText("⏸")
+                self._set_play_icon(True)
                 self.lbl_status.setText("Радио играет ✅")
             else:
                 self.lbl_status.setText("Не удалось включить радио")
@@ -6814,7 +7097,7 @@ class MusicWidget(QMainWindow):
             return
         if error or not path:
             self.lbl_status.setText("Не удалось загрузить — откройте в браузере")
-            self.btn_play.setText("▶")
+            self._set_play_icon(False)
             return
         self._current_file = path
         if self._video_active:
@@ -6822,11 +7105,11 @@ class MusicWidget(QMainWindow):
             log_video("audio ready but video active - skip audio")
             return
         if self.player.play_file(path):
-            self.btn_play.setText("⏸")
+            self._set_play_icon(True)
             self.lbl_status.setText("Играет ✅")
         else:
             self.lbl_status.setText("Ошибка воспроизведения")
-            self.btn_play.setText("▶")
+            self._set_play_icon(False)
         if (
             self._lyrics_screen is not None
             and self._lyrics_screen.isVisible()
@@ -6876,29 +7159,45 @@ class MusicWidget(QMainWindow):
             self._radio_waiting = False
             self._play_next_radio(refetch=False)
 
+    def _set_play_icon(self, playing: bool) -> None:
+        self.btn_play.setIcon(
+            QIcon(draw_icon("pause" if playing else "play", 26, "#111111"))
+        )
+
+    def _set_like_icon(self, liked: bool) -> None:
+        self.btn_like.setIcon(
+            QIcon(
+                draw_icon(
+                    "heart_filled" if liked else "heart",
+                    18,
+                    "#ff2d55" if liked else "#ffffff",
+                )
+            )
+        )
+
     def _toggle_play(self) -> None:
         if not self.current_song:
             return
         if self._video_active and self._lyrics_screen is not None:
             playing = self._lyrics_screen.toggle_video_pause()
-            self.btn_play.setText("⏸" if playing else "▶")
+            self._set_play_icon(playing)
             return
         if self.current_song.source == "radio" and self.current_song.source_url:
             if self.player.is_playing:
                 self._clear_prefetch()
                 self.player.stop()
-                self.btn_play.setText("▶")
+                self._set_play_icon(False)
                 self.lbl_status.setText("Радио на паузе")
             else:
                 self._start_download(self.current_song)
             return
         if self.player.is_playing:
             self.player.toggle_pause()
-            self.btn_play.setText("▶")
+            self._set_play_icon(False)
             return
         if self.player.paused:
             self.player.toggle_pause()
-            self.btn_play.setText("⏸")
+            self._set_play_icon(True)
             return
         if self.current_song.source == "radio" and self.current_song.source_url:
             # радио после остановки включаем заново
@@ -6910,12 +7209,12 @@ class MusicWidget(QMainWindow):
             and Path(self._current_file).exists()
             and self.player.play_file(self._current_file)
         ):
-            self.btn_play.setText("⏸")
+            self._set_play_icon(True)
             self.lbl_status.setText("Играет ✅")
             return
         # иначе качаем трек заново
         self.lbl_status.setText("Загружаю трек…")
-        self.btn_play.setText("⏸")
+        self._set_play_icon(True)
         self._start_download(self.current_song)
 
     def _prev(self) -> None:
@@ -7097,11 +7396,11 @@ class MusicWidget(QMainWindow):
             self._radio_queue.pop(0)
         self.current_song = song
         song.liked = song.video_id in self._liked_ids()
-        self.btn_like.setText("♥" if song.liked else "♡")
+        self._set_like_icon(song.liked)
         self.lbl_now_title.setText(song.title)
         self.lbl_now_artists.setText(song.artists or "—")
         self.lbl_now_album.setText(song.album or "")
-        self.btn_play.setText("⏸")
+        self._set_play_icon(True)
         self.lbl_status.setText("Играет ✅")
         self._remember_played(song)
         self._cover_loader = CoverLoader(song, COVER_SIZE, self.service)
@@ -7133,7 +7432,7 @@ class MusicWidget(QMainWindow):
             is_radio = bool(self.current_song and self.current_song.source == "radio")
             if is_radio:
                 # поток радио оборвался (станция умерла/сеть)
-                self.btn_play.setText("▶")
+                self._set_play_icon(False)
                 self.lbl_status.setText("Радио остановилось")
             elif self._radio_enabled:
                 self._play_next_radio()
@@ -7166,7 +7465,7 @@ class MusicWidget(QMainWindow):
             self.btn_dislike.setChecked(False)
         self._liked_songs = set_liked_in_list(self._liked_songs, song, song.liked)
         self._save_liked_songs()
-        self.btn_like.setText("♥" if song.liked else "♡")
+        self._set_like_icon(song.liked)
         self.lbl_status.setText("В понравившихся ❤" if song.liked else "")
         if getattr(self, "_showing_liked", False):
             self._show_liked()
@@ -7184,7 +7483,7 @@ class MusicWidget(QMainWindow):
                 s for s in self._liked_songs if s.video_id != song.video_id
             ]
             self._save_liked_songs()
-            self.btn_like.setText("♡")
+            self._set_like_icon(False)
         self._disliked_songs = [
             s for s in self._disliked_songs if s.video_id != song.video_id
         ]
@@ -7269,7 +7568,7 @@ class MusicWidget(QMainWindow):
         self._video_pending_id = song.video_id
         if allow_stream and self._stream_video and _find_mpv():
             self.lbl_status.setText("Запускаю видео-поток…")
-            self.btn_play.setText("⏸")
+            self._set_play_icon(True)
             if self._lyrics_screen is not None:
                 self._lyrics_screen.begin_video_load()
             max_height, _auto = self._video_quality_params()
@@ -7278,7 +7577,7 @@ class MusicWidget(QMainWindow):
             self._stream_worker.start()
             return
         self.lbl_status.setText(f"Выбираю качество видео ({self._video_quality})…")
-        self.btn_play.setText("⏸")
+        self._set_play_icon(True)
         if self._lyrics_screen is not None:
             self._lyrics_screen.begin_video_load()
         max_height, auto_quality = self._video_quality_params()
@@ -7501,7 +7800,7 @@ class MusicWidget(QMainWindow):
         if self.current_song and not self.player.is_playing and not self.player.paused:
             if self._current_file and Path(self._current_file).exists():
                 if self.player.play_file(self._current_file):
-                    self.btn_play.setText("⏸")
+                    self._set_play_icon(True)
                     return
             self._start_audio(self.current_song)
 
@@ -7525,7 +7824,7 @@ class MusicWidget(QMainWindow):
             self._lyrics_screen.stop_video()
         if not getattr(self, "_autoplay", True):
             log_video("video_finished -> autoplay off")
-            self.btn_play.setText("▶")
+            self._set_play_icon(False)
             return
         log_video("video_finished -> next")
         self._next()

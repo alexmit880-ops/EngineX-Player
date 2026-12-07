@@ -1506,6 +1506,22 @@ def test_load_calibration_parses_and_defaults():
     assert center == 0.0
 
 
+def test_draw_icon(qapp):
+    """Иконки рисуются в прозрачный pixmap и кэшируются."""
+    pixmap = main.draw_icon("play", 24)
+    assert not pixmap.isNull()
+    assert pixmap.size().width() == 24
+    image = pixmap.toImage()
+    assert not image.isNull()
+    opaque = sum(
+        1 for y in range(24) for x in range(24) if image.pixelColor(x, y).alpha() > 0
+    )
+    assert opaque > 20  # треугольник что-то нарисовал
+    assert main.draw_icon("play", 24) is pixmap  # из кэша
+    heart = main.draw_icon("heart_filled", 24, "#ff2d55")
+    assert not heart.isNull() and heart is not pixmap
+
+
 def test_mpv_audio_filter_by_profile():
     """Профили звука переходят в фильтры mpv."""
     assert main.mpv_audio_filter("cinema") == "stereowiden"
