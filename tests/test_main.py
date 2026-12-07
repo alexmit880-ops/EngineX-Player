@@ -1337,6 +1337,41 @@ def test_rank_video_candidates_prefers_official_clip():
     assert ranked and ranked[0][1] == "official1"
 
 
+def test_mpv_audio_filter_by_profile():
+    """Профили звука переходят в фильтры mpv."""
+    assert main.mpv_audio_filter("cinema") == "stereowiden"
+    assert main.mpv_audio_filter("headphones") == "crossfeed"
+    assert main.mpv_audio_filter("stereo") == ""
+    assert main.mpv_audio_filter("unknown") == ""
+
+
+def test_mpv_launch_args_embedding():
+    """mpv запускается встроенным в окно и с IPC-управлением."""
+    args = main.mpv_launch_args(
+        "mpv.exe",
+        12345,
+        r"\\.\pipe\test",
+        volume=55,
+        audio_filter="crossfeed",
+        audio_channels="5.1",
+    )
+    assert "--wid=12345" in args
+    assert r"--input-ipc-server=\\.\pipe\test" in args
+    assert "--volume=55" in args
+    assert "--audio-channels=5.1" in args
+    assert "--af=crossfeed" in args
+    assert "--no-terminal" in args
+    no_filter = main.mpv_launch_args("mpv.exe", 1, "pipe")
+    assert not any(a.startswith("--af=") for a in no_filter)
+    assert "--audio-channels=auto" in no_filter
+
+
+def test_find_mpv_from_path(monkeypatch):
+    """mpv находится через PATH."""
+    monkeypatch.setattr(main.shutil, "which", lambda name: r"C:\mpv\mpv.exe")
+    assert main._find_mpv() == r"C:\mpv\mpv.exe"
+
+
 def test_pick_auto_height_by_speed():
     """Авто-качество растёт вместе со скоростью сети."""
     assert main.pick_auto_height(0) == 360

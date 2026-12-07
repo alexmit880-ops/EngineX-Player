@@ -14,6 +14,7 @@ from io import BytesIO
 from pathlib import Path
 
 from PyQt6.QtCore import (
+    QObject,
     Qt,
     QThread,
     QTimer,
@@ -1322,6 +1323,69 @@ def ensure_ffmpeg() -> Optional[str]:
         return None
 
 
+def _find_mpv() -> Optional[str]:
+    """Ищет mpv.exe: PATH, типичные места установки, папка tools."""
+    exe = shutil.which("mpv")
+    if exe:
+        return exe
+    base = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / (
+        "SubQ/YouTubeMusicWidget/tools/mpv"
+    )
+    candidates = [
+        base / "mpv.exe",
+        Path(r"C:\Program Files\MPV Player\mpv.exe"),
+        Path(r"C:\Program Files\mpv\mpv.exe"),
+        Path(r"C:\mpv\mpv.exe"),
+        Path.home() / "scoop" / "apps" / "mpv" / "current" / "mpv.exe",
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+    return None
+
+
+def mpv_audio_filter(profile: str) -> str:
+    """Аудио-фильтр mpv под выбранный звуковой профиль."""
+    return {
+        "cinema": "stereowiden",
+        "headphones": "crossfeed",
+    }.get(profile or "stereo", "")
+
+
+def mpv_launch_args(
+    exe: str,
+    hwnd: int,
+    pipe: str,
+    volume: int = 80,
+    audio_filter: str = "",
+    audio_channels: str = "auto",
+) -> list[str]:
+    """Аргументы запуска mpv: встроен в окно, управление по IPC."""
+    args = [
+        exe,
+        "--no-terminal",
+        "--really-quiet",
+        "--idle=yes",
+        "--keep-open=no",
+        "--force-window=no",
+        "--no-osc",
+        "--no-osd-bar",
+        "--osd-level=0",
+        "--no-border",
+        "--no-window-dragging",
+        f"--wid={int(hwnd)}",
+        f"--input-ipc-server={pipe}",
+        f"--volume={int(volume)}",
+        f"--audio-channels={audio_channels}",
+        "--hwdec=auto-safe",
+        "--cache=yes",
+        "--demuxer-max-bytes=64MiB",
+    ]
+    if audio_filter:
+        args.append(f"--af={audio_filter}")
+    return args
+
+
 def _find_ffmpeg() -> Optional[str]:
     """Ищет ffmpeg в PATH и типичных местах установки. Возвращает папку с exe."""
     exe = shutil.which("ffmpeg")
@@ -1382,30 +1446,6 @@ def _install_crash_logging() -> None:
         qInstallMessageHandler(handler)
     except Exception:
         pass
-
-
-def resize_hit_test(local: QPoint, size: QSize, margin: int = 8) -> Optional[int]:
-    """Код WM_NCHITTEST для края окна; None — внутри окна."""
-    x, y = local.x(), local.y()
-    left, right = x <= margin, x >= size.width() - margin
-    top, bottom = y <= margin, y >= size.height() - margin
-    if top and left:
-        return 13  # HTTOPLEFT
-    if top and right:
-        return 14  # HTTOPRIGHT
-    if bottom and left:
-        return 16  # HTBOTTOMLEFT
-    if bottom and right:
-        return 17  # HTBOTTOMRIGHT
-    if left:
-        return 10  # HTLEFT
-    if right:
-        return 11  # HTRIGHT
-    if top:
-        return 12  # HTTOP
-    if bottom:
-        return 15  # HTBOTTOM
-    return None
 
 
 def _hidden_process_flags() -> int:
@@ -3187,6 +3227,7 @@ class VideoCanvas(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self._mpv_target: Optional[QWidget] = None
         self._image = QImage()
         self._frames = 0
         self._aspect = Qt.AspectRatioMode.KeepAspectRatio
@@ -3215,6 +3256,25 @@ class VideoCanvas(QWidget):
         self._image = QImage()
         self.update()
 
+    def mpv_target(self) -> QWidget:
+        """Нативное дочернее окно, в которое mpv выводит картинку."""
+        if self._mpv_target is None:
+            self._mpv_target = QWidget(self)
+            self._mpv_target.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+            self._mpv_target.setStyleSheet("background: black;")
+            self._mpv_target.setGeometry(self.rect())
+            self._mpv_target.show()
+        return self._mpv_target
+
+    def hide_mpv(self) -> None:
+        if self._mpv_target is not None:
+            self._mpv_target.hide()
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        if self._mpv_target is not None:
+            self._mpv_target.setGeometry(self.rect())
+
     def paintEvent(self, event) -> None:  # type: ignore[override]
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor("#000000"))
@@ -3230,6 +3290,235 @@ class VideoCanvas(QWidget):
                 scaled,
             )
         painter.end()
+
+
+class MpvEngine(QObject):
+    """Управляет mpv через IPC: встраивает видео в окно и слушает события."""
+
+    position_changed = pyqtSignal(int)
+    duration_changed = pyqtSignal(int)
+    playing_changed = pyqtSignal(bool)
+    loaded = pyqtSignal()
+    finished = pyqtSignal()
+    failed = pyqtSignal(str)
+
+    _PIPE_COUNTER = 0
+
+    def __init__(self, target: QWidget, parent=None) -> None:
+        super().__init__(parent)
+        self._target = target
+        self._process = None
+        self._socket: Optional[QLocalSocket] = None
+        self._buffer = b""
+        self._pipe = ""
+        self._duration_ms = 0
+        self._position_ms = 0
+        self._paused = False
+        self._muted = False
+        self._volume = 80
+        self._pending = ""
+        self._queue: list[list] = []
+        self._retries = 0
+        self._poll = QTimer(self)
+        self._poll.setInterval(500)
+        self._poll.timeout.connect(self._request_status)
+        self._connect_timer = QTimer(self)
+        self._connect_timer.setSingleShot(True)
+        self._connect_timer.timeout.connect(self._try_connect)
+
+    # ----- жизненный цикл -----
+    def start(self) -> bool:
+        if self._process is not None:
+            return True
+        exe = _find_mpv()
+        if not exe:
+            log_video("mpv not found")
+            return False
+        MpvEngine._PIPE_COUNTER += 1
+        self._pipe = f"ytmw_mpv_{os.getpid()}_{MpvEngine._PIPE_COUNTER}"
+        hwnd = int(self._target.winId())
+        args = mpv_launch_args(exe, hwnd, "\\\\.\\pipe\\" + self._pipe, self._volume)
+        try:
+            self._process = subprocess.Popen(
+                args,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=_hidden_process_flags(),
+            )
+        except Exception as exc:
+            log_video(f"mpv launch failed: {exc}")
+            self._process = None
+            return False
+        log_video(f"mpv started pid={self._process.pid} pipe={self._pipe}")
+        self._retries = 0
+        self._try_connect()
+        return True
+
+    def _try_connect(self) -> None:
+        if self._process is None:
+            return
+        if self._socket is not None:
+            self._socket.deleteLater()
+        self._socket = QLocalSocket(self)
+        self._socket.connected.connect(self._on_connected)
+        self._socket.readyRead.connect(self._on_ready)
+        self._socket.errorOccurred.connect(self._on_socket_error)
+        self._socket.connectToServer(self._pipe)
+        if not self._socket.waitForConnected(100):
+            self._retries += 1
+            if self._retries < 50:
+                self._connect_timer.start(100)
+            else:
+                log_video("mpv IPC connect timeout")
+                self.failed.emit("mpv IPC не подключился")
+
+    def _on_connected(self) -> None:
+        log_video("mpv IPC connected")
+        queued, self._queue = self._queue, []
+        for command in queued:
+            self._send(command)
+        self._poll.start()
+
+    def _on_socket_error(self, _error) -> None:
+        if self._process is not None and not self._poll.isActive():
+            return  # ещё стартуем, ретраи продолжаются
+        log_video("mpv IPC socket error")
+
+    def is_running(self) -> bool:
+        return self._process is not None
+
+    def stop(self) -> None:
+        self._poll.stop()
+        self._connect_timer.stop()
+        if self._socket is not None:
+            self._send(["quit"])
+            self._socket.flush()
+            self._socket.disconnectFromServer()
+            self._socket.deleteLater()
+            self._socket = None
+        if self._process is not None:
+            with contextlib.suppress(Exception):
+                self._process.terminate()
+            with contextlib.suppress(Exception):
+                self._process.wait(2000)
+            self._process = None
+        self._buffer = b""
+        self._duration_ms = 0
+        self._position_ms = 0
+
+    # ----- команды -----
+    def _send(self, command: list, request_id: Optional[int] = None) -> None:
+        if (
+            self._socket is None
+            or not self._socket.isValid()
+            or self._socket.state() != QLocalSocket.LocalSocketState.ConnectedState
+        ):
+            # IPC ещё не поднялся: команды выполним после подключения
+            if len(self._queue) < 50:
+                self._queue.append(command)
+            return
+        payload: dict = {"command": command}
+        if request_id is not None:
+            payload["request_id"] = request_id
+        self._socket.write(json.dumps(payload).encode("utf-8") + b"\n")
+
+    def load(self, source: str, audio_source: str = "", headers: str = "") -> None:
+        if headers:
+            self._send(["set_property", "http-header-fields", headers])
+        command = ["loadfile", source, "replace"]
+        self._send(command)
+        if audio_source:
+            self._send(["audio-add", audio_source, "select"])
+
+    def play(self) -> None:
+        self._send(["set_property", "pause", False])
+
+    def pause(self) -> None:
+        self._send(["set_property", "pause", True])
+
+    def toggle_pause(self) -> bool:
+        self._paused = not self._paused
+        self._send(["set_property", "pause", self._paused])
+        self.playing_changed.emit(not self._paused)
+        return not self._paused
+
+    def seek(self, seconds: float) -> None:
+        self._send(["seek", max(0.0, float(seconds)), "absolute+exact"])
+
+    def seek_relative(self, seconds: float) -> None:
+        self._send(["seek", float(seconds), "relative"])
+
+    def set_volume(self, value: int) -> None:
+        self._volume = max(0, min(130, int(value)))
+        self._send(["set_property", "volume", self._volume])
+
+    def toggle_mute(self) -> bool:
+        self._muted = not self._muted
+        self._send(["set_property", "mute", self._muted])
+        return self._muted
+
+    def set_speed(self, rate: float) -> None:
+        self._send(["set_property", "speed", float(rate)])
+
+    def set_audio_filter(self, name: str) -> None:
+        self._send(["set_property", "af", name or ""])
+
+    def set_audio_channels(self, channels: str) -> None:
+        self._send(["set_property", "audio-channels", channels])
+
+    def position_ms(self) -> int:
+        return self._position_ms
+
+    def duration_ms(self) -> int:
+        return self._duration_ms
+
+    # ----- статус и события -----
+    def _request_status(self) -> None:
+        self._send(["get_property", "time-pos"], request_id=1)
+        self._send(["get_property", "duration"], request_id=2)
+        self._send(["get_property", "pause"], request_id=3)
+
+    def _on_ready(self) -> None:
+        if self._socket is None:
+            return
+        self._buffer += bytes(self._socket.readAll())
+        while b"\n" in self._buffer:
+            line, self._buffer = self._buffer.split(b"\n", 1)
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                payload = json.loads(line.decode("utf-8", "replace"))
+            except Exception:
+                continue
+            self._handle(payload)
+
+    def _handle(self, payload: dict) -> None:
+        request = payload.get("request_id")
+        if request == 1 and payload.get("data") is not None:
+            self._position_ms = int(float(payload["data"]) * 1000)
+            self.position_changed.emit(self._position_ms)
+        elif request == 2 and payload.get("data") is not None:
+            self._duration_ms = int(float(payload["data"]) * 1000)
+            self.duration_changed.emit(self._duration_ms)
+        elif request == 3 and payload.get("data") is not None:
+            self._paused = bool(payload["data"])
+        event = payload.get("event")
+        if event == "file-loaded":
+            log_video("mpv file-loaded")
+            self.loaded.emit()
+        elif event == "end-file":
+            reason = payload.get("reason") or ""
+            log_video(f"mpv end-file reason={reason}")
+            if reason in ("eof", ""):
+                self.finished.emit()
+        elif event == "idle" and self._duration_ms:
+            self.finished.emit()
+        elif event == "log-message":
+            text = payload.get("text") or ""
+            if text.strip():
+                log_video(f"mpv: {text.strip()}")
 
 
 class LyricsScreen(QWidget):
@@ -3259,6 +3548,8 @@ class LyricsScreen(QWidget):
         self._text_enabled = True
         self._player = None
         self._audio_out = None
+        self._mpv: Optional[MpvEngine] = None
+        self._engine = "qt"
         if not self._embedded:
             self.setWindowFlags(
                 Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint
@@ -3675,7 +3966,9 @@ class LyricsScreen(QWidget):
         self._pulse = 0.0
 
     def _tick(self) -> None:
-        if self._video_active and self._player is not None:
+        if self._video_active and self._engine == "mpv" and self._mpv is not None:
+            position = self._mpv.position_ms()
+        elif self._video_active and self._player is not None:
             position = int(self._player.position())
         else:
             try:
@@ -3771,6 +4064,8 @@ class LyricsScreen(QWidget):
 
     def _set_speed(self, rate: float) -> None:
         self._speed = float(rate)
+        if self._engine == "mpv" and self._mpv is not None:
+            self._mpv.set_speed(self._speed)
         if self._player is not None:
             self._player.setPlaybackRate(self._speed)
 
@@ -3832,6 +4127,79 @@ class LyricsScreen(QWidget):
         self._update_video_text()
 
     def play_video(self, path: str) -> None:
+        if _find_mpv() and self._play_mpv(path):
+            return
+        self._play_qmedia(path)
+
+    def _ensure_mpv(self) -> None:
+        if self._mpv is not None:
+            return
+        target = (
+            self.video.mpv_target()
+            if hasattr(self.video, "mpv_target")
+            else self.video
+        )
+        self._mpv = MpvEngine(target, self)
+        self._mpv.position_changed.connect(self._on_video_position)
+        self._mpv.duration_changed.connect(self._on_video_duration)
+        self._mpv.playing_changed.connect(self._on_mpv_playing)
+        self._mpv.loaded.connect(self._on_mpv_loaded)
+        self._mpv.finished.connect(self.video_finished.emit)
+        self._mpv.failed.connect(self._on_mpv_failed)
+
+    def _play_mpv(self, path: str) -> bool:
+        log_video(f"play_video(mpv) path={path}")
+        if self._player is not None:
+            self._player.stop()
+        self._ensure_mpv()
+        assert self._mpv is not None
+        self._engine = "mpv"
+        self._video_loading = True
+        self.update()
+        self.set_video_status("Загружаю видео…")
+        if not self._mpv.start():
+            self._engine = "qt"
+            return False
+        self._apply_mpv_audio()
+        self._mpv.set_volume(self.slider_vol.value())
+        if self._speed != 1.0:
+            self._mpv.set_speed(self._speed)
+        self._mpv.load(path)
+        self.video.show()
+        self.video.raise_()
+        self._layout_video_overlays()
+        self.lbl_cover.hide()
+        self.video_controls.show()
+        return True
+
+    def _apply_mpv_audio(self) -> None:
+        if self._mpv is None:
+            return
+        settings = QSettings("SubQ", "YouTubeMusicWidget")
+        profile = str(settings.value("audio_profile", "stereo") or "stereo")
+        channels = "5.1" if str(settings.value("mpv_51", "false")).lower() == "true" else "auto"
+        self._mpv.set_audio_filter(mpv_audio_filter(profile))
+        self._mpv.set_audio_channels(channels)
+
+    def _on_mpv_loaded(self) -> None:
+        self._video_active = True
+        self._video_loading = False
+        self.video.show()
+        self._layout_video_overlays()
+        self.lbl_cover.hide()
+        self.set_video_status("Видео играет")
+        self._controls_timer.start()
+
+    def _on_mpv_playing(self, playing: bool) -> None:
+        self.btn_vplay.setText("⏸" if playing else "▶")
+
+    def _on_mpv_failed(self, message: str) -> None:
+        log_video(f"mpv failed: {message}")
+        self.set_video_status("mpv: видео не открылось")
+        self.stop_video()
+        self.video_failed.emit()
+
+    def _play_qmedia(self, path: str) -> None:
         if self._player is None:
             self.set_video_status("Видео недоступно (QtMultimedia)")
             return
@@ -3878,6 +4246,11 @@ class LyricsScreen(QWidget):
             self.lbl_video_status.hide()
 
     def stop_video(self) -> None:
+        if self._mpv is not None:
+            self._mpv.stop()
+        self._engine = "qt"
+        if hasattr(self.video, "hide_mpv"):
+            self.video.hide_mpv()
         if self._player is not None:
             self._player.stop()
             self._player.setSource(QUrl())
@@ -3894,6 +4267,8 @@ class LyricsScreen(QWidget):
 
     def toggle_video_pause(self) -> bool:
         """Пауза/продолжение видео. True, если теперь играет."""
+        if self._engine == "mpv" and self._mpv is not None:
+            return self._mpv.toggle_pause()
         if self._player is None:
             return False
         if self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
@@ -3943,6 +4318,8 @@ class LyricsScreen(QWidget):
         return self._video_active
 
     def _video_position_ms(self) -> int:
+        if self._engine == "mpv" and self._mpv is not None:
+            return self._mpv.position_ms()
         return int(self._player.position()) if self._player is not None else 0
 
     def _on_video_position(self, ms: int) -> None:
@@ -3959,10 +4336,15 @@ class LyricsScreen(QWidget):
         self._on_video_position(self._video_position_ms())
 
     def _seek_video(self, value: int) -> None:
+        if self._engine == "mpv" and self._mpv is not None:
+            self._mpv.seek(value / 1000.0)
+            return
         if self._player is not None:
             self._player.setPosition(int(value))
 
     def _set_video_volume(self, value: int) -> None:
+        if self._engine == "mpv" and self._mpv is not None:
+            self._mpv.set_volume(value)
         if self._audio_out is not None:
             self._audio_out.setVolume(value / 100)
 
@@ -3971,6 +4353,9 @@ class LyricsScreen(QWidget):
         self.btn_vplay.setText("⏸" if playing else "▶")
 
     def _seek_by(self, delta_ms: int) -> None:
+        if self._engine == "mpv" and self._mpv is not None:
+            self._mpv.seek_relative(delta_ms / 1000.0)
+            return
         if self._player is None:
             return
         target = max(
@@ -3979,12 +4364,21 @@ class LyricsScreen(QWidget):
         self._player.setPosition(target)
 
     def _stop_video_playback(self) -> None:
+        if self._engine == "mpv" and self._mpv is not None:
+            self._mpv.pause()
+            self._mpv.seek(0)
+            self.btn_vplay.setText("▶")
+            return
         if self._player is not None:
             self._player.stop()
             self._player.setPosition(0)
         self.btn_vplay.setText("▶")
 
     def _toggle_mute(self) -> None:
+        if self._engine == "mpv" and self._mpv is not None:
+            muted = self._mpv.toggle_mute()
+            self.btn_vmute.setText("🔇" if muted else "🔊")
+            return
         if self._audio_out is None:
             return
         muted = not self._audio_out.isMuted()
@@ -6400,6 +6794,13 @@ class MusicWidget(QMainWindow):
             action.triggered.connect(
                 lambda _checked=False, k=key: self._set_audio_profile(k)
             )
+        audio.addSeparator()
+        surround = audio.addAction("5.1 объёмный звук (если колонки поддерживают)")
+        surround.setCheckable(True)
+        surround.setChecked(
+            str(self.settings.value("mpv_51", "false")).lower() == "true"
+        )
+        surround.triggered.connect(self._toggle_mpv_51)
         menu.addSeparator()
         about = menu.addAction("О виджете…")
         about.triggered.connect(self._show_settings)
@@ -6411,8 +6812,18 @@ class MusicWidget(QMainWindow):
         self._audio_profile = profile
         self.settings.setValue("audio_profile", profile)
         self.player.audio_profile = profile
+        if self._lyrics_screen is not None:
+            self._lyrics_screen._apply_mpv_audio()
         labels = {"stereo": "Стерео", "cinema": "Кино", "headphones": "Наушники"}
-        self.lbl_status.setText(f"Звук: {labels[profile]} (со следующего трека)")
+        self.lbl_status.setText(f"Звук: {labels[profile]}")
+
+    def _toggle_mpv_51(self, checked: bool) -> None:
+        self.settings.setValue("mpv_51", "true" if checked else "false")
+        if self._lyrics_screen is not None:
+            self._lyrics_screen._apply_mpv_audio()
+        self.lbl_status.setText(
+            "Звук видео: 5.1" if checked else "Звук видео: как в системе"
+        )
 
     def _show_settings(self) -> None:
         QMessageBox.information(
