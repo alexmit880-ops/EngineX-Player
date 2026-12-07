@@ -1412,6 +1412,32 @@ def test_prune_audio_cache_alias(tmp_path):
     assert new.exists() and not old.exists()
 
 
+def test_parse_m3u():
+    """M3U-плейлист разбирается в каналы с группой и логотипом."""
+    text = (
+        "#EXTM3U\n"
+        '#EXTINF:-1 tvg-logo="http://logo.png" group-title="Кино",Первый канал\n'
+        "http://example.com/stream1\n"
+        "#EXTINF:-1,Канал 2\n"
+        "#EXTGRP:Музыка\n"
+        "http://example.com/stream2\n"
+        "http://example.com/direct\n"
+    )
+    channels = main.parse_m3u(text)
+    assert len(channels) == 3
+    assert channels[0] == {
+        "name": "Первый канал",
+        "group": "Кино",
+        "logo": "http://logo.png",
+        "url": "http://example.com/stream1",
+    }
+    assert channels[1]["group"] == "Музыка"
+    assert channels[1]["url"] == "http://example.com/stream2"
+    assert channels[2]["url"] == "http://example.com/direct"
+    assert main.parse_m3u("") == []
+    assert main.parse_m3u("#EXTM3U\n# только комментарии\n") == []
+
+
 def test_archive_best_audio():
     """Из файлов Internet Archive выбирается самый крупный аудиофайл."""
     files = [

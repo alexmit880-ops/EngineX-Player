@@ -2653,6 +2653,38 @@ SERVICE_ICONS = {
 }
 
 ARCHIVE_AUDIO_EXTS = (".mp3", ".flac", ".ogg", ".m4a", ".opus", ".wav")
+IPTV_SHOW_LIMIT = 500
+
+
+def parse_m3u(text: str) -> list[dict]:
+    """Разбирает IPTV-плейлист (M3U/M3U8 с #EXTINF) в список каналов."""
+    import re
+
+    channels: list[dict] = []
+    pending: dict = {}
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("#EXTINF"):
+            attrs = dict(re.findall(r'([\w-]+)="([^"]*)"', line))
+            name = line.rsplit(",", 1)[-1].strip() if "," in line else ""
+            pending = {
+                "name": name or attrs.get("tvg-name") or "Канал",
+                "group": attrs.get("group-title") or "",
+                "logo": attrs.get("tvg-logo") or "",
+            }
+            continue
+        if line.startswith("#EXTGRP:"):
+            pending["group"] = line.split(":", 1)[1].strip()
+            continue
+        if line.startswith("#"):
+            continue
+        if not pending:
+            pending = {"name": Path(line).stem or "Поток", "group": "", "logo": ""}
+        channels.append({**pending, "url": line})
+        pending = {}
+    return channels
 
 
 def archive_search(query: str, limit: int = 15) -> list[dict]:
@@ -3194,6 +3226,31 @@ class PlaylistTracksWorker(QThread):
             )
         except Exception as exc:
             self.finished.emit((self.playlist_id, exc))
+
+
+class IptvLoadWorker(QThread):
+    """Загружает M3U-плейлист IPTV из файла или по ссылке."""
+
+    finished = pyqtSignal(object)  # (source, list[dict] | None, error | None)
+
+    def __init__(self, source: str) -> None:
+        super().__init__()
+        self.source = source
+
+    def run(self) -> None:
+        try:
+            if self.source.startswith(("http://", "https://")):
+                response = requests.get(self.source, timeout=(10, 30))
+                response.raise_for_status()
+                text = response.text
+            else:
+                text = Path(self.source).read_text(encoding="utf-8", errors="replace")
+            channels = parse_m3u(text)
+            if not channels:
+                raise RuntimeError("в плейлисте нет каналов")
+            self.finished.emit((self.source, channels, None))
+        except Exception as exc:
+            self.finished.emit((self.source, None, str(exc)))
 
 
 class ArchiveSearchWorker(QThread):
@@ -6248,6 +6305,151 @@ class ResizeGrip(QWidget):
         super().mouseReleaseEvent(event)
 
 
+class IptvDialog(QDialog):
+    """IPTV: M3U-плейлист из файла или ссылки, фильтр и запуск канала."""
+
+    channel_selected = pyqtSignal(str, str)  # (название, url)
+
+    def __init__(self, settings, parent=None) -> None:
+        super().__init__(parent)
+        self.settings = settings
+        self._channels: list[dict] = []
+        self._workers: list[IptvLoadWorker] = []
+        self.setWindowTitle("IPTV каналы")
+        self.resize(560, 540)
+        lay = QVBoxLayout(self)
+
+        source_row = QHBoxLayout()
+        self.btn_file = QPushButton("Открыть файл…")
+        self.btn_file.clicked.connect(self._open_file)
+        self.ed_url = QLineEdit()
+        self.ed_url.setPlaceholderText("Ссылка на M3U/M3U8-плейлист каналов")
+        self.btn_load = QPushButton("Загрузить")
+        self.btn_load.clicked.connect(self._load_url)
+        source_row.addWidget(self.btn_file)
+        source_row.addWidget(self.ed_url, 1)
+        source_row.addWidget(self.btn_load)
+        lay.addLayout(source_row)
+
+        self.ed_search = QLineEdit()
+        self.ed_search.setPlaceholderText("Фильтр по названию или группе…")
+        self.ed_search.textChanged.connect(self._fill_list)
+        lay.addWidget(self.ed_search)
+
+        self.list = QListWidget()
+        self.list.itemDoubleClicked.connect(self._play_item)
+        lay.addWidget(self.list, 1)
+
+        bottom = QHBoxLayout()
+        self.lbl_info = QLabel("Плейлист не загружен")
+        self.lbl_info.setStyleSheet("color:#a6a6b3; font-size:11px;")
+        play = QPushButton("Смотреть")
+        play.clicked.connect(lambda: self._play_item(self.list.currentItem()))
+        close = QPushButton("Закрыть")
+        close.clicked.connect(self.reject)
+        bottom.addWidget(self.lbl_info, 1)
+        bottom.addWidget(play)
+        bottom.addWidget(close)
+        lay.addLayout(bottom)
+        self._load_cache()
+
+    def _cache_path(self) -> Path:
+        folder = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / (
+            "SubQ/YouTubeMusicWidget"
+        )
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder / "iptv_cache.json"
+
+    def _load_cache(self) -> None:
+        source = str(self.settings.value("iptv_source", "") or "")
+        if source:
+            self.ed_url.setText(source)
+        try:
+            raw = self._cache_path().read_text(encoding="utf-8")
+        except OSError:
+            return
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return
+        if isinstance(data, list):
+            self._channels = [c for c in data if isinstance(c, dict) and c.get("url")]
+            self._fill_list()
+
+    def _save_cache(self, source: str) -> None:
+        self.settings.setValue("iptv_source", source)
+        try:
+            self._cache_path().write_text(
+                json.dumps(self._channels, ensure_ascii=False), encoding="utf-8"
+            )
+        except OSError:
+            pass
+
+    def _open_file(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Открыть M3U",
+            "",
+            "Плейлист (*.m3u *.m3u8 *.txt);;Все файлы (*)",
+        )
+        if path:
+            self._load_source(path)
+
+    def _load_url(self) -> None:
+        url = self.ed_url.text().strip()
+        if url:
+            self._load_source(url)
+
+    def _load_source(self, source: str) -> None:
+        self.lbl_info.setText("Загружаю плейлист…")
+        worker = IptvLoadWorker(source)
+        worker.finished.connect(self._on_loaded)
+        self._workers.append(worker)
+        worker.start()
+
+    def _on_loaded(self, result) -> None:
+        source, channels, error = result
+        if error or not channels:
+            self.lbl_info.setText(f"Ошибка: {error or 'пусто'}")
+            return
+        self._channels = channels
+        self._save_cache(source)
+        self._fill_list()
+
+    def _fill_list(self) -> None:
+        query = self.ed_search.text().strip().lower()
+        self.list.clear()
+        shown = 0
+        for channel in self._channels:
+            name = str(channel.get("name") or "")
+            group = str(channel.get("group") or "")
+            if query and query not in name.lower() and query not in group.lower():
+                continue
+            if shown >= IPTV_SHOW_LIMIT:
+                break
+            item = QListWidgetItem(name + (f"  ·  {group}" if group else ""))
+            item.setData(Qt.ItemDataRole.UserRole, channel.get("url"))
+            self.list.addItem(item)
+            shown += 1
+        total = len(self._channels)
+        if not total:
+            self.lbl_info.setText("Плейлист не загружен")
+            return
+        text = f"Каналов: {total}"
+        if query and shown < total:
+            text += f", показано {shown}"
+        self.lbl_info.setText(text)
+
+    def _play_item(self, item) -> None:
+        if item is None:
+            return
+        url = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if not url:
+            return
+        self.channel_selected.emit(item.text().split("  ·  ")[0], url)
+        self.accept()
+
+
 class MpvCalibrationDialog(QDialog):
     """Калибровка 5.1: расстояния до колонок, уровни, центр и DRC."""
 
@@ -6949,6 +7151,12 @@ class MusicWidget(QMainWindow):
             )
             quick_grid.addWidget(button, quick_row + index // 2, index % 2)
         quick_row += (len(QUICK_STATIONS) + 1) // 2
+        iptv_tile = self._make_tile(
+            "IPTV каналы", "film", "M3U-плейлист: файл или ссылка"
+        )
+        iptv_tile.clicked.connect(self._open_iptv)
+        quick_grid.addWidget(iptv_tile, quick_row, 0, 1, 2)
+        quick_row += 1
         services_head = QLabel("Сервисы: откройте и скопируйте ссылку")
         services_head.setStyleSheet(section_style)
         quick_grid.addWidget(services_head, quick_row, 0, 1, 2)
@@ -7551,6 +7759,22 @@ class MusicWidget(QMainWindow):
         self.home_list.clear()
         for song in songs:
             self.home_list.add_song(song)
+
+    def _open_iptv(self) -> None:
+        dialog = IptvDialog(self.settings, self)
+        dialog.channel_selected.connect(self._play_iptv_channel)
+        dialog.exec()
+
+    def _play_iptv_channel(self, name: str, url: str) -> None:
+        """Запускает IPTV-канал в видео-панели (HLS и др. играет mpv)."""
+        song = Song(
+            video_id=f"tv:{url}",
+            title=name,
+            artists="IPTV",
+            source="radio",
+            source_url=url,
+        )
+        self._play_url_media(song, url, None, [])
 
     def _open_service(self, url: str) -> None:
         """Открывает сайт сервиса: оттуда копируется ссылка на трек."""
