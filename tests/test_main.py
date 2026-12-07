@@ -386,6 +386,31 @@ def test_audio_player_is_playing_false_without_mixer():
         assert player.is_playing is False
 
 
+def test_play_file_stops_radio_stream():
+    """Запуск файла глушит ffplay-поток радио, иначе играют два источника."""
+    player = AudioPlayer()
+    player._mixer = MagicMock()
+    stopped = []
+    player._stop_stream_proc = lambda: stopped.append(True)
+    stream = MagicMock()
+    player._stream = stream
+    assert player.play_file("C:/tmp/song.mp3") is True
+    assert stopped == [True]
+    stream.close.assert_called_once()
+    assert player._stream is None
+
+
+def test_play_stream_stops_file_playback(monkeypatch):
+    """Запуск потока останавливает pygame-воспроизведение файла."""
+    player = AudioPlayer()
+    mixer = MagicMock()
+    player._mixer = mixer
+    monkeypatch.setattr(main, "_find_ffplay", lambda: None)
+    monkeypatch.setattr(main, "HttpAudioStream", lambda url: MagicMock())
+    assert player.play_stream("http://example.com/stream.mp3") is True
+    mixer.music.stop.assert_called()
+
+
 # --- тесты загрузки аудио (yt-dlp -> mp3) ---
 
 
@@ -1151,6 +1176,20 @@ def test_ensure_ffmpeg_uses_existing(monkeypatch):
     monkeypatch.setattr(main, "_find_ffmpeg", lambda: r"C:\ffmpeg\bin")
     monkeypatch.setattr(main.requests, "get", lambda *a, **k: pytest.fail("download"))
     assert main.ensure_ffmpeg() == r"C:\ffmpeg\bin"
+
+
+def test_song_disliked_roundtrip():
+    """Дизлайк сохраняется в истории и восстанавливается."""
+    song = Song("x", "T")
+    song.disliked = True
+    assert Song.from_dict(song.to_dict()).disliked is True
+
+
+def test_filter_disliked():
+    """Дизлайкнутые треки не попадают в рекомендации."""
+    songs = [Song("a", "A"), Song("b", "B"), Song("c", "C")]
+    kept = main.filter_disliked(songs, {"b"})
+    assert [s.video_id for s in kept] == ["a", "c"]
 
 
 def test_safe_filename_keeps_cyrillic():

@@ -68,6 +68,7 @@ from PyQt6.QtWidgets import (
     QSlider,
     QSizePolicy,
     QSplitter,
+    QGridLayout,
 )
 
 try:
@@ -173,6 +174,7 @@ class Song:
     duration: str = ""
     thumbnail: Optional[str] = None
     liked: bool = False
+    disliked: bool = False
     stream_url: Optional[str] = None
     source: str = "youtube"  # youtube | soundcloud | local | radio
     source_url: Optional[str] = None
@@ -187,6 +189,7 @@ class Song:
             "duration": self.duration,
             "thumbnail": self.thumbnail,
             "liked": self.liked,
+            "disliked": self.disliked,
             "source": self.source,
             "source_url": self.source_url,
         }
@@ -201,6 +204,7 @@ class Song:
             duration=str(data.get("duration", "")),
             thumbnail=data.get("thumbnail"),
             liked=bool(data.get("liked", False)),
+            disliked=bool(data.get("disliked", False)),
             source=str(data.get("source", "youtube") or "youtube"),
             source_url=data.get("source_url"),
         )
@@ -228,6 +232,11 @@ def set_liked_in_list(
     liked_song = Song.from_dict(song.to_dict())
     liked_song.liked = True
     return [liked_song, *fresh][:limit]
+
+
+def filter_disliked(songs: list[Song], disliked_ids: set[str]) -> list[Song]:
+    """Убирает дизлайкнутые треки из рекомендаций и радио."""
+    return [s for s in songs if s.video_id not in disliked_ids]
 
 
 def mark_liked_songs(songs: list[Song], liked_ids: set[str]) -> list[Song]:
@@ -2319,6 +2328,12 @@ class AudioPlayer:
             return -1
 
     def play_file(self, path: str) -> bool:
+        # сначала глушим радио-поток, иначе могут играть два источника
+        self._stop_stream_proc()
+        if self._stream is not None:
+            with contextlib.suppress(Exception):
+                self._stream.close()
+            self._stream = None
         if not self._mixer:
             return False
         try:
@@ -2334,6 +2349,13 @@ class AudioPlayer:
     def play_stream(self, url: str) -> bool:
         """Потоковое воспроизведение (интернет-радио)."""
         self._stop_stream_proc()
+        if self._mixer:
+            with contextlib.suppress(Exception):
+                self._mixer.music.stop()
+        if self._stream is not None:
+            with contextlib.suppress(Exception):
+                self._stream.close()
+            self._stream = None
         ffplay = _find_ffplay()
         if ffplay:
             try:
@@ -4221,6 +4243,9 @@ class MusicWidget(QMainWindow):
         self._back_stack: list[Song] = []
         self._play_history: list[Song] = self._load_play_history()
         self._liked_songs: list[Song] = self._load_liked_songs()
+        self._disliked_songs: list[Song] = self._load_disliked_songs()
+        self._view = "search"
+        self._library_category = "liked"
         self._showing_liked = False
         self._play_stats: dict = self._load_play_stats()
         self._radio_seeds: list[RadioSeed] = self._load_radio_seeds()
@@ -4466,7 +4491,16 @@ class MusicWidget(QMainWindow):
         self.btn_play = QPushButton("▶")
         self.btn_next = QPushButton("⏭")
         self.btn_like = QPushButton("♡")
-        for b in (self.btn_prev, self.btn_play, self.btn_next, self.btn_like):
+        self.btn_dislike = QPushButton("👎")
+        self.btn_dislike.setCheckable(True)
+        self.btn_dislike.setToolTip("Дизлайк: не рекомендовать этот трек")
+        for b in (
+            self.btn_prev,
+            self.btn_play,
+            self.btn_next,
+            self.btn_like,
+            self.btn_dislike,
+        ):
             b.setFixedSize(34, 34)
             b.setStyleSheet(
                 """
@@ -4479,6 +4513,15 @@ class MusicWidget(QMainWindow):
         self.btn_play.clicked.connect(self._toggle_play)
         self.btn_next.clicked.connect(self._next)
         self.btn_like.clicked.connect(self._toggle_like)
+        self.btn_dislike.clicked.connect(self._toggle_dislike)
+        self.btn_dislike.setStyleSheet(
+            """
+            QPushButton { color:#fff; font-size:16px; border-radius:17px;
+                          background:rgba(255,255,255,0.10); }
+            QPushButton:hover { background:rgba(255,255,255,0.25); }
+            QPushButton:checked { background:#2f3542; }
+        """
+        )
         self.btn_radio = QPushButton("📻")
         self.btn_radio.setCheckable(True)
         self.btn_radio.setFixedSize(34, 34)
@@ -4534,6 +4577,7 @@ class MusicWidget(QMainWindow):
         ctrl_lay.addWidget(self.btn_video_main)
         ctrl_lay.addStretch()
         ctrl_lay.addWidget(self.btn_like)
+        ctrl_lay.addWidget(self.btn_dislike)
         now_lay.addLayout(ctrl_lay)
 
         self.lbl_status = QLabel("")
@@ -4553,6 +4597,74 @@ class MusicWidget(QMainWindow):
         self.list_similar.song_clicked.connect(self._play_song)
         self.list_similar.setMaximumHeight(120)
         lay.addWidget(self.list_similar)
+
+        # === библиотека: понравившиеся, дизлайки, история, replay ===
+        self.library_panel = QWidget()
+        lib_lay = QVBoxLayout(self.library_panel)
+        lib_lay.setContentsMargins(0, 4, 0, 0)
+        lib_lay.setSpacing(8)
+        lib_head = QLabel("Библиотека")
+        lib_head.setStyleSheet("color:#fff; font-size:18px; font-weight:800;")
+        lib_lay.addWidget(lib_head)
+        tiles = QGridLayout()
+        tiles.setSpacing(8)
+        tile_defs = (
+            ("❤  Понравившиеся", "#ff2d55", "#ffffff", "liked"),
+            ("👎  Дизлайки", "#2f3542", "#ffffff", "disliked"),
+            ("🕘  История", "#22d3ee", "#0b0b0d", "history"),
+            ("↺  Replay Mix", "#7cfc5a", "#0b0b0d", "replay"),
+        )
+        for index, (text, bg, fg, category) in enumerate(tile_defs):
+            button = QPushButton(text)
+            button.setFixedHeight(44)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setStyleSheet(
+                f"QPushButton {{ background:{bg}; color:{fg}; border:none;"
+                f" border-radius:10px; font-weight:700; font-size:12px;"
+                f" text-align:left; padding-left:12px; }}"
+            )
+            button.clicked.connect(
+                lambda _checked=False, cat=category: self._show_library(cat)
+            )
+            tiles.addWidget(button, index // 2, index % 2)
+        lib_lay.addLayout(tiles)
+        self.lbl_lib_title = QLabel("")
+        self.lbl_lib_title.setStyleSheet(
+            "color:#aaa; font-size:11px; font-weight:600; letter-spacing:1px;"
+        )
+        lib_lay.addWidget(self.lbl_lib_title)
+        self.lib_list = SongListWidget()
+        self.lib_list.song_clicked.connect(self._play_song)
+        self.lib_list.setMaximumHeight(240)
+        lib_lay.addWidget(self.lib_list)
+        self.library_panel.hide()
+        lay.addWidget(self.library_panel)
+
+        # нижняя навигация как в Spotify
+        nav_bar = QWidget()
+        nav_lay = QHBoxLayout(nav_bar)
+        nav_lay.setContentsMargins(0, 2, 0, 2)
+        nav_lay.setSpacing(4)
+        self.btn_nav_home = QPushButton("🏠  Главная")
+        self.btn_nav_search = QPushButton("🔍  Поиск")
+        self.btn_nav_library = QPushButton("📚  Библиотека")
+        for button in (self.btn_nav_home, self.btn_nav_search, self.btn_nav_library):
+            button.setCheckable(True)
+            button.setFixedHeight(34)
+            button.setStyleSheet(
+                """
+                QPushButton { color:#999; background:transparent; border:none;
+                              font-size:12px; border-radius:17px; }
+                QPushButton:hover { color:#fff; background:rgba(255,255,255,0.08); }
+                QPushButton:checked { color:#fff; background:rgba(255,45,85,0.22); }
+                """
+            )
+            nav_lay.addWidget(button)
+        self.btn_nav_home.clicked.connect(lambda: self._set_view("home"))
+        self.btn_nav_search.clicked.connect(lambda: self._set_view("search"))
+        self.btn_nav_library.clicked.connect(lambda: self._set_view("library"))
+        self.btn_nav_search.setChecked(True)
+        lay.addWidget(nav_bar)
 
         # компактный режим
         self.btn_compact = QPushButton("▲ компакт")
@@ -4785,6 +4897,34 @@ class MusicWidget(QMainWindow):
     def _liked_ids(self) -> set[str]:
         return {s.video_id for s in self._liked_songs}
 
+    def _load_disliked_songs(self) -> list[Song]:
+        raw = self.settings.value("disliked_songs", "")
+        if not raw:
+            return []
+        try:
+            items = json.loads(raw)
+        except (TypeError, ValueError):
+            return []
+        disliked: list[Song] = []
+        for item in items if isinstance(items, list) else []:
+            if isinstance(item, dict):
+                song = Song.from_dict(item)
+                if song.video_id:
+                    song.disliked = True
+                    disliked.append(song)
+        return disliked
+
+    def _save_disliked_songs(self) -> None:
+        self.settings.setValue(
+            "disliked_songs",
+            json.dumps(
+                [s.to_dict() for s in self._disliked_songs], ensure_ascii=False
+            ),
+        )
+
+    def _disliked_ids(self) -> set[str]:
+        return {s.video_id for s in self._disliked_songs}
+
     def _load_play_stats(self) -> dict:
         raw = self.settings.value("play_stats", "")
         if not raw:
@@ -4842,6 +4982,56 @@ class MusicWidget(QMainWindow):
         self.lbl_status.setText("")
         for song in self._liked_songs:
             self.list_results.add_song(song)
+
+    def _set_view(self, name: str) -> None:
+        """Переключает нижние вкладки: Главная / Поиск / Библиотека."""
+        self._view = name
+        self.btn_nav_home.setChecked(name == "home")
+        self.btn_nav_search.setChecked(name == "search")
+        self.btn_nav_library.setChecked(name == "library")
+        library = name == "library"
+        self.library_panel.setVisible(library)
+        self.lbl_results.setVisible(not library)
+        self.list_results.setVisible(not library)
+        self.lbl_similar.setVisible(name == "search")
+        self.list_similar.setVisible(name == "search")
+        if library:
+            self._show_library(self._library_category)
+        elif name == "home":
+            self._showing_liked = False
+            self.lbl_results.setText("Недавно играли")
+            self.list_results.clear()
+            for song in self._play_history:
+                self.list_results.add_song(song)
+            if not self._play_history:
+                self.lbl_status.setText("История пуста")
+        else:
+            self.lbl_results.setText("Результаты поиска")
+
+    def _show_library(self, category: str) -> None:
+        self._library_category = category
+        self.lib_list.clear()
+        titles = {
+            "liked": "Понравившиеся",
+            "disliked": "Дизлайки",
+            "history": "История",
+            "replay": "Replay Mix",
+        }
+        if category == "liked":
+            songs = list(self._liked_songs)
+        elif category == "disliked":
+            songs = list(self._disliked_songs)
+        elif category == "history":
+            songs = list(self._play_history)
+        else:
+            songs = self._build_replay_mix()
+        title = titles.get(category, "Библиотека")
+        self.lbl_lib_title.setText(f"{title} · {len(songs)}")
+        if not songs:
+            self.lib_list.addItem("Пока пусто")
+            return
+        for song in songs:
+            self.lib_list.add_song(song)
 
     def _show_history(self) -> None:
         self._showing_liked = False
@@ -4914,8 +5104,17 @@ class MusicWidget(QMainWindow):
         for s in payload:
             self.list_results.add_song(s)
 
-    def _play_song(self, song: Song, _push_back: bool = True) -> None:
+    def _play_song(
+        self, song: Song, _push_back: bool = True, _from_radio: bool = False
+    ) -> None:
         log_video(f"play_song id={song.video_id} title={song.title}")
+        if not _from_radio and self._radio_enabled:
+            # пользователь сам выбрал трек - радио не должно продолжать играть
+            self._radio_enabled = False
+            self._radio_waiting = False
+            self.btn_radio.blockSignals(True)
+            self.btn_radio.setChecked(False)
+            self.btn_radio.blockSignals(False)
         if (
             _push_back
             and self.current_song
@@ -4923,6 +5122,7 @@ class MusicWidget(QMainWindow):
         ):
             self._back_stack = [self.current_song, *self._back_stack][:50]
         song.liked = song.video_id in self._liked_ids()
+        song.disliked = song.video_id in self._disliked_ids()
         self.current_song = song
         # видео включено, но окно видео/текста скрыто - открываем его
         if (
@@ -4941,6 +5141,9 @@ class MusicWidget(QMainWindow):
         self.lbl_now_artists.setText(song.artists or "—")
         self.lbl_now_album.setText(song.album or "")
         self.btn_like.setText("♥" if song.liked else "♡")
+        self.btn_dislike.blockSignals(True)
+        self.btn_dislike.setChecked(song.disliked)
+        self.btn_dislike.blockSignals(False)
         self.btn_play.setText("⏸")
 
         self.lbl_status.setText("Загружаю трек…")
@@ -5055,7 +5258,7 @@ class MusicWidget(QMainWindow):
             self.lbl_status.setText("Похожие недоступны")
             return
         self.list_similar.clear()
-        for s in payload:
+        for s in filter_disliked(payload, self._disliked_ids()):
             self.list_similar.add_song(s)
         if self.lbl_status.text() == "Подбираю похожие…":
             self.lbl_status.setText("Готово")
@@ -5131,7 +5334,7 @@ class MusicWidget(QMainWindow):
         # сначала очередь радио/микса, потом похожие
         song = self._take_next_from_radio_queue() or self._take_next_similar()
         if song:
-            self._play_song(song)
+            self._play_song(song, _from_radio=True)
             # подгружаем ещё, если очередь почти пуста
             if self._radio_enabled and len(self._radio_queue) < 5:
                 self._refill_radio_queue_async()
@@ -5187,6 +5390,7 @@ class MusicWidget(QMainWindow):
         self._radio_refill_worker = RadioBuildWorker(
             self.service, seeds, limit=40, exclude_ids=exclude
         )
+        self._track_worker(self._radio_refill_worker)
         self._radio_refill_worker.finished.connect(self._on_radio_refilled)
         self._radio_refill_worker.start()
 
@@ -5194,7 +5398,10 @@ class MusicWidget(QMainWindow):
         if isinstance(result, Exception):
             self._radio_waiting = False
             return
-        songs = [s for s in result if isinstance(s, Song) and s.video_id]
+        songs = filter_disliked(
+            [s for s in result if isinstance(s, Song) and s.video_id],
+            self._disliked_ids(),
+        )
         existing = {s.video_id for s in self._radio_queue}
         if self.current_song:
             existing.add(self.current_song.video_id)
@@ -5224,7 +5431,7 @@ class MusicWidget(QMainWindow):
     def _play_next_radio(self, refetch: bool = True) -> None:
         song = self._take_next_from_radio_queue() or self._take_next_similar()
         if song:
-            self._play_song(song)
+            self._play_song(song, _from_radio=True)
             if self._radio_enabled and len(self._radio_queue) < 5:
                 self._refill_radio_queue_async()
             return
@@ -5237,15 +5444,46 @@ class MusicWidget(QMainWindow):
     def _toggle_like(self) -> None:
         if not self.current_song:
             return
-        self.current_song.liked = not self.current_song.liked
-        self._liked_songs = set_liked_in_list(
-            self._liked_songs, self.current_song, self.current_song.liked
-        )
+        song = self.current_song
+        song.liked = not song.liked
+        if song.liked and song.disliked:
+            song.disliked = False
+            self._disliked_songs = [
+                s for s in self._disliked_songs if s.video_id != song.video_id
+            ]
+            self._save_disliked_songs()
+            self.btn_dislike.setChecked(False)
+        self._liked_songs = set_liked_in_list(self._liked_songs, song, song.liked)
         self._save_liked_songs()
-        self.btn_like.setText("♥" if self.current_song.liked else "♡")
-        self.lbl_status.setText("В понравившихся ❤" if self.current_song.liked else "")
+        self.btn_like.setText("♥" if song.liked else "♡")
+        self.lbl_status.setText("В понравившихся ❤" if song.liked else "")
         if getattr(self, "_showing_liked", False):
             self._show_liked()
+        if self._view == "library":
+            self._show_library(self._library_category)
+
+    def _toggle_dislike(self) -> None:
+        if not self.current_song:
+            return
+        song = self.current_song
+        song.disliked = not song.disliked
+        if song.disliked and song.liked:
+            song.liked = False
+            self._liked_songs = [
+                s for s in self._liked_songs if s.video_id != song.video_id
+            ]
+            self._save_liked_songs()
+            self.btn_like.setText("♡")
+        self._disliked_songs = [
+            s for s in self._disliked_songs if s.video_id != song.video_id
+        ]
+        if song.disliked:
+            self._disliked_songs.insert(0, song)
+        self._save_disliked_songs()
+        self.btn_dislike.setChecked(song.disliked)
+        self.lbl_status.setText("Больше не рекомендую 👎" if song.disliked else "")
+        if self._view == "library":
+            self._show_library(self._library_category)
 
     # ----- локальные файлы и радио -----
     def _open_local_folder(self) -> None:
@@ -5648,8 +5886,11 @@ class MusicWidget(QMainWindow):
         today = now.date().isoformat()
         if (not force) and self._replay_mix and self._replay_mix_date == today:
             return list(self._replay_mix)
-        mix = build_replay_mix(
-            self._play_stats, now_iso, limit=REPLAY_MIX_LIMIT, days=REPLAY_DAYS
+        mix = filter_disliked(
+            build_replay_mix(
+                self._play_stats, now_iso, limit=REPLAY_MIX_LIMIT, days=REPLAY_DAYS
+            ),
+            self._disliked_ids(),
         )
         self._replay_mix = mix
         self._replay_mix_date = today
@@ -5728,7 +5969,10 @@ class MusicWidget(QMainWindow):
         if isinstance(result, Exception):
             QMessageBox.critical(self, "Радио", f"Не удалось собрать радио: {result}")
             return
-        songs = [s for s in result if isinstance(s, Song) and s.video_id]
+        songs = filter_disliked(
+            [s for s in result if isinstance(s, Song) and s.video_id],
+            self._disliked_ids(),
+        )
         if not songs:
             QMessageBox.information(
                 self,
@@ -5751,7 +5995,7 @@ class MusicWidget(QMainWindow):
         self.list_similar.clear()
         for song in songs[1:25]:
             self.list_similar.add_song(song)
-        self._play_song(songs[0])
+        self._play_song(songs[0], _from_radio=True)
         self.lbl_status.setText("Радио запущено")
 
     def _take_next_from_radio_queue(self) -> Optional[Song]:
