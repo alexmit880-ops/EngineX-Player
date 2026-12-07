@@ -1110,6 +1110,8 @@ class YTMusicService:
         songs: list[Song] = []
         # ytmusicapi возвращает очередь в ключе "tracks" (старые версии — "playlist")
         for item in data.get("tracks") or data.get("playlist") or []:
+            if not isinstance(item, dict):
+                continue
             if item.get("videoId") == video_id:
                 continue
             thumbs = item.get("thumbnails") or []
@@ -2199,6 +2201,7 @@ def ensure_playable_video(path: str, out_dir: str) -> Optional[str]:
     ):
         log_video("already playable - no remux")
         return path
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
     target = Path(out_dir) / (Path(path).stem + ".playable.mp4")
     if target.exists():
         return str(target)
@@ -6065,8 +6068,9 @@ class MusicWidget(QMainWindow):
         super().__init__()
         self.service = YTMusicService()
         _prefs = QSettings("SubQ", "YouTubeMusicWidget")
+        # mpv - основной аудио-движок; pygame остаётся запасным без mpv
         self._mpv_audio = (
-            str(_prefs.value("mpv_audio", "false")).lower() == "true"
+            str(_prefs.value("mpv_audio", "true")).lower() == "true"
             and _find_mpv() is not None
         )
         self.player = MpvAudioPlayer(self) if self._mpv_audio else AudioPlayer()
@@ -8415,7 +8419,7 @@ class MusicWidget(QMainWindow):
         mpv_audio = audio.addAction("Музыка через mpv (без pygame) — после перезапуска")
         mpv_audio.setCheckable(True)
         mpv_audio.setChecked(
-            str(self.settings.value("mpv_audio", "false")).lower() == "true"
+            str(self.settings.value("mpv_audio", "true")).lower() == "true"
         )
         mpv_audio.triggered.connect(self._toggle_mpv_audio)
         video_menu = menu.addMenu("Видео")
