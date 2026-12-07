@@ -67,6 +67,7 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QSlider,
     QSizePolicy,
+    QSplitter,
 )
 
 try:
@@ -347,6 +348,14 @@ def active_lyric_index(timed: list[tuple[float, str]], position_ms: int) -> int:
 
 LOCAL_PLAYABLE = (".mp3", ".ogg", ".wav")
 LOCAL_AUDIO_EXTS = {".mp3", ".ogg", ".wav", ".flac", ".m4a", ".opus", ".aac"}
+
+
+def safe_filename(text: str, limit: int = 120) -> str:
+    """Безопасное имя файла, сохраняющее кириллицу и пробелы."""
+    import re
+
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", text or "").strip(" .")
+    return cleaned[:limit] or "media"
 
 
 def safe_name(text: str, limit: int = 120) -> str:
@@ -1316,7 +1325,9 @@ def video_format_selector(max_height: int = VIDEO_MAX_HEIGHT) -> str:
     """
     height = int(max_height)
     if height <= 0:
-        return "bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo+bestaudio/best"
+        return (
+            "bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo+bestaudio/best"
+        )
     return (
         f"bestvideo[height<={height}][vcodec^=avc1]+bestaudio[acodec^=mp4a]/"
         f"bestvideo[height<={height}][vcodec^=avc1]+bestaudio/"
@@ -3124,7 +3135,6 @@ class LyricsScreen(QWidget):
         self.video = VideoCanvas() if _HAS_MULTIMEDIA else QWidget()
         self.video.setFixedHeight(self._normal_video_height())
         self.video.hide()
-        lay.addWidget(self.video, 3)
 
         self.lbl_video_status = QLabel("")
         self.lbl_video_status.setStyleSheet("color:#ff0; font-size:11px;")
@@ -3288,7 +3298,20 @@ class LyricsScreen(QWidget):
             QListWidget::item { padding:7px 10px; }
         """
         )
-        lay.addWidget(self.list_lyrics, 1)
+        # высоту видео и текста можно тянуть мышкой, как в MPC
+        self.split_video = QSplitter(Qt.Orientation.Vertical)
+        self.split_video.setChildrenCollapsible(False)
+        self.split_video.setHandleWidth(8)
+        self.split_video.addWidget(self.video)
+        self.split_video.addWidget(self.list_lyrics)
+        self.split_video.setStretchFactor(0, 3)
+        self.split_video.setStretchFactor(1, 1)
+        self.split_video.setStyleSheet(
+            "QSplitter::handle { background: rgba(255,255,255,0.14); }"
+            "QSplitter::handle:hover { background: #ff2d55; }"
+        )
+        lay.addWidget(self.split_video, 1)
+        self.split_video.setSizes([300, 160])
 
         self.lbl_empty = QLabel("Загружаю текст…")
         self.lbl_empty.setStyleSheet("color:#777; font-size:12px;")
@@ -3458,9 +3481,7 @@ class LyricsScreen(QWidget):
             action = speed.addAction(label)
             action.setCheckable(True)
             action.setChecked(abs(self._speed - rate) < 0.01)
-            action.triggered.connect(
-                lambda _checked=False, r=rate: self._set_speed(r)
-            )
+            action.triggered.connect(lambda _checked=False, r=rate: self._set_speed(r))
         menu.addSeparator()
         subtitles = menu.addAction("Субтитры (C)")
         subtitles.setCheckable(True)
@@ -3505,10 +3526,16 @@ class LyricsScreen(QWidget):
             self.lbl_subtitle.hide()
             self.list_lyrics.hide()
             self.lbl_empty.hide()
-        elif self._timed or self.list_lyrics.count():
-            self.list_lyrics.show()
-            if not self._timed:
-                self.lbl_empty.show()
+            return
+        self.list_lyrics.show()
+        if self._timed or self.list_lyrics.count():
+            self.lbl_empty.hide()
+        else:
+            self.lbl_empty.show()
+        sizes = self.split_video.sizes()
+        if len(sizes) == 2 and sizes[1] < 40:
+            total = max(240, self.split_video.height())
+            self.split_video.setSizes([int(total * 0.6), int(total * 0.4)])
 
     def _update_video_text(self) -> None:
         self.btn_video.setText("🎬")
@@ -3755,11 +3782,11 @@ class LyricsScreen(QWidget):
         """Располагает управление, статус и субтитры поверх видео."""
         fullscreen = self.window().isFullScreen()
         if fullscreen:
-            self.video.setGeometry(0, 0, self.width(), self.height())
             self.video.lower()
         if not self.video.isVisible():
             return
-        video = self.video.geometry()
+        top_left = self.video.mapTo(self, QPoint(0, 0))
+        video = QRect(top_left, self.video.size())
         if video.width() <= 0 or video.height() <= 0:
             return
         margin = 24 if fullscreen else 8
@@ -4181,6 +4208,7 @@ class MusicWidget(QMainWindow):
         self._compact_anim: Optional[QPropertyAnimation] = None
         self._download_worker: Optional[DownloadWorker] = None
         self._current_file: Optional[str] = None
+        self._current_video_file: Optional[str] = None
         self._temp_dir = tempfile.mkdtemp(prefix="ytmusic_widget_")
         self._tray: Optional[QSystemTrayIcon] = None
         self._force_quit = False
@@ -4220,9 +4248,7 @@ class MusicWidget(QMainWindow):
         self._text_enabled = (
             str(self.settings.value("show_text", "true")).lower() == "true"
         )
-        self._autoplay = (
-            str(self.settings.value("autoplay", "true")).lower() == "true"
-        )
+        self._autoplay = str(self.settings.value("autoplay", "true")).lower() == "true"
         self._video_active = False
         self._video_worker: Optional[VideoDownloadWorker] = None
         self._local_video_worker: Optional[VideoPrepareWorker] = None
@@ -4375,6 +4401,17 @@ class MusicWidget(QMainWindow):
         self._lyrics_screen.cmb_quality.setCurrentIndex(max(0, index))
         self._lyrics_screen.cmb_quality.blockSignals(False)
         self._lyrics_screen.set_text_enabled(self._text_enabled)
+        saved_split = self.settings.value("video_split")
+        if saved_split:
+            try:
+                sizes = [int(value) for value in saved_split]
+                if len(sizes) == 2 and sum(sizes) > 0:
+                    self._lyrics_screen.split_video.setSizes(sizes)
+            except (TypeError, ValueError):
+                pass
+        self._lyrics_screen.split_video.splitterMoved.connect(
+            self._on_video_split_moved
+        )
         self._lyrics_screen.autoplay_changed.connect(self._on_autoplay_toggled)
         self._lyrics_screen.btn_autoplay.blockSignals(True)
         self._lyrics_screen.btn_autoplay.setChecked(self._autoplay)
@@ -4477,6 +4514,18 @@ class MusicWidget(QMainWindow):
         """
         )
         self.btn_video_main.clicked.connect(self._open_video_from_main)
+        self.btn_save = QPushButton("💾")
+        self.btn_save.setFixedSize(34, 34)
+        self.btn_save.setToolTip("Сохранить трек или видео на диск")
+        self.btn_save.setStyleSheet(
+            """
+            QPushButton { color:#fff; font-size:16px; border-radius:17px;
+                          background:rgba(255,255,255,0.10); }
+            QPushButton:hover { background:rgba(255,255,255,0.25); }
+        """
+        )
+        self.btn_save.clicked.connect(self._save_current_media)
+        ctrl_lay.addWidget(self.btn_save)
         ctrl_lay.addWidget(self.btn_prev)
         ctrl_lay.addWidget(self.btn_play)
         ctrl_lay.addWidget(self.btn_next)
@@ -4883,6 +4932,7 @@ class MusicWidget(QMainWindow):
         ):
             self._open_lyrics_screen()
         self._current_file = None
+        self._current_video_file = None
         if self._video_active and self._lyrics_screen is not None:
             self._lyrics_screen.stop_video()
             self._video_active = False
@@ -5297,7 +5347,11 @@ class MusicWidget(QMainWindow):
     def _on_quality_changed(self, value: str) -> None:
         self._video_quality = value
         self.settings.setValue("video_quality", value)
-        if self.current_song and self._video_enabled and self.current_song.source == "youtube":
+        if (
+            self.current_song
+            and self._video_enabled
+            and self.current_song.source == "youtube"
+        ):
             if self._lyrics_screen is not None:
                 self._lyrics_screen.stop_video()
             self._video_active = False
@@ -5307,9 +5361,64 @@ class MusicWidget(QMainWindow):
         self._text_enabled = enabled
         self.settings.setValue("show_text", "true" if enabled else "false")
 
+    def _on_video_split_moved(self, *_args) -> None:
+        if self._lyrics_screen is not None:
+            self.settings.setValue(
+                "video_split", self._lyrics_screen.split_video.sizes()
+            )
+
     def _on_autoplay_toggled(self, enabled: bool) -> None:
         self._autoplay = enabled
         self.settings.setValue("autoplay", "true" if enabled else "false")
+
+    def _save_current_media(self) -> None:
+        """Сохраняет текущий трек или видео в выбранную папку."""
+        video = self._current_video_file
+        audio = self._current_file
+        if audio and audio.startswith(("http://", "https://")):
+            audio = None
+        options: list[tuple[str, str]] = []
+        if video and Path(video).exists():
+            options.append(("video", video))
+        if audio and Path(audio).exists() and audio != video:
+            options.append(("audio", audio))
+        if not options:
+            self.lbl_status.setText("Нечего сохранять")
+            return
+        kind, source = options[0]
+        if len(options) > 1:
+            box = QMessageBox(self)
+            box.setWindowTitle("Что сохранить")
+            box.setText("Сохранить видео или аудио?")
+            video_btn = box.addButton("Видео", QMessageBox.ButtonRole.AcceptRole)
+            audio_btn = box.addButton("Аудио", QMessageBox.ButtonRole.AcceptRole)
+            box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is video_btn:
+                kind, source = options[0]
+            elif clicked is audio_btn:
+                kind, source = options[1]
+            else:
+                return
+        title = self.current_song.title if self.current_song else "трек"
+        artist = self.current_song.artists if self.current_song else ""
+        suffix = Path(source).suffix or (".mp4" if kind == "video" else ".mp3")
+        default_name = safe_filename(f"{artist} - {title}".strip(" -")) + suffix
+        base = Path.home() / ("Videos" if kind == "video" else "Music")
+        if not base.exists():
+            base = Path.home()
+        target, _ = QFileDialog.getSaveFileName(
+            self, "Сохранить на диск", str(base / default_name)
+        )
+        if not target:
+            return
+        try:
+            shutil.copy2(source, target)
+        except OSError as exc:
+            QMessageBox.warning(self, "Ошибка сохранения", str(exc))
+            return
+        self.lbl_status.setText(f"Сохранено: {Path(target).name}")
 
     def _on_video_status(self, text: str) -> None:
         self.lbl_status.setText(text)
@@ -5339,6 +5448,7 @@ class MusicWidget(QMainWindow):
             return
         self.player.stop()
         self._video_active = True
+        self._current_video_file = path
         self._radio_waiting = False
         if self._lyrics_screen is not None:
             self._lyrics_screen.play_video(path)

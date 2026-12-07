@@ -1153,6 +1153,12 @@ def test_ensure_ffmpeg_uses_existing(monkeypatch):
     assert main.ensure_ffmpeg() == r"C:\ffmpeg\bin"
 
 
+def test_safe_filename_keeps_cyrillic():
+    """Имя для сохранения на диск сохраняет кириллицу, убирая запрещённые символы."""
+    assert main.safe_filename("Артист - Песня: live?") == "Артист - Песня_ live_"
+    assert main.safe_filename("") == "media"
+
+
 def test_video_format_selector_unlimited():
     """Максимум качества - без ограничения высоты."""
     selector = main.video_format_selector(0)
