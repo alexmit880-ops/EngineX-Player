@@ -1380,6 +1380,17 @@ def mpv_launch_args(
         "--hwdec=auto-safe",
         "--cache=yes",
         "--demuxer-max-bytes=64MiB",
+        # качество картинки: лучшее масштабирование, плавность, HDR->SDR
+        "--profile=high-quality",
+        "--scale=ewa_lanczossharp",
+        "--cscale=ewa_lanczossharp",
+        "--video-sync=display-resample",
+        "--interpolation=yes",
+        "--tscale=oversample",
+        "--deband=yes",
+        "--tone-mapping=bt.2390",
+        "--hdr-compute-peak=yes",
+        "--icc-profile-auto=yes",
     ]
     if audio_filter:
         args.append(f"--af={audio_filter}")
@@ -3302,6 +3313,10 @@ class VideoCanvas(QWidget):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self._mpv_target: Optional[QWidget] = None
+        self._resize_timer = QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.setInterval(80)
+        self._resize_timer.timeout.connect(self._apply_target_geometry)
         self._image = QImage()
         self._frames = 0
         self._aspect = Qt.AspectRatioMode.KeepAspectRatio
@@ -3341,11 +3356,19 @@ class VideoCanvas(QWidget):
         return self._mpv_target
 
     def hide_mpv(self) -> None:
-        if self._mpv_target is not None:
-            self._mpv_target.hide()
+        """Ничего не делаем: после hide() Qt не показывает это окно снова.
+
+        Картинку прячет сам VideoCanvas (он скрывается целиком), а окно вывода
+        mpv остаётся готовым к следующему запуску.
+        """
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
+        # не дёргаем окно mpv на каждый пиксель анимации разворота
+        if self._mpv_target is not None:
+            self._resize_timer.start()
+
+    def _apply_target_geometry(self) -> None:
         if self._mpv_target is not None:
             self._mpv_target.setGeometry(self.rect())
 
@@ -3537,6 +3560,9 @@ class MpvEngine(QObject):
     def set_speed(self, rate: float) -> None:
         self._send(["set_property", "speed", float(rate)])
 
+    def set_property(self, name: str, value) -> None:
+        self._send(["set_property", name, value])
+
     def set_audio_filter(self, name: str) -> None:
         self._send(["set_property", "af", name or ""])
 
@@ -3580,9 +3606,23 @@ class MpvEngine(QObject):
             self.duration_changed.emit(self._duration_ms)
         elif request == 3 and payload.get("data") is not None:
             self._paused = bool(payload["data"])
+        elif request == 4:
+            log_video(f"mpv vo-configured={payload.get('data')}")
+        elif request == 5:
+            log_video(f"mpv current-vo={payload.get('data')}")
+        elif request == 6 and isinstance(payload.get("data"), dict):
+            params = payload["data"]
+            log_video(
+                "mpv video-params "
+                f"codec={params.get('codec')} {params.get('w')}x{params.get('h')} "
+                f"pixfmt={params.get('pixelformat')} hw={params.get('hw-pixelformat')}"
+            )
         event = payload.get("event")
         if event == "file-loaded":
             log_video("mpv file-loaded")
+            self._send(["get_property", "vo-configured"], request_id=4)
+            self._send(["get_property", "current-vo"], request_id=5)
+            self._send(["get_property", "video-params"], request_id=6)
             self.loaded.emit()
         elif event == "end-file":
             reason = payload.get("reason") or ""
@@ -4211,9 +4251,7 @@ class LyricsScreen(QWidget):
         if self._mpv is not None:
             return
         target = (
-            self.video.mpv_target()
-            if hasattr(self.video, "mpv_target")
-            else self.video
+            self.video.mpv_target() if hasattr(self.video, "mpv_target") else self.video
         )
         self._mpv = MpvEngine(target, self)
         self._mpv.position_changed.connect(self._on_video_position)
@@ -4249,6 +4287,8 @@ class LyricsScreen(QWidget):
         self._mpv.load(path, audio_source, headers)
         self.video.show()
         self.video.raise_()
+        if hasattr(self.video, "mpv_target"):
+            self.video.mpv_target()  # снова показываем окно вывода после stop
         self._layout_video_overlays()
         self.lbl_cover.hide()
         self.video_controls.show()
@@ -4259,9 +4299,17 @@ class LyricsScreen(QWidget):
             return
         settings = QSettings("SubQ", "YouTubeMusicWidget")
         profile = str(settings.value("audio_profile", "stereo") or "stereo")
-        channels = "5.1" if str(settings.value("mpv_51", "false")).lower() == "true" else "auto"
-        self._mpv.set_audio_filter(mpv_audio_filter(profile))
-        self._mpv.set_audio_channels(channels)
+        surround = str(settings.value("mpv_51", "false")).lower() == "true"
+        if surround:
+            # 5.1: приводим к нужному layout, страхуем от клиппинга, DRC как в кино
+            self._mpv.set_audio_filter(
+                "lavfi=[aformat=channel_layouts=5.1,alimiter=limit=0.97]"
+            )
+            self._mpv.set_property("ad-lavc-o", "drc_scale=0.5")
+            self._mpv.set_audio_channels("5.1")
+        else:
+            self._mpv.set_audio_filter(mpv_audio_filter(profile))
+            self._mpv.set_audio_channels("auto")
 
     def _on_mpv_loaded(self) -> None:
         self._video_active = True
@@ -4613,7 +4661,8 @@ class LyricsScreen(QWidget):
         # видео, панель управления и субтитры становятся плавающими
         self._fs_overlay_saved: list[tuple[QWidget, int, bool]] = []
         if lay is not None:
-            for widget in (self.video, self.video_controls, self.lbl_subtitle):
+            # видео НЕ переприкрепляем: это пересоздаёт нативное окно mpv
+            for widget in (self.video_controls, self.lbl_subtitle):
                 index = lay.indexOf(widget)
                 if index < 0:
                     continue
