@@ -4448,7 +4448,6 @@ class MusicWidget(QMainWindow):
         super().__init__()
         self.service = YTMusicService()
         self.player = AudioPlayer()
-        self.player.audio_profile = self._audio_profile
         self.current_song: Optional[Song] = None
         self._drag_pos: Optional[QPoint] = None
         self._search_worker: Optional[SearchWorker] = None
@@ -4510,6 +4509,7 @@ class MusicWidget(QMainWindow):
         )
         if self._audio_profile not in AUDIO_PROFILE_FILTERS:
             self._audio_profile = "cinema"
+        self.player.audio_profile = self._audio_profile
         self._video_active = False
         self._video_worker: Optional[VideoDownloadWorker] = None
         self._local_video_worker: Optional[VideoPrepareWorker] = None
@@ -5199,9 +5199,7 @@ class MusicWidget(QMainWindow):
     def _save_disliked_songs(self) -> None:
         self.settings.setValue(
             "disliked_songs",
-            json.dumps(
-                [s.to_dict() for s in self._disliked_songs], ensure_ascii=False
-            ),
+            json.dumps([s.to_dict() for s in self._disliked_songs], ensure_ascii=False),
         )
 
     def _disliked_ids(self) -> set[str]:
@@ -5334,7 +5332,10 @@ class MusicWidget(QMainWindow):
             return
         if not playlist_id:
             return
-        if self._home_playlist_worker is not None and self._home_playlist_worker.isRunning():
+        if (
+            self._home_playlist_worker is not None
+            and self._home_playlist_worker.isRunning()
+        ):
             return
         self.lbl_home_top.setText("Загружаю подборку…")
         self._home_playlist_worker = PlaylistTracksWorker(self.service, playlist_id)
@@ -6391,9 +6392,7 @@ class MusicWidget(QMainWindow):
         self.settings.setValue("audio_profile", profile)
         self.player.audio_profile = profile
         labels = {"stereo": "Стерео", "cinema": "Кино", "headphones": "Наушники"}
-        self.lbl_status.setText(
-            f"Звук: {labels[profile]} (со следующего трека)"
-        )
+        self.lbl_status.setText(f"Звук: {labels[profile]} (со следующего трека)")
 
     def _show_settings(self) -> None:
         QMessageBox.information(
