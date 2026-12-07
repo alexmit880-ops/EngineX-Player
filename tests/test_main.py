@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from pathlib import Path
 
 from unittest.mock import MagicMock, patch
 
@@ -384,6 +385,56 @@ def test_audio_player_is_playing_false_without_mixer():
     with patch("main._HAS_PYGAME", False):
         player = AudioPlayer()
         assert player.is_playing is False
+
+
+def test_build_audio_filters():
+    """Цепочка фильтров: EQ + профиль сцены + нормализация + лимитер."""
+    full = main.build_audio_filters()
+    assert "equalizer" in full and "loudnorm" in full and "alimiter" in full
+    assert "stereowiden" in full  # профиль «кино» по умолчанию
+    no_eq = main.build_audio_filters(equalizer=False)
+    assert "equalizer" not in no_eq and "loudnorm" in no_eq
+    radio = main.build_audio_filters(normalize=False)
+    assert "loudnorm" not in radio and "alimiter" in radio
+    headphones = main.build_audio_filters(profile="headphones")
+    assert "crossfeed=strength" in headphones and "stereowiden" not in headphones
+    stereo = main.build_audio_filters(profile="stereo")
+    assert "stereowiden" not in stereo and "crossfeed=strength" not in stereo
+    unknown = main.build_audio_filters(profile="nope")
+    assert "stereowiden" not in unknown and "crossfeed=strength" not in unknown
+
+
+def test_apply_audio_filters_replaces_file(tmp_path, monkeypatch):
+    """Готовый файл заменяется обработанным."""
+    source = tmp_path / "song.mp3"
+    source.write_bytes(b"old")
+    monkeypatch.setattr(main, "_ffmpeg_exe", lambda: "ffmpeg")
+
+    def fake_run(args, **kwargs):
+        Path(args[-1]).write_bytes(b"new")
+
+    monkeypatch.setattr(main.subprocess, "run", fake_run)
+    assert main.apply_audio_filters(str(source), "loudnorm=I=-16") is True
+    assert source.read_bytes() == b"new"
+
+
+def test_apply_audio_filters_failure_keeps_file(tmp_path, monkeypatch):
+    """При ошибке исходный файл остаётся целым."""
+    source = tmp_path / "song.mp3"
+    source.write_bytes(b"old")
+    monkeypatch.setattr(main, "_ffmpeg_exe", lambda: "ffmpeg")
+
+    def boom(*args, **kwargs):
+        raise main.subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr(main.subprocess, "run", boom)
+    assert main.apply_audio_filters(str(source), "loudnorm") is False
+    assert source.read_bytes() == b"old"
+
+
+def test_apply_audio_filters_without_ffmpeg(monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "_ffmpeg_exe", lambda: None)
+    assert main.apply_audio_filters(str(tmp_path / "x.mp3"), "loudnorm") is False
 
 
 def test_play_file_stops_radio_stream():

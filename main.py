@@ -118,6 +118,36 @@ ENVELOPE_WINDOW = 0.05  # окно анализа (50 мс)
 VIDEO_MAX_HEIGHT = 1080
 VIDEO_QUALITY_LEVELS = ("auto", "360p", "480p", "720p", "1080p", "Максимум")
 VIDEO_OUTPUT_EXTS = (".playable.mp4", ".mp4", ".mkv", ".webm", ".mov")
+# мягкая «кинотеатральная» кривая: чуть больше низа, чище середина, воздух сверху
+AUDIO_EQ = (
+    "equalizer=f=60:t=q:w=1:g=2,"
+    "equalizer=f=250:t=q:w=1:g=-1,"
+    "equalizer=f=3000:t=q:w=1:g=1.5,"
+    "equalizer=f=12000:t=q:w=1:g=1"
+)
+AUDIO_LOUDNORM = "loudnorm=I=-16:TP=-1.5:LRA=11"
+
+
+# профили: ширина сцены без перехода на 5.1 (он будет на mpv)
+AUDIO_PROFILE_FILTERS = {
+    "stereo": "",
+    "cinema": "stereowiden=delay=20:feedback=0.3:crossfeed=0.3:drymix=0.8",
+    "headphones": "crossfeed=strength=0.35:range=0.6:slope=0.5",
+}
+
+
+def build_audio_filters(
+    equalizer: bool = True, normalize: bool = True, profile: str = "cinema"
+) -> str:
+    """Цепочка ffmpeg-фильтров: эквалайзер + профиль сцены + громкость + лимитер."""
+    parts: list[str] = [AUDIO_EQ] if equalizer else []
+    profile_filter = AUDIO_PROFILE_FILTERS.get(profile, "")
+    if profile_filter:
+        parts.append(profile_filter)
+    if normalize:
+        parts.append(AUDIO_LOUDNORM)
+    parts.append("alimiter=limit=0.95")
+    return ",".join(parts)
 
 
 def format_ms(ms: int) -> str:
@@ -2017,8 +2047,59 @@ def _assign_to_job(job, proc) -> None:
             ctypes.windll.kernel32.AssignProcessToJobObject(job, int(handle))
 
 
+def _ffmpeg_exe() -> Optional[str]:
+    """Путь к ffmpeg.exe (или None, если его нет)."""
+    folder = _find_ffmpeg()
+    if not folder:
+        return None
+    exe = Path(folder) / ("ffmpeg.exe" if sys.platform == "win32" else "ffmpeg")
+    return str(exe) if exe.exists() else None
+
+
+def apply_audio_filters(path: str, filters: str) -> bool:
+    """Применяет ffmpeg-фильтры к аудиофайлу на месте (через временный файл)."""
+    exe = _ffmpeg_exe()
+    if not exe or not filters:
+        return False
+    src = Path(path)
+    if not src.exists():
+        return False
+    tmp = src.with_name(f"{src.stem}.fx{src.suffix or '.mp3'}")
+    try:
+        subprocess.run(
+            [
+                exe,
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(src),
+                "-af",
+                filters,
+                "-codec:a",
+                "libmp3lame",
+                "-q:a",
+                "2",
+                str(tmp),
+            ],
+            check=True,
+            creationflags=_hidden_process_flags(),
+        )
+        tmp.replace(src)
+        log_video(f"audio filters applied: {src.name}")
+        return True
+    except Exception as exc:
+        log_video(f"audio filters failed: {exc}")
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        return False
+
+
 def download_audio(
-    video_id: str, out_dir: str, source_url: Optional[str] = None
+    video_id: str,
+    out_dir: str,
+    source_url: Optional[str] = None,
+    profile: str = "cinema",
 ) -> Optional[str]:
     """Скачивает аудио трека и конвертирует в MP3. Возвращает путь к файлу.
 
@@ -2046,6 +2127,8 @@ def download_audio(
                 "error",
                 "-i",
                 str(local),
+                "-af",
+                build_audio_filters(profile=profile),
                 "-codec:a",
                 "libmp3lame",
                 "-q:a",
@@ -2084,7 +2167,10 @@ def download_audio(
     with yt_dlp.YoutubeDL(opts) as ydl:
         ydl.download([target])
     mp3 = out_dir_p / f"{name}.mp3"
-    return str(mp3) if mp3.exists() else None
+    if mp3.exists():
+        apply_audio_filters(str(mp3), build_audio_filters(profile=profile))
+        return str(mp3)
+    return None
 
 
 def decode_pcm(path: str, sample_rate: int = ENVELOPE_RATE) -> bytes:
@@ -2127,15 +2213,19 @@ class DownloadWorker(QThread):
 
     finished = pyqtSignal(object)  # (video_id: str, path: str|None, error: str|None)
 
-    def __init__(self, song: Song, out_dir: str) -> None:
+    def __init__(self, song: Song, out_dir: str, profile: str = "cinema") -> None:
         super().__init__()
         self.song = song
         self.out_dir = out_dir
+        self.profile = profile
 
     def run(self) -> None:
         try:
             path = download_audio(
-                self.song.video_id, self.out_dir, self.song.source_url
+                self.song.video_id,
+                self.out_dir,
+                self.song.source_url,
+                profile=self.profile,
             )
             self.finished.emit((self.song.video_id, path, None))
         except Exception as exc:  # pragma: no cover
@@ -2426,6 +2516,7 @@ class AudioPlayer:
 
     def __init__(self) -> None:
         self._mixer = None
+        self.audio_profile = "cinema"
         self._current_file: Optional[str] = None
         self._stream: Optional[HttpAudioStream] = None
         self._stream_proc = None  # subprocess.Popen для ffplay
@@ -2486,7 +2577,19 @@ class AudioPlayer:
                 if sys.platform == "win32":
                     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 self._stream_proc = subprocess.Popen(
-                    [ffplay, "-nodisp", "-autoexit", "-loglevel", "quiet", url],
+                    [
+                        ffplay,
+                        "-nodisp",
+                        "-autoexit",
+                        "-loglevel",
+                        "quiet",
+                        "-af",
+                        build_audio_filters(
+                            normalize=False,
+                            profile=getattr(self, "audio_profile", "cinema"),
+                        ),
+                        url,
+                    ],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     creationflags=flags,
@@ -4345,6 +4448,7 @@ class MusicWidget(QMainWindow):
         super().__init__()
         self.service = YTMusicService()
         self.player = AudioPlayer()
+        self.player.audio_profile = self._audio_profile
         self.current_song: Optional[Song] = None
         self._drag_pos: Optional[QPoint] = None
         self._search_worker: Optional[SearchWorker] = None
@@ -4401,6 +4505,11 @@ class MusicWidget(QMainWindow):
             str(self.settings.value("show_text", "true")).lower() == "true"
         )
         self._autoplay = str(self.settings.value("autoplay", "true")).lower() == "true"
+        self._audio_profile = str(
+            self.settings.value("audio_profile", "cinema") or "cinema"
+        )
+        if self._audio_profile not in AUDIO_PROFILE_FILTERS:
+            self._audio_profile = "cinema"
         self._video_active = False
         self._video_worker: Optional[VideoDownloadWorker] = None
         self._local_video_worker: Optional[VideoPrepareWorker] = None
@@ -4442,7 +4551,7 @@ class MusicWidget(QMainWindow):
         self.lbl_title.setStyleSheet("color:#fff; font-size:16px; font-weight:700;")
         self.btn_settings = QPushButton("⚙")
         self.btn_settings.setFixedSize(28, 28)
-        self.btn_settings.clicked.connect(self._show_settings)
+        self.btn_settings.clicked.connect(self._show_main_menu)
         self.btn_hide = QPushButton("─")
         self.btn_hide.setFixedSize(28, 28)
         self.btn_hide.setToolTip("Скрыть в трей — музыка продолжит играть")
@@ -5435,7 +5544,9 @@ class MusicWidget(QMainWindow):
         if not self.player.available():
             self.lbl_status.setText("pygame не установлен — откройте в браузере")
             return
-        self._download_worker = DownloadWorker(song, self._audio_dir)
+        self._download_worker = DownloadWorker(
+            song, self._audio_dir, profile=self._audio_profile
+        )
         self._download_worker.finished.connect(self._on_download_done)
         self._track_worker(self._download_worker)
         self._download_worker.start()
@@ -6252,6 +6363,37 @@ class MusicWidget(QMainWindow):
             ):
                 return song
         return None
+
+    def _show_main_menu(self) -> None:
+        """Меню настроек: профиль звука и информация."""
+        menu = QMenu(self)
+        audio = menu.addMenu("Звук")
+        for key, label in (
+            ("stereo", "Стерео"),
+            ("cinema", "Кино (широкая сцена)"),
+            ("headphones", "Наушники"),
+        ):
+            action = audio.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(self._audio_profile == key)
+            action.triggered.connect(
+                lambda _checked=False, k=key: self._set_audio_profile(k)
+            )
+        menu.addSeparator()
+        about = menu.addAction("О виджете…")
+        about.triggered.connect(self._show_settings)
+        menu.exec(self.btn_settings.mapToGlobal(self.btn_settings.rect().bottomLeft()))
+
+    def _set_audio_profile(self, profile: str) -> None:
+        if profile not in AUDIO_PROFILE_FILTERS:
+            return
+        self._audio_profile = profile
+        self.settings.setValue("audio_profile", profile)
+        self.player.audio_profile = profile
+        labels = {"stereo": "Стерео", "cinema": "Кино", "headphones": "Наушники"}
+        self.lbl_status.setText(
+            f"Звук: {labels[profile]} (со следующего трека)"
+        )
 
     def _show_settings(self) -> None:
         QMessageBox.information(
