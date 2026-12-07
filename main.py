@@ -666,6 +666,20 @@ def draw_icon(
     elif kind == "mix":
         p.drawEllipse(QPointF(0.38 * u, 0.5 * u), 0.2 * u, 0.2 * u)
         p.drawEllipse(QPointF(0.62 * u, 0.5 * u), 0.2 * u, 0.2 * u)
+    elif kind == "home":
+        p.drawLine(pt(0.18, 0.5), pt(0.5, 0.2))
+        p.drawLine(pt(0.5, 0.2), pt(0.82, 0.5))
+        p.drawLine(pt(0.28, 0.46), pt(0.28, 0.8))
+        p.drawLine(pt(0.72, 0.46), pt(0.72, 0.8))
+        p.drawLine(pt(0.28, 0.8), pt(0.72, 0.8))
+        p.drawLine(pt(0.44, 0.8), pt(0.44, 0.6))
+        p.drawLine(pt(0.44, 0.6), pt(0.56, 0.6))
+        p.drawLine(pt(0.56, 0.6), pt(0.56, 0.8))
+    elif kind == "library":
+        for x in (0.24, 0.42, 0.6):
+            p.drawLine(pt(x, 0.22), pt(x, 0.78))
+        p.drawLine(pt(0.72, 0.28), pt(0.84, 0.75))
+        p.drawLine(pt(0.2, 0.8), pt(0.86, 0.8))
     p.end()
     _ICON_CACHE[key] = pm
     return pm
@@ -4642,7 +4656,7 @@ class LyricsScreen(QWidget):
         self.video.hide()
 
         self.lbl_video_status = QLabel("")
-        self.lbl_video_status.setStyleSheet("color:#ff0; font-size:11px;")
+        self.lbl_video_status.setStyleSheet("color:#a6a6b3; font-size:11px;")
         self.lbl_video_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_video_status.hide()
         self.lbl_video_status.setParent(self)
@@ -4657,12 +4671,13 @@ class LyricsScreen(QWidget):
                           font-size:13px; padding: 0 4px; }
             QPushButton:hover { color:#ff2d55; }
             QLabel { color: rgba(255,255,255,0.75); font-size:11px; }
-            QSlider::groove:horizontal { height:3px; border-radius:1px;
-                                         background: rgba(255,255,255,0.22); }
-            QSlider::sub-page:horizontal { height:3px; border-radius:1px;
-                                           background: #ffffff; }
-            QSlider::handle:horizontal { width:11px; height:11px; margin:-4px 0;
-                                         border-radius:5px; background:#ffffff; }
+            QSlider::groove:horizontal { height:4px; border-radius:2px;
+                                         background: rgba(255,255,255,0.18); }
+            QSlider::sub-page:horizontal { height:4px; border-radius:2px;
+                                           background: #f43f5e; }
+            QSlider::handle:horizontal { width:0px; margin:0; background:transparent; }
+            QSlider:hover::handle:horizontal { width:12px; height:12px; margin:-4px 0;
+                                               border-radius:6px; background:#ffffff; }
             """
         )
         vc = QHBoxLayout()
@@ -4682,8 +4697,10 @@ class LyricsScreen(QWidget):
             lambda: self._seek_video(self.slider_pos.value())
         )
         self.slider_pos.installEventFilter(self)
-        self.lbl_time = QLabel("0:00 / 0:00")
+        self.lbl_time = QLabel("0:00")
         self.lbl_time.setStyleSheet("color:#bbb; font-size:10px;")
+        self.lbl_time_total = QLabel("0:00")
+        self.lbl_time_total.setStyleSheet("color:#888; font-size:10px;")
         self.slider_vol = QSlider(Qt.Orientation.Horizontal)
         self.slider_vol.setRange(0, 100)
         self.slider_vol.setValue(80)
@@ -4750,8 +4767,9 @@ class LyricsScreen(QWidget):
         outer.setSpacing(3)
         progress_row = QHBoxLayout()
         progress_row.setContentsMargins(0, 0, 0, 0)
-        progress_row.addWidget(self.slider_pos, 1)
         progress_row.addWidget(self.lbl_time)
+        progress_row.addWidget(self.slider_pos, 1)
+        progress_row.addWidget(self.lbl_time_total)
         outer.addLayout(progress_row)
         outer.addLayout(vc)
         self.video_controls.hide()
@@ -5324,9 +5342,8 @@ class LyricsScreen(QWidget):
             self.slider_pos.blockSignals(True)
             self.slider_pos.setValue(int(ms))
             self.slider_pos.blockSignals(False)
-        self.lbl_time.setText(
-            f"{format_ms(ms)} / {format_ms(self.slider_pos.maximum())}"
-        )
+        self.lbl_time.setText(format_ms(ms))
+        self.lbl_time_total.setText(format_ms(self.slider_pos.maximum()))
 
     def _on_video_duration(self, ms: int) -> None:
         self.slider_pos.setRange(0, int(ms))
@@ -6244,6 +6261,13 @@ class MusicWidget(QMainWindow):
         self.btn_search = QPushButton("Искать")
         self.btn_search.clicked.connect(self._do_search)
         self.btn_search.setFixedWidth(90)
+        self.btn_search.setStyleSheet(
+            """
+            QPushButton { background:#f43f5e; color:#fff; border:none;
+                          border-radius:16px; font-size:12px; font-weight:600; }
+            QPushButton:hover { background:#fb5873; }
+            """
+        )
         self.btn_history = QPushButton("🕘")
         self.btn_history.setFixedWidth(34)
         self.btn_history.setToolTip("История прослушиваний")
@@ -6366,7 +6390,7 @@ class MusicWidget(QMainWindow):
         # результаты поиска
         self.lbl_results = QLabel("Результаты поиска")
         self.lbl_results.setStyleSheet(
-            "color:#aaa; font-size:11px; font-weight:600; letter-spacing:1px;"
+            "color:#cfcfd8; font-size:12px; font-weight:600; letter-spacing:1px;"
         )
         self.lbl_results.setText("Результаты поиска")
 
@@ -6521,13 +6545,13 @@ class MusicWidget(QMainWindow):
         now_lay.addLayout(ctrl_lay)
 
         self.lbl_status = QLabel("")
-        self.lbl_status.setStyleSheet("color:#ff0; font-size:11px;")
+        self.lbl_status.setStyleSheet("color:#a6a6b3; font-size:11px;")
         now_lay.addWidget(self.lbl_status, 0, Qt.AlignmentFlag.AlignBottom)
 
         # === похожие треки ===
         self.lbl_similar = QLabel("Похожие треки")
         self.lbl_similar.setStyleSheet(
-            "color:#aaa; font-size:11px; font-weight:600; letter-spacing:1px;"
+            "color:#cfcfd8; font-size:12px; font-weight:600; letter-spacing:1px;"
         )
 
         self.list_similar = SongListWidget()
@@ -6651,12 +6675,17 @@ class MusicWidget(QMainWindow):
         nav_lay = QHBoxLayout(self.nav_bar)
         nav_lay.setContentsMargins(0, 2, 0, 2)
         nav_lay.setSpacing(4)
-        self.btn_nav_home = QPushButton("🏠  Главная")
-        self.btn_nav_search = QPushButton("🔍  Поиск")
-        self.btn_nav_library = QPushButton("📚  Библиотека")
-        for button in (self.btn_nav_home, self.btn_nav_search, self.btn_nav_library):
+        self.btn_nav_home = QPushButton(" Главная")
+        self.btn_nav_search = QPushButton(" Поиск")
+        self.btn_nav_library = QPushButton(" Библиотека")
+        for button, kind in (
+            (self.btn_nav_home, "home"),
+            (self.btn_nav_search, "search"),
+            (self.btn_nav_library, "library"),
+        ):
             button.setCheckable(True)
             button.setFixedHeight(34)
+            set_button_icon(button, kind, 15)
             button.setStyleSheet(
                 """
                 QPushButton { color:#999; background:transparent; border:none;
@@ -6672,17 +6701,20 @@ class MusicWidget(QMainWindow):
         self.btn_nav_search.setChecked(True)
         lay.addWidget(self.nav_bar)
 
-        # компактный режим
-        self.btn_compact = QPushButton("▲ компакт")
-        self.btn_compact.setFixedHeight(24)
+        # компактный режим - иконка в шапке, а не внизу
+        self.btn_compact = QPushButton()
+        self.btn_compact.setFixedSize(28, 28)
+        self.btn_compact.setToolTip("Компактный режим")
         self.btn_compact.setStyleSheet(
             """
-            QPushButton { color:#888; font-size:11px; background:transparent; border: none; }
-            QPushButton:hover { color:#fff; }
+            QPushButton { color:#ccc; background:rgba(255,255,255,0.08);
+                          border-radius:14px; border:none; }
+            QPushButton:hover { background:rgba(255,255,255,0.18); color:#fff; }
         """
         )
+        set_button_icon(self.btn_compact, "compress", 13)
         self.btn_compact.clicked.connect(self._toggle_compact)
-        lay.addWidget(self.btn_compact)
+        head.insertWidget(2, self.btn_compact)  # перед настройками
 
         self._compact = False
         self._full_height = 700
@@ -6775,6 +6807,30 @@ class MusicWidget(QMainWindow):
                     border-radius: 16px; border: 1px solid rgba(255,255,255,0.08); }
             #now { background: rgba(255,255,255,0.06); border-radius: 12px;
                    border: 1px solid rgba(255,255,255,0.08); }
+
+            /* тонкие тёмные скроллбары вместо светлых системных */
+            QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
+            QScrollBar::handle:vertical { background: rgba(255,255,255,0.16);
+                                         border-radius: 3px; min-height: 32px; }
+            QScrollBar::handle:vertical:hover { background: rgba(255,255,255,0.30); }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+                background: transparent; }
+            QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }
+            QScrollBar::handle:horizontal { background: rgba(255,255,255,0.16);
+                                           border-radius: 3px; min-width: 32px; }
+            QScrollBar::handle:horizontal:hover { background: rgba(255,255,255,0.30); }
+            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
+            QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
+                background: transparent; }
+
+            QMenu { background:#1a1a20; border:1px solid #2e2e39;
+                    border-radius:10px; padding:6px; }
+            QMenu::item { padding:7px 18px; border-radius:6px; }
+            QMenu::item:selected { background: rgba(244,63,94,0.16); }
+            QMenu::separator { height:1px; background:#2e2e39; margin:6px 8px; }
+            QToolTip { background:#2d2d38; color:#f4f4f7; border:1px solid #2e2e39;
+                       padding:4px 8px; }
         """
         )
 
@@ -8453,7 +8509,7 @@ class MusicWidget(QMainWindow):
             self._full_height = self.height()
             self._compact_split_sizes = self.main_split.sizes()
         target = self._compact_height if self._compact else self._full_height
-        self.btn_compact.setText("▼ развернуть" if self._compact else "▲ компакт")
+        set_button_icon(self.btn_compact, "expand" if self._compact else "compress", 13)
         for w in (
             self.ed_search,
             self.btn_history,
