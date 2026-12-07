@@ -4580,20 +4580,6 @@ class LyricsScreen(QWidget):
         self.btn_video.setEnabled(_HAS_MULTIMEDIA)
         if not _HAS_MULTIMEDIA:
             self.btn_video.setToolTip("QtMultimedia недоступен")
-        self.btn_local_video = QPushButton("📂")
-        self.btn_local_video.setFixedHeight(24)
-        self.btn_local_video.setToolTip("Открыть локальное видео")
-        self.btn_local_video.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.btn_local_video.setStyleSheet(
-            """
-            QPushButton { color:#ccc; background:rgba(255,255,255,0.08);
-                          border-radius:12px; font-size:11px; border:none;
-                          padding: 0 8px; }
-            QPushButton:hover { background:rgba(255,255,255,0.18); color:#fff; }
-        """
-        )
-        self.btn_local_video.clicked.connect(self._open_local_video)
-        head.addWidget(self.btn_local_video)
         self.cmb_quality = QComboBox()
         self.cmb_quality.addItems(VIDEO_QUALITY_LEVELS)
         self.cmb_quality.setFixedHeight(24)
@@ -4645,7 +4631,6 @@ class LyricsScreen(QWidget):
         # векторные иконки вместо эмодзи
         for _button, _kind in (
             (self.btn_video, "film"),
-            (self.btn_local_video, "folder"),
             (self.btn_text, "cc"),
             (self.btn_close, "close"),
         ):
@@ -5580,7 +5565,6 @@ class LyricsScreen(QWidget):
         for widget in (
             self.lbl_head,
             self.btn_video,
-            self.btn_local_video,
             self.btn_close,
             self.lbl_cover,
             self.lbl_title,
@@ -6284,6 +6268,9 @@ class MusicWidget(QMainWindow):
         self.btn_stations.setFixedWidth(34)
         self.btn_stations.setToolTip("Интернет-радио (бесплатные станции)")
         self.btn_stations.clicked.connect(self._open_radio_stations)
+        self.btn_open_video = QPushButton()
+        self.btn_open_video.setToolTip("Открыть локальное видео")
+        self.btn_open_video.clicked.connect(self._open_local_video_file)
         # один стиль и одна высота у всех инструментов
         for _button, _kind in (
             (self.btn_history, "clock"),
@@ -6292,6 +6279,7 @@ class MusicWidget(QMainWindow):
             (self.btn_radio_builder, "mix"),
             (self.btn_local, "folder"),
             (self.btn_stations, "radio"),
+            (self.btn_open_video, "film"),
         ):
             _button.setText("")
             set_button_icon(
@@ -6339,6 +6327,7 @@ class MusicWidget(QMainWindow):
         tools_lay.addWidget(self.btn_radio_builder)
         tools_lay.addWidget(self.btn_local)
         tools_lay.addWidget(self.btn_stations)
+        tools_lay.addWidget(self.btn_open_video)
         tools_lay.addStretch()
         lay.addLayout(tools_lay)
 
@@ -7989,6 +7978,16 @@ class MusicWidget(QMainWindow):
             self.lbl_status.setText("Обложка YouTube (клип не найден)")
         else:
             self.lbl_status.setText(f"Видео {quality} 🎬")
+
+    def _open_local_video_file(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Открыть видео",
+            "",
+            "Видео (*.mp4 *.mkv *.webm *.mov *.avi)",
+        )
+        if path:
+            self._prepare_local_video(path)
 
     def _prepare_local_video(self, path: str) -> None:
         """Открывает локальный файл: mpv играет как есть, Qt - после подготовки."""
