@@ -2865,6 +2865,11 @@ class AudioPlayer:
             with contextlib.suppress(Exception):
                 proc.kill()
 
+    def set_volume(self, value: int) -> None:
+        if self._mixer:
+            with contextlib.suppress(Exception):
+                self._mixer.music.set_volume(max(0.0, min(1.0, value / 100)))
+
     def toggle_pause(self) -> None:
         if not self._mixer:
             return
@@ -2985,6 +2990,11 @@ class MpvAudioPlayer(QObject):
         self._current_file = url
         self._paused = False
         return True
+
+    def set_volume(self, value: int) -> None:
+        self._volume = max(0, min(100, int(value)))
+        if self._engine is not None:
+            self._engine.set_volume(self._volume)
 
     def toggle_pause(self) -> None:
         if self._engine is None:
@@ -4148,6 +4158,7 @@ class LyricsScreen(QWidget):
         self.slider_vol.setValue(80)
         self.slider_vol.setFixedWidth(60)
         self.slider_vol.valueChanged.connect(self._set_video_volume)
+        self.slider_vol.installEventFilter(self)
         self.btn_vmute = QPushButton("🔊")
         self.btn_vmute.setFixedSize(28, 24)
         self.btn_vmute.setToolTip("Без звука (M)")
@@ -4768,6 +4779,7 @@ class LyricsScreen(QWidget):
             self._player.setPosition(int(value))
 
     def _set_video_volume(self, value: int) -> None:
+        QSettings("SubQ", "YouTubeMusicWidget").setValue("volume", int(value))
         if self._engine == "mpv" and self._mpv is not None:
             self._mpv.set_volume(value)
         if self._audio_out is not None:
@@ -4809,6 +4821,12 @@ class LyricsScreen(QWidget):
         muted = not self._audio_out.isMuted()
         self._audio_out.setMuted(muted)
         self.btn_vmute.setText("🔇" if muted else "🔊")
+
+    def _nudge_volume(self, delta: int) -> None:
+        """Громкость колесом мыши: -5..+5 за щелчок."""
+        value = max(0, min(100, self.slider_vol.value() + delta))
+        self.slider_vol.setValue(value)  # valueChanged -> _set_video_volume
+        self.set_video_status(f"Громкость {value}%")
 
     def _normal_video_height(self) -> int:
         return 120 if self._embedded else 220
@@ -5087,6 +5105,14 @@ class LyricsScreen(QWidget):
                 self._seek_video(value)
             return False  # слайдер сам продолжит drag с этой позиции
         surface = obj is self.video or getattr(self.video, "_mpv_target", None) is obj
+        if (
+            (surface or obj is self.slider_vol)
+            and event.type() == QEvent.Type.Wheel
+        ):
+            delta = event.angleDelta().y()
+            if delta:
+                self._nudge_volume(5 if delta > 0 else -5)
+            return True
         if surface and event.type() == QEvent.Type.MouseButtonDblClick:
             self._toggle_fullscreen()
             return True
@@ -5435,6 +5461,12 @@ class MusicWidget(QMainWindow):
             and _find_mpv() is not None
         )
         self.player = MpvAudioPlayer(self) if self._mpv_audio else AudioPlayer()
+        try:
+            self._volume = max(0, min(100, int(_prefs.value("volume", 80) or 80)))
+        except (TypeError, ValueError):
+            self._volume = 80
+        if hasattr(self.player, "set_volume"):
+            self.player.set_volume(self._volume)
         self.current_song: Optional[Song] = None
         self._drag_pos: Optional[QPoint] = None
         self._search_worker: Optional[SearchWorker] = None
@@ -5511,6 +5543,7 @@ class MusicWidget(QMainWindow):
         self._build_ui()
         if hasattr(self.player, "metadata_changed"):
             self.player.metadata_changed.connect(self._on_stream_metadata)
+        self._lyrics_screen.slider_vol.setValue(self._volume)
         self._apply_style()
         self._build_tray()
         self._check_dependencies()
@@ -7564,6 +7597,27 @@ class MusicWidget(QMainWindow):
         if self._drag_pos and event.buttons() & Qt.MouseButton.LeftButton:
             self.move(event.globalPosition().toPoint() - self._drag_pos)
             event.accept()
+
+    def wheelEvent(self, event) -> None:  # type: ignore[override]
+        """Колесо над окном (не над списком) - громкость."""
+        delta = event.angleDelta().y()
+        if not delta:
+            super().wheelEvent(event)
+            return
+        self._nudge_music_volume(5 if delta > 0 else -5)
+        event.accept()
+
+    def _nudge_music_volume(self, delta: int) -> None:
+        value = max(0, min(100, self._volume + delta))
+        self._volume = value
+        self.settings.setValue("volume", value)
+        if hasattr(self.player, "set_volume"):
+            self.player.set_volume(value)
+        if self._lyrics_screen is not None:
+            self._lyrics_screen.slider_vol.blockSignals(True)
+            self._lyrics_screen.slider_vol.setValue(value)
+            self._lyrics_screen.slider_vol.blockSignals(False)
+        self.lbl_status.setText(f"Громкость: {value}%")
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         # если есть трей — сворачиваемся туда, а не завершаемся
