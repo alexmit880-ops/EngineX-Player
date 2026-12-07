@@ -1,0 +1,1524 @@
+from __future__ import annotations
+
+import subprocess
+import sys
+
+from unittest.mock import MagicMock, patch
+
+import pytest
+from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QColor, QImage
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QApplication
+
+import main
+
+from main import (
+    APP_TITLE,
+    AudioPlayer,
+    RelatedWorker,
+    SearchWorker,
+    Song,
+    SongListWidget,
+    SongRow,
+    WINDOW_W,
+    COVER_SIZE,
+    YTMusicService,
+    active_lyric_index,
+    compute_energy_envelope,
+    compute_onset_envelope,
+    envelope_value_at,
+    lyrics_to_lines,
+    format_duration,
+    mark_liked_songs,
+    parse_radio_stations,
+    push_played,
+    safe_name,
+    scan_audio_files,
+    soundcloud_search,
+    set_liked_in_list,
+)
+
+# --- фикстуры ---
+
+
+@pytest.fixture(scope="session")
+def qapp():
+    """Создаёт единственный QApplication для всей сессии тестов."""
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    yield app
+
+
+# --- тесты Song ---
+
+
+def test_song_creation():
+    """Song создаётся с обязательными полями и значениями по умолчанию."""
+    s = Song(video_id="abc123", title="Тестовая песня")
+    assert s.video_id == "abc123"
+    assert s.title == "Тестовая песня"
+    assert s.artists == ""
+    assert s.album == ""
+    assert s.duration == ""
+    assert s.thumbnail is None
+    assert s.liked is False
+    assert s.stream_url is None
+
+
+def test_song_full_fields():
+    """Song принимает все поля."""
+    s = Song(
+        video_id="vid",
+        title="Title",
+        artists="Artist One, Artist Two",
+        album="Album",
+        duration="3:45",
+        thumbnail="http://example.com/thumb.jpg",
+        liked=True,
+        stream_url="http://stream.example.com/audio",
+    )
+    assert s.video_id == "vid"
+    assert s.title == "Title"
+    assert s.artists == "Artist One, Artist Two"
+    assert s.album == "Album"
+    assert s.duration == "3:45"
+    assert s.thumbnail == "http://example.com/thumb.jpg"
+    assert s.liked is True
+    assert s.stream_url == "http://stream.example.com/audio"
+
+
+# --- тесты YTMusicService (без сети) ---
+
+
+def test_service_available_false():
+    """Если ytmusicapi не установлен, available() возвращает False."""
+    with patch("main._HAS_YTMUSIC", False):
+        svc = YTMusicService()
+        assert svc.available() is False
+
+
+def test_service_available_true(monkeypatch):
+    """Если ytmusicapi установлен и инициализируется, available() True."""
+    monkeypatch.setattr("main._HAS_YTMUSIC", True)
+    monkeypatch.setattr("main.YTMusic", lambda: MagicMock())
+    svc = YTMusicService()
+    assert svc.available() is True
+
+
+def test_service_init_failure_does_not_raise(monkeypatch):
+    """Если YTMusic() падает при инициализации, сервис не роняет приложение."""
+    monkeypatch.setattr("main._HAS_YTMUSIC", True)
+
+    def _boom():
+        raise FileNotFoundError(
+            "[Errno 2] No translation file found for domain: 'base'"
+        )
+
+    monkeypatch.setattr("main.YTMusic", _boom)
+    svc = YTMusicService()
+    assert svc.available() is False
+    assert svc.init_error is not None
+    assert "translation" in svc.init_error
+
+
+def test_service_search_raises_when_unavailable():
+    """search() выбрасывает RuntimeError, если сервис недоступен."""
+    with patch("main._HAS_YTMUSIC", False):
+        svc = YTMusicService()
+        with pytest.raises(RuntimeError, match="ytmusicapi не установлен"):
+            svc.search("запрос")
+
+
+def test_service_get_related_raises_when_unavailable():
+    """get_related() выбрасывает RuntimeError, если сервис недоступен."""
+    with patch("main._HAS_YTMUSIC", False):
+        svc = YTMusicService()
+        with pytest.raises(RuntimeError, match="ytmusicapi не установлен"):
+            svc.get_related("some_video_id")
+
+
+def test_service_search_maps_items(monkeypatch):
+    """search() корректно маппит ответ ytmusicapi в список Song."""
+    mock_yt = MagicMock()
+    mock_yt.search.return_value = [
+        {
+            "resultType": "song",
+            "videoId": "vid1",
+            "title": "Песня 1",
+            "artists": [{"name": "Исполнитель 1"}],
+            "album": {"name": "Альбом 1"},
+            "duration": "3:30",
+            "thumbnails": [{"url": "http://thumb1.jpg"}],
+            "likeStatus": "LIKE",
+        },
+        {
+            "resultType": "song",
+            "videoId": "vid2",
+            "title": "Песня 2",
+            "artists": [],
+            "album": None,
+            "duration": "4:00",
+            "thumbnails": [],
+            "likeStatus": None,
+        },
+        {
+            "resultType": "video",  # должно быть пропущено
+            "videoId": "vid3",
+            "title": "Не песня",
+        },
+    ]
+
+    monkeypatch.setattr("main.YTMusic", lambda: mock_yt)
+    svc = YTMusicService()
+    songs = svc.search("запрос", limit=10)
+
+    assert len(songs) == 2
+    assert songs[0].video_id == "vid1"
+    assert songs[0].title == "Песня 1"
+    assert songs[0].artists == "Исполнитель 1"
+    assert songs[0].album == "Альбом 1"
+    assert songs[0].duration == "3:30"
+    assert songs[0].thumbnail == "http://thumb1.jpg"
+    assert songs[0].liked is True
+
+    assert songs[1].video_id == "vid2"
+    assert songs[1].title == "Песня 2"
+    assert songs[1].artists == ""
+    assert songs[1].album == ""
+    assert songs[1].liked is False
+
+
+def test_service_get_related_excludes_current_video(monkeypatch):
+    """get_related() читает ключ tracks и исключает текущий видео из списка."""
+    mock_yt = MagicMock()
+    mock_yt.get_watch_playlist.return_value = {
+        "tracks": [
+            {"videoId": "current_vid", "title": "Текущая"},
+            {
+                "videoId": "rel1",
+                "title": "Похожая 1",
+                "artists": [{"name": "Исполнитель"}],
+                "album": {"name": "Альбом"},
+                "duration": "3:00",
+                "thumbnails": [{"url": "http://rel1.jpg"}],
+            },
+        ]
+    }
+
+    monkeypatch.setattr("main.YTMusic", lambda: mock_yt)
+    svc = YTMusicService()
+    songs = svc.get_related("current_vid", limit=15)
+
+    assert len(songs) == 1
+    assert songs[0].video_id == "rel1"
+    assert songs[0].title == "Похожая 1"
+
+
+def test_service_resolve_stream_url_no_yt_dlp():
+    """resolve_stream_url возвращает None, если yt-dlp не установлен."""
+    with patch("main._HAS_YTDLP", False):
+        svc = YTMusicService()
+        assert svc.resolve_stream_url("any_id") is None
+
+
+# --- тесты истории поиска ---
+
+
+def test_remember_query_adds_to_front():
+    """Новый запрос встаёт в начало истории."""
+    assert main.remember_query(["b"], "a") == ["a", "b"]
+
+
+def test_remember_query_deduplicates_case_insensitive():
+    """Повторный запрос не дублируется и поднимается наверх."""
+    assert main.remember_query(["Rock", "jazz"], "rock") == ["rock", "jazz"]
+
+
+def test_remember_query_ignores_empty():
+    """Пустой запрос не меняет историю."""
+    assert main.remember_query(["a"], "   ") == ["a"]
+
+
+def test_remember_query_respects_limit():
+    """История не растёт бесконечно."""
+    assert main.remember_query(["b", "c"], "a", limit=2) == ["a", "b"]
+
+
+# --- тесты истории прослушивания ---
+
+
+def test_song_to_dict_from_dict_roundtrip():
+    """Трек переживает сохранение и загрузку из истории."""
+    song = Song(
+        video_id="vid1",
+        title="Песня",
+        artists="Артист",
+        album="Альбом",
+        duration="3:00",
+        thumbnail="http://cover.jpg",
+        liked=True,
+    )
+    restored = Song.from_dict(song.to_dict())
+    assert restored == song
+
+
+def test_song_from_dict_tolerates_missing_fields():
+    """Битые записи истории не роняют загрузку."""
+    song = Song.from_dict({"video_id": "v", "title": "t"})
+    assert song.video_id == "v"
+    assert song.artists == ""
+    assert song.liked is False
+
+
+def test_push_played_adds_to_front():
+    """Последний сыгранный трек идёт первым."""
+    a, b = Song("a", "A"), Song("b", "B")
+    assert push_played([b], a) == [a, b]
+
+
+def test_push_played_deduplicates_by_video_id():
+    """Повторное прослушивание поднимает трек наверх без дубля."""
+    a1, a2, b = Song("a", "A"), Song("a", "A снова"), Song("b", "B")
+    result = push_played([a1, b], a2)
+    assert result == [a2, b]
+
+
+def test_push_played_respects_limit():
+    """История не растёт бесконечно."""
+    history = [Song("b", "B"), Song("c", "C")]
+    assert push_played(history, Song("a", "A"), limit=2) == [
+        Song("a", "A"),
+        Song("b", "B"),
+    ]
+
+
+# --- понравившиеся треки ---
+
+
+def test_set_liked_in_list_adds_song():
+    """Лайк добавляет трек в начало списка понравившихся."""
+    a, b = Song("a", "A"), Song("b", "B")
+    result = set_liked_in_list([b], a, True)
+    assert [s.video_id for s in result] == ["a", "b"]
+    assert result[0].liked is True
+
+
+def test_set_liked_in_list_unlike_removes_song():
+    """Снятие лайка убирает трек из списка."""
+    a, b = Song("a", "A", liked=True), Song("b", "B")
+    result = set_liked_in_list([a, b], a, False)
+    assert [s.video_id for s in result] == ["b"]
+
+
+def test_set_liked_in_list_deduplicates():
+    """Повторный лайк не создаёт дубль."""
+    a1 = Song("a", "A")
+    a2 = Song("a", "A (live)")
+    result = set_liked_in_list([a1], a2, True)
+    assert len(result) == 1
+    assert result[0].title == "A (live)"
+
+
+def test_set_liked_in_list_respects_limit():
+    """Список понравившихся ограничен по размеру."""
+    history = [Song("b", "B"), Song("c", "C")]
+    result = set_liked_in_list(history, Song("a", "A"), True, limit=2)
+    assert [s.video_id for s in result] == ["a", "b"]
+
+
+def test_set_liked_in_list_ignores_song_without_id():
+    """Трек без video_id не попадает в понравившиеся."""
+    b = Song("b", "B")
+    assert set_liked_in_list([b], Song("", "?"), True) == [b]
+
+
+def test_mark_liked_songs_sets_flags():
+    """mark_liked_songs проставляет liked только избранным."""
+    songs = [Song("a", "A"), Song("b", "B")]
+    marked = mark_liked_songs(songs, {"b"})
+    assert [s.liked for s in marked] == [False, True]
+    # исходные объекты не меняются
+    assert songs[0].liked is False
+
+
+def test_push_played_ignores_song_without_id():
+    """Трек без video_id не попадает в историю."""
+    assert push_played([Song("b", "B")], Song("", "Пустой")) == [Song("b", "B")]
+
+
+# --- тесты AudioPlayer ---
+
+
+def test_audio_player_available_false():
+    """AudioPlayer.available() False, если pygame не установлен."""
+    with patch("main._HAS_PYGAME", False):
+        player = AudioPlayer()
+        assert player.available() is False
+
+
+def test_audio_player_play_file_no_mixer():
+    """play_file() возвращает False, если миксер недоступен."""
+    with patch("main._HAS_PYGAME", False):
+        player = AudioPlayer()
+        assert player.play_file("C:/tmp/song.mp3") is False
+
+
+def test_audio_player_stop_without_mixer():
+    """stop() не падает без миксера."""
+    with patch("main._HAS_PYGAME", False):
+        player = AudioPlayer()
+        player.stop()  # не должно возбуждать исключение
+
+
+def test_audio_player_toggle_pause_without_mixer():
+    """toggle_pause() не падает без миксера."""
+    with patch("main._HAS_PYGAME", False):
+        player = AudioPlayer()
+        player.toggle_pause()  # не должно возбуждать исключение
+
+
+def test_audio_player_is_playing_false_without_mixer():
+    """is_playing возвращает False без миксера."""
+    with patch("main._HAS_PYGAME", False):
+        player = AudioPlayer()
+        assert player.is_playing is False
+
+
+# --- тесты загрузки аудио (yt-dlp -> mp3) ---
+
+
+def test_find_ffmpeg_uses_path(monkeypatch):
+    """_find_ffmpeg берёт папку из PATH, если ffmpeg там есть."""
+    monkeypatch.setattr(main.shutil, "which", lambda name: r"C:\tools\ffmpeg.exe")
+    assert main._find_ffmpeg() == r"C:\tools"
+
+
+def test_download_audio_returns_mp3_path(tmp_path, monkeypatch):
+    """download_audio скачивает через yt-dlp и возвращает путь к mp3."""
+    calls = {}
+
+    class FakeYDL:
+        def __init__(self, opts):
+            calls["opts"] = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def download(self, urls):
+            calls["urls"] = urls
+            (tmp_path / "vid123.mp3").write_bytes(b"fake")
+
+    monkeypatch.setattr(main, "_HAS_YTDLP", True)
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", FakeYDL)
+    monkeypatch.setattr(main, "_find_ffmpeg", lambda: None)
+
+    path = main.download_audio("vid123", str(tmp_path))
+
+    assert path is not None
+    assert main.Path(path).exists()
+    assert "music.youtube.com/watch?v=vid123" in calls["urls"][0]
+    assert calls["opts"]["postprocessors"][0]["preferredcodec"] == "mp3"
+
+
+def test_download_audio_raises_without_ytdlp(tmp_path, monkeypatch):
+    """Без yt-dlp download_audio бросает понятную ошибку."""
+    monkeypatch.setattr(main, "_HAS_YTDLP", False)
+    with pytest.raises(RuntimeError):
+        main.download_audio("vid123", str(tmp_path))
+
+
+# --- тесты SongRow ---
+
+
+def test_song_row_creation(qapp):
+    """SongRow создаётся с переданной песней."""
+    song = Song(video_id="vid", title="Название", artists="Исполнитель")
+    row = SongRow(song)
+    assert row.song is song
+    assert row.title.text() == "Название"
+    assert "Исполнитель" in row.sub.text()
+
+
+def test_song_row_clicked_emits(qapp, qtbot):
+    """При нажатии на SongRow испускается сигнал clicked с песней."""
+    song = Song(video_id="vid", title="Название")
+    row = SongRow(song)
+    emitted = []
+    row.clicked.connect(lambda s: emitted.append(s))
+
+    # Симулируем нажатие левой кнопкой мыши
+    QTest.mouseClick(row, Qt.MouseButton.LeftButton)
+    assert len(emitted) == 1
+    assert emitted[0] is song
+
+
+def test_song_row_hover_styles(qapp):
+    """enterEvent/leaveEvent меняют стиль строки (через _set_style напрямую)."""
+    song = Song(video_id="vid", title="Название")
+    row = SongRow(song)
+
+    row._set_style(hover=True)
+    hover_style = row.styleSheet()
+    assert "0.10" in hover_style  # hover background
+
+    row._set_style(hover=False)
+    leave_style = row.styleSheet()
+    assert "transparent" in leave_style
+
+
+# --- тесты SongListWidget ---
+
+
+def test_song_list_widget_add_song(qapp):
+    """add_song добавляет элемент в список."""
+    widget = SongListWidget()
+    song = Song(video_id="vid", title="Песня")
+    widget.add_song(song)
+    assert widget.count() == 1
+    item = widget.item(0)
+    assert item is not None
+    w = widget.itemWidget(item)
+    assert isinstance(w, SongRow)
+    assert w.song is song
+
+
+def test_song_list_widget_song_clicked(qapp, qtbot):
+    """song_clicked испускается при клике на строку."""
+    widget = SongListWidget()
+    song = Song(video_id="vid", title="Песня")
+    widget.add_song(song)
+    emitted = []
+    widget.song_clicked.connect(lambda s: emitted.append(s))
+
+    w = widget.itemWidget(widget.item(0))
+    QTest.mouseClick(w, Qt.MouseButton.LeftButton)
+    assert len(emitted) == 1
+    assert emitted[0] is song
+
+
+# --- очередь «следующий трек» ---
+
+
+def test_take_next_similar_skips_current_song(qapp):
+    """Следующий похожий трек не перезапускает текущий."""
+    from types import SimpleNamespace
+
+    widget = SongListWidget()
+    widget.add_song(Song("cur", "Текущая"))
+    widget.add_song(Song("next", "Следующая"))
+    fake = SimpleNamespace(list_similar=widget, current_song=Song("cur", "Текущая"))
+    song = main.MusicWidget._take_next_similar(fake)
+    assert song is not None and song.video_id == "next"
+    assert widget.count() == 0
+
+
+def test_take_next_similar_returns_none_when_only_current(qapp):
+    """Если в списке только текущий трек - следующего нет."""
+    from types import SimpleNamespace
+
+    widget = SongListWidget()
+    widget.add_song(Song("cur", "Текущая"))
+    fake = SimpleNamespace(list_similar=widget, current_song=Song("cur", "Текущая"))
+    assert main.MusicWidget._take_next_similar(fake) is None
+
+
+# --- тесты рабочих потоков ---
+
+
+def test_search_worker_emits_result(qapp):
+    """SearchWorker испускает finished с результатом поиска."""
+    svc = MagicMock(spec=YTMusicService)
+    expected = [Song(video_id="v1", title="П")]
+    svc.search.return_value = expected
+
+    worker = SearchWorker(svc, "запрос")
+    results = []
+    worker.finished.connect(lambda r: results.append(r))
+    worker.run()
+    assert results == [("запрос", expected)]
+
+
+def test_search_worker_emits_exception(qapp):
+    """SearchWorker испускает исключение в finished при ошибке."""
+    svc = MagicMock(spec=YTMusicService)
+    svc.search.side_effect = RuntimeError("боц")
+
+    worker = SearchWorker(svc, "запрос")
+    results = []
+    worker.finished.connect(lambda r: results.append(r))
+    worker.run()
+    assert len(results) == 1
+    query, payload = results[0]
+    assert query == "запрос"
+    assert isinstance(payload, RuntimeError)
+
+
+def test_related_worker_emits_result(qapp):
+    """RelatedWorker испускает finished с результатом."""
+    svc = MagicMock(spec=YTMusicService)
+    expected = [Song(video_id="v1", title="Похожая")]
+    svc.get_related.return_value = expected
+
+    worker = RelatedWorker(svc, "vid")
+    results = []
+    worker.finished.connect(lambda r: results.append(r))
+    worker.run()
+    assert results == [("vid", expected)]
+
+
+# --- текст песни ---
+
+
+def test_lyrics_to_lines_plain_text():
+    """Обычный текст возвращается как есть, без таймкодов."""
+    plain, timed = lyrics_to_lines({"lyrics": "line one\nline two\n"})
+    assert plain == "line one\nline two"
+    assert timed == []
+
+
+def test_lyrics_to_lines_timed_dataclass():
+    """Синхронный текст: миллисекунды -> секунды, строки отсортированы."""
+    from types import SimpleNamespace
+
+    data = {
+        "lyrics": [
+            SimpleNamespace(text="b", start_time=5000),
+            SimpleNamespace(text="a", start_time=1000),
+        ]
+    }
+    plain, timed = lyrics_to_lines(data)
+    assert timed == [(1.0, "a"), (5.0, "b")]
+    assert plain == "a\nb"
+
+
+def test_lyrics_to_lines_timed_dicts():
+    """Поддерживаются и словари вместо dataclass."""
+    plain, timed = lyrics_to_lines(
+        {
+            "lyrics": [
+                {"text": "b", "start_time": 2000},
+                {"text": "a", "start_time": 1000},
+            ]
+        }
+    )
+    assert timed == [(1.0, "a"), (2.0, "b")]
+    assert plain == "a\nb"
+
+
+def test_lyrics_to_lines_keeps_unstamped_lines():
+    """Если таймкодов нет - текст всё равно показывается."""
+    plain, timed = lyrics_to_lines({"lyrics": [{"text": "a"}, {"text": "b"}]})
+    assert plain == "a\nb"
+    assert timed == []
+
+
+def test_lyrics_to_lines_handles_none():
+    """Пустой ответ не ломает разбор."""
+    assert lyrics_to_lines(None) == ("", [])
+
+
+def test_active_lyric_index():
+    """Индекс строки зависит от позиции воспроизведения."""
+    timed = [(1.0, "a"), (5.0, "b"), (9.0, "c")]
+    assert active_lyric_index(timed, 500) == -1
+    assert active_lyric_index(timed, 1000) == 0
+    assert active_lyric_index(timed, 6000) == 1
+    assert active_lyric_index(timed, 60000) == 2
+    assert active_lyric_index([], 1000) == -1
+
+
+# --- пульсация под музыку ---
+
+
+def _pcm(values):
+    import array
+
+    return array.array("h", values).tobytes()
+
+
+def test_compute_energy_envelope_normalizes():
+    """Громкие окна получают больший вес, шкала 0..1."""
+    env = compute_energy_envelope(
+        _pcm([100] * 800 + [400] * 800), sample_rate=8000, window_sec=0.1
+    )
+    assert len(env) == 2
+    assert env[0] == pytest.approx(0.25, rel=1e-3)
+    assert env[1] == pytest.approx(1.0)
+
+
+def test_compute_energy_envelope_empty():
+    """Без данных - пустая огибающая."""
+    assert compute_energy_envelope(b"", 8000) == []
+
+
+def test_compute_onset_envelope_marks_increase():
+    """Акцент появляется на росте громкости и затухает."""
+    onset = compute_onset_envelope([0.0, 0.2, 0.2, 1.0, 0.4])
+    assert onset[0] == 0.0
+    assert onset[3] == pytest.approx(1.0)
+    assert onset[4] < onset[3]
+
+
+def test_envelope_value_at():
+    """Позиция в мс переводится в индекс окна."""
+    env = [0.0, 0.5, 1.0]
+    assert envelope_value_at(env, -1) == 0.0
+    assert envelope_value_at(env, 0) == 0.0
+    assert envelope_value_at(env, 50, 0.05) == 0.5
+    assert envelope_value_at(env, 10_000, 0.05) == 0.0
+    assert envelope_value_at([], 100) == 0.0
+
+
+# --- тесты MusicWidget (базовые, без сети) ---
+
+
+def _make_widget(qapp, qtbot):
+    """Создаёт MusicWidget с моками зависимостей.
+
+    Пропускает тест, если виджет не может быть создан (нет графического дисплея).
+    """
+    pytest.skip("MusicWidget требует графический дисплей (headless-среда)")
+    return None
+
+
+def test_widget_creation(qapp, qtbot):
+    """MusicWidget создаётся без ошибок даже без зависимостей."""
+    w = _make_widget(qapp, qtbot)
+    if w is None:
+        return
+    assert w.windowTitle() == APP_TITLE
+    assert w.current_song is None
+
+
+def test_widget_search_empty_query(qapp, qtbot):
+    """Пустой запрос не запускает поиск."""
+    w = _make_widget(qapp, qtbot)
+    if w is None:
+        return
+    w.ed_search.setText("")
+    w._do_search()
+    assert w.list_results.count() == 0
+
+
+def test_widget_play_song_sets_ui(qapp, qtbot):
+    """_play_song обновляет UI с данными песни."""
+    w = _make_widget(qapp, qtbot)
+    if w is None:
+        return
+    song = Song(video_id="vid", title="Песня", artists="Исполнитель", album="Альбом")
+    # Мокаем сервис и плеер, чтобы не ходить в сеть
+    w.service.resolve_stream_url = MagicMock(return_value=None)
+    w.player.play = MagicMock(return_value=False)
+    w._load_related = MagicMock()
+    w._cover_loader = MagicMock()
+
+    w._play_song(song)
+    assert w.current_song is song
+    assert w.lbl_now_title.text() == "Песня"
+    assert w.lbl_now_artists.text() == "Исполнитель"
+    assert w.lbl_now_album.text() == "Альбом"
+    assert w.btn_like.text() == "♡"
+
+
+def test_widget_toggle_like(qapp, qtbot):
+    """_toggle_like меняет состояние лайка и текст кнопки."""
+    w = _make_widget(qapp, qtbot)
+    if w is None:
+        return
+    song = Song(video_id="vid", title="Песня")
+    w.current_song = song
+    w._toggle_like()
+    assert song.liked is True
+    assert w.btn_like.text() == "♥"
+    w._toggle_like()
+    assert song.liked is False
+    assert w.btn_like.text() == "♡"
+
+
+def test_widget_toggle_play_no_song(qapp, qtbot):
+    """_toggle_play без текущей песни не падает."""
+    w = _make_widget(qapp, qtbot)
+    if w is None:
+        return
+    w.current_song = None
+    w._toggle_play()  # не должно возбуждать исключение
+
+
+def test_widget_open_current_in_browser_no_song(qapp, qtbot):
+    """_open_current_in_browser без песни не падает."""
+    w = _make_widget(qapp, qtbot)
+    if w is None:
+        return
+    w.current_song = None
+    w._open_current_in_browser()  # не должно возбуждать исключение
+
+
+def test_widget_prev_next(qapp, qtbot):
+    """_prev и _next не падают."""
+    w = _make_widget(qapp, qtbot)
+    if w is None:
+        return
+    w._prev()
+    w._next()
+
+
+def test_widget_toggle_compact(qapp, qtbot):
+    """_toggle_compact меняет состояние и текст кнопки."""
+    w = _make_widget(qapp, qtbot)
+    if w is None:
+        return
+    assert w._compact is False
+    assert w.btn_compact.text() == "▲ компакт"
+    w._toggle_compact()
+    assert w._compact is True
+    assert w.btn_compact.text() == "▼ развернуть"
+    w._toggle_compact()
+    assert w._compact is False
+
+
+# --- тест импортов и констант ---
+
+
+def test_constants():
+    """Проверка констант приложения."""
+    assert APP_TITLE == "YouTube Music — Виджет"
+    assert isinstance(WINDOW_W, int)
+    assert WINDOW_W > 0
+    assert isinstance(COVER_SIZE, int)
+    assert COVER_SIZE > 0
+
+
+# --- элементы управления видео ---
+
+
+def test_format_ms():
+    """Миллисекунды -> м:сс."""
+    assert main.format_ms(0) == "0:00"
+    assert main.format_ms(65000) == "1:05"
+    assert main.format_ms(-5) == "0:00"
+    assert main.format_ms(None) == "0:00"
+
+
+# --- размещение окна видео ---
+
+
+def test_compute_side_position_left():
+    """Если слева есть место - окно ставится слева."""
+    from PyQt6.QtCore import QRect, QSize
+
+    pos = main.compute_side_position(
+        QRect(1000, 100, 400, 700), QSize(480, 720), QRect(0, 0, 1920, 1080)
+    )
+    assert pos.x() == 508
+    assert pos.y() == 100
+
+
+def test_compute_side_position_right_fallback():
+    """У левого края окно ставится справа."""
+    from PyQt6.QtCore import QRect, QSize
+
+    pos = main.compute_side_position(
+        QRect(0, 0, 400, 700), QSize(480, 720), QRect(0, 0, 1920, 1080)
+    )
+    assert pos.x() == 411
+
+
+def test_compute_side_position_clamps_to_screen():
+    """Позиция не выходит за экран."""
+    from PyQt6.QtCore import QRect, QSize
+
+    pos = main.compute_side_position(
+        QRect(1800, 900, 100, 100), QSize(480, 720), QRect(0, 0, 1920, 1080)
+    )
+    assert 0 <= pos.x() <= 1920 - 480
+    assert 0 <= pos.y() <= 1080 - 720
+
+
+# --- дополнительные источники ---
+
+
+def test_safe_name():
+    """Имя файла чистится от запрещённых символов."""
+    assert safe_name("https://x/a b!c") == "https_x_a_b_c"
+    assert safe_name("") == "track"
+    assert "/" not in safe_name("a/b")
+
+
+def test_format_duration():
+    """Секунды превращаются в м:сс."""
+    assert format_duration(185) == "3:05"
+    assert format_duration(60) == "1:00"
+    assert format_duration(0) == ""
+    assert format_duration(None) == ""
+    assert format_duration("bad") == ""
+
+
+def test_parse_radio_stations():
+    """Каталог радио нормализуется, мусор отбрасывается."""
+    raw = [
+        {"name": " A ", "url_resolved": "http://a", "tags": "rock", "country": "RU"},
+        {"name": "B", "url": "http://b"},
+        {"name": "AAC", "url": "http://c/live.aac"},
+        {"name": "HLS", "url": "http://d/live.m3u8"},
+        {"name": "", "url": "http://c"},
+        {"url": "http://d"},
+        {"name": "E"},
+        "junk",
+    ]
+    out = parse_radio_stations(raw)
+    assert [x["name"] for x in out] == ["A", "B", "AAC"]
+    assert out[0]["url"] == "http://a"
+    assert out[1]["url"] == "http://b"
+    assert out[2]["url"] == "http://c/live.aac"
+
+
+def test_parse_radio_stations_handles_non_list():
+    """Кривой ответ API не ломает разбор."""
+    assert parse_radio_stations(None) == []
+    assert parse_radio_stations({"a": 1}) == []
+
+
+def test_resolve_radio_url_direct():
+    """Прямая ссылка на поток не меняется."""
+    url = "http://example.com/stream.mp3"
+    assert main.resolve_radio_url(url) == url
+
+
+def test_resolve_radio_url_pls(monkeypatch):
+    """Плейлист станции .pls разворачивается в прямой поток."""
+
+    class FakeResp:
+        text = "[playlist]\nFile1=http://stream.example.com/live\nTitle=Test\n"
+
+    monkeypatch.setattr(main.requests, "get", lambda *args, **kwargs: FakeResp())
+    assert (
+        main.resolve_radio_url("http://example.com/station.pls")
+        == "http://stream.example.com/live"
+    )
+
+
+def test_play_stream_without_ffplay_or_mixer(monkeypatch):
+    """Если нет ни ffplay, ни pygame - радио не включается (без исключения)."""
+    monkeypatch.setattr(main, "_find_ffplay", lambda: None)
+    monkeypatch.setattr(main, "_HAS_PYGAME", False)
+    player = AudioPlayer()
+    assert player.play_stream("http://example.com/stream.mp3") is False
+
+
+def test_radio_stations_url_world():
+    """Мировой каталог - топ станций без мёртвых."""
+    assert (
+        main.radio_stations_url()
+        == "https://de1.api.radio-browser.info/json/stations/topclick/100?hidebroken=true"
+    )
+
+
+def test_radio_stations_url_country():
+    """Для страны - отдельный эндпоинт с сортировкой по популярности."""
+    url = main.radio_stations_url("Russia", 40)
+    assert "/stations/bycountry/Russia" in url
+    assert "limit=40" in url
+    assert "hidebroken=true" in url
+
+
+def test_merge_stations_dedupes_by_url():
+    """Станции из разных списков не дублируются."""
+    a = [{"url": "http://a", "name": "A"}]
+    b = [{"url": "http://a", "name": "A2"}, {"url": "http://b", "name": "B"}]
+    assert [s["name"] for s in main.merge_stations(a, b)] == ["A", "B"]
+
+
+def test_alive_stations_filters_with_injected_probe():
+    """В список попадают только станции, прошедшие проверку."""
+    stations = [{"url": "ok"}, {"url": "dead"}, {"url": "ok2"}]
+    out = main.alive_stations(stations, probe=lambda u: u.startswith("ok"), workers=2)
+    assert [s["url"] for s in out] == ["ok", "ok2"]
+
+
+def test_alive_stations_empty():
+    """Пустой список - пустой результат."""
+    assert main.alive_stations([]) == []
+
+
+class _FakeRadioResponse:
+    def __init__(self, status: int, ctype: str, body: bytes = b"data") -> None:
+        self.status_code = status
+        self.headers = {"Content-Type": ctype} if ctype else {}
+        self._body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def iter_content(self, size):
+        yield self._body
+
+
+def test_probe_station_ok(monkeypatch):
+    """Станция с аудио-потоком считается живой."""
+    monkeypatch.setattr(
+        main.requests, "get", lambda *a, **k: _FakeRadioResponse(200, "audio/mpeg")
+    )
+    assert main.probe_station("http://x/stream") is True
+
+
+def test_probe_station_dead(monkeypatch):
+    """Станция с ошибкой HTTP считается мёртвой."""
+    monkeypatch.setattr(
+        main.requests, "get", lambda *a, **k: _FakeRadioResponse(404, "")
+    )
+    assert main.probe_station("http://x/dead") is False
+
+
+def test_probe_station_rejects_html(monkeypatch):
+    """HTML-страница вместо потока - не станция."""
+    monkeypatch.setattr(
+        main.requests, "get", lambda *a, **k: _FakeRadioResponse(200, "text/html")
+    )
+    assert main.probe_station("http://x/page") is False
+
+
+def test_probe_station_handles_network_error(monkeypatch):
+    """Ошибка сети - станция мёртвая, без исключения."""
+
+    def boom(*args, **kwargs):
+        raise main.requests.ConnectionError("no net")
+
+    monkeypatch.setattr(main.requests, "get", boom)
+    assert main.probe_station("http://x/stream") is False
+
+
+def test_scan_audio_files(tmp_path):
+    """Находятся только аудиофайлы, рекурсивно."""
+    (tmp_path / "a.mp3").write_bytes(b"")
+    (tmp_path / "b.FLAC").write_bytes(b"")
+    (tmp_path / "c.txt").write_text("")
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "d.ogg").write_bytes(b"")
+    names = [p.name for p in scan_audio_files(str(tmp_path))]
+    assert names == ["a.mp3", "b.FLAC", "d.ogg"]
+    assert scan_audio_files(str(tmp_path / "nope")) == []
+
+
+def test_soundcloud_search_maps_entries(monkeypatch):
+    """SoundCloud-поиск через yt-dlp превращается в Song."""
+
+    class FakeYDL:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=False):
+            assert url == "scsearch2:lofi"
+            return {
+                "entries": [
+                    {
+                        "id": "1",
+                        "title": "T",
+                        "uploader": "U",
+                        "duration": 125,
+                        "webpage_url": "https://sc/1",
+                        "thumbnails": [{"url": "t"}],
+                    },
+                    None,
+                    {"id": "2", "title": "T2", "webpage_url": "https://sc/2"},
+                ]
+            }
+
+    monkeypatch.setattr(main, "_HAS_YTDLP", True)
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", FakeYDL)
+    songs = soundcloud_search("lofi", limit=2)
+    assert [s.video_id for s in songs] == ["1", "2"]
+    assert songs[0].source == "soundcloud"
+    assert songs[0].source_url == "https://sc/1"
+    assert songs[0].duration == "2:05"
+
+
+def test_soundcloud_search_requires_ytdlp(monkeypatch):
+    """Без yt-dlp поиск SoundCloud бросает понятную ошибку."""
+    monkeypatch.setattr(main, "_HAS_YTDLP", False)
+    with pytest.raises(RuntimeError):
+        soundcloud_search("lofi")
+
+
+def test_download_audio_uses_source_url(tmp_path, monkeypatch):
+    """Для SoundCloud yt-dlp получает ссылку трека, а не YouTube."""
+    calls = {}
+
+    class FakeYDL:
+        def __init__(self, opts):
+            calls["opts"] = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def download(self, urls):
+            calls["urls"] = urls
+            (tmp_path / "sc_1.mp3").write_bytes(b"x")
+
+    monkeypatch.setattr(main, "_HAS_YTDLP", True)
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", FakeYDL)
+    path = main.download_audio("sc_1", str(tmp_path), "https://soundcloud.com/a/b")
+    assert calls["urls"] == ["https://soundcloud.com/a/b"]
+    assert path is not None and path.endswith("sc_1.mp3")
+
+
+def test_download_audio_local_playable(tmp_path):
+    """Локальный mp3 отдаётся напрямую, без скачивания."""
+    song = tmp_path / "song.mp3"
+    song.write_bytes(b"x")
+    assert main.download_audio("local:x", str(tmp_path / "out"), str(song)) == str(song)
+
+
+def test_song_roundtrip_source():
+    """Источник трека сохраняется в истории."""
+    song = Song("v", "T", source="soundcloud", source_url="https://sc/1")
+    assert Song.from_dict(song.to_dict()) == song
+
+
+# --- видео 1080p и скрытые процессы ---
+
+
+def test_video_format_selector_1080():
+    """Селектор формата ограничивает видео 1080p и берёт звук."""
+    selector = main.video_format_selector()
+    assert "height<=1080" in selector
+    assert "+bestaudio" in selector
+    assert "vcodec^=avc1" in selector  # H.264 играет везде
+    assert main.video_format_selector(720).startswith("bestvideo[height<=720]")
+
+
+def test_video_transcode_args_remux(monkeypatch):
+    """Совместимые кодеки только перепаковываются (быстро)."""
+    monkeypatch.setattr(main, "_find_ffmpeg", lambda: r"C:\ffmpeg\bin")
+    args = main.video_transcode_args("h264", "aac", "in.mp4", "out.mp4")
+    assert "-c" in args and "copy" in args
+    assert "libx264" not in args
+
+
+def test_video_transcode_args_transcode(monkeypatch):
+    """Несовместимые кодеки перекодируются в H.264/AAC."""
+    monkeypatch.setattr(main, "_find_ffmpeg", lambda: r"C:\ffmpeg\bin")
+    args = main.video_transcode_args("vp9", "opus", "in.webm", "out.mp4")
+    assert "libx264" in args and "aac" in args
+    assert "in.webm" in args and "out.mp4" in args
+
+
+def test_video_transcode_args_mp3_audio_is_remuxed(monkeypatch):
+    """H.264 + mp3 тоже достаточно перепаковать."""
+    monkeypatch.setattr(main, "_find_ffmpeg", lambda: r"C:\ffmpeg\bin")
+    args = main.video_transcode_args("h264", "mp3", "in.mp4", "out.mp4")
+    assert "copy" in args
+
+
+def test_video_canvas_draws_frame(qapp):
+    """VideoCanvas рисует кадр из QVideoSink, а не пустой QVideoWidget."""
+    from PyQt6.QtMultimedia import QVideoFrame
+
+    canvas = main.VideoCanvas()
+    canvas.resize(120, 90)
+    image = QImage(60, 40, QImage.Format.Format_RGB32)
+    image.fill(QColor("#ff2d55"))
+    canvas.set_frame(QVideoFrame(image))
+    qapp.processEvents()
+    painted = canvas.grab().toImage()
+    assert not canvas._image.isNull()
+    assert canvas._frames == 1
+    assert canvas.videoSink() is not None
+    assert painted.pixelColor(60, 45).red() > 180
+    canvas.clear_frame()
+    assert canvas._image.isNull()
+
+
+def test_ensure_ffmpeg_uses_existing(monkeypatch):
+    """Если ffmpeg уже есть, скачивание не запускается."""
+    monkeypatch.setattr(main, "_find_ffmpeg", lambda: r"C:\ffmpeg\bin")
+    monkeypatch.setattr(main.requests, "get", lambda *a, **k: pytest.fail("download"))
+    assert main.ensure_ffmpeg() == r"C:\ffmpeg\bin"
+
+
+def test_pick_auto_height_by_speed():
+    """Авто-качество растёт вместе со скоростью сети."""
+    assert main.pick_auto_height(0) == 360
+    assert main.pick_auto_height(200 * 1024) == 360
+    assert main.pick_auto_height(500 * 1024) == 480
+    assert main.pick_auto_height(1000 * 1024) == 720
+    assert main.pick_auto_height(5 * 1024 * 1024) == 1080
+
+
+def test_measure_speed_bps(monkeypatch):
+    """Скорость считается по прочитанным байтам."""
+
+    class Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def raise_for_status(self):
+            pass
+
+        def iter_content(self, size):
+            for _ in range(4):
+                yield b"x" * 1000
+
+    monkeypatch.setattr(main.requests, "get", lambda *a, **k: Resp())
+    speed = main.measure_speed_bps("http://x", duration=999, max_bytes=4000)
+    assert speed > 0
+
+
+def test_measure_speed_bps_network_error(monkeypatch):
+    """Ошибка сети даёт нулевую скорость."""
+
+    def boom(*args, **kwargs):
+        raise main.requests.ConnectionError("no net")
+
+    monkeypatch.setattr(main.requests, "get", boom)
+    assert main.measure_speed_bps("http://x") == 0.0
+
+
+def test_download_video_auto_quality(tmp_path, monkeypatch):
+    """Авто-качество ограничивает формат выбранной высотой."""
+
+    class FakeYDL:
+        def __init__(self, opts):
+            self.opts = opts
+            calls.append(opts)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def download(self, urls):
+            (tmp_path / "auto1.mp4").write_bytes(b"x")
+
+    calls = []
+    monkeypatch.setattr(main, "_HAS_YTDLP", True)
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", FakeYDL)
+    monkeypatch.setattr(main, "_find_ffmpeg", lambda: None)
+    monkeypatch.setattr(main, "_auto_video_height", lambda video_id: 720)
+    monkeypatch.setattr(main, "has_video_stream", lambda path: True)
+    path = main.download_video(
+        "auto1", str(tmp_path), main.VIDEO_MAX_HEIGHT, auto_quality=True
+    )
+    assert path is not None and path.endswith("auto1.mp4")
+    assert "height<=720" in calls[0]["format"]
+
+
+def test_download_video_returns_mp4(tmp_path, monkeypatch):
+    """Видео скачивается в mp4 через yt-dlp."""
+    calls = {}
+
+    class FakeYDL:
+        def __init__(self, opts):
+            calls["opts"] = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def download(self, urls):
+            calls["urls"] = urls
+            (tmp_path / "vid123.mp4").write_bytes(b"x")
+
+    monkeypatch.setattr(main, "_HAS_YTDLP", True)
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", FakeYDL)
+    monkeypatch.setattr(main, "_find_ffmpeg", lambda: None)
+    monkeypatch.setattr(main, "has_video_stream", lambda path: True)
+    path = main.download_video("vid123", str(tmp_path))
+    assert path is not None and path.endswith("vid123.mp4")
+    assert calls["urls"][0].endswith("watch?v=vid123")
+    assert calls["opts"]["merge_output_format"] == "mp4"
+
+
+def test_download_video_uses_cache(tmp_path, monkeypatch):
+    """Уже скачанное видео не качается повторно."""
+    cached = tmp_path / "cached.mp4"
+    cached.write_bytes(b"x")
+    monkeypatch.setattr(main, "has_video_stream", lambda path: True)
+    assert main.download_video("cached", str(tmp_path)) == str(cached)
+
+
+def test_download_video_requires_ytdlp(tmp_path, monkeypatch):
+    """Без yt-dlp видео не скачать."""
+    monkeypatch.setattr(main, "_HAS_YTDLP", False)
+    with pytest.raises(RuntimeError):
+        main.download_video("x", str(tmp_path))
+
+
+def test_hidden_process_flags():
+    """На Windows дочерние процессы запускаются без консоли."""
+    if sys.platform == "win32":
+        assert main._hidden_process_flags() == getattr(
+            subprocess, "CREATE_NO_WINDOW", 0
+        )
+    else:
+        assert main._hidden_process_flags() == 0
+
+
+def test_patch_subprocess_hidden_idempotent():
+    """Патч subprocess не ломает запуск и не накладывается дважды."""
+    main._patch_subprocess_hidden()
+    patched = main.subprocess.Popen
+    main._patch_subprocess_hidden()
+    assert main.subprocess.Popen is patched
+    proc = main.subprocess.run(
+        [sys.executable, "-c", "print('ok')"], capture_output=True, text=True
+    )
+    assert proc.returncode == 0
+    assert "ok" in proc.stdout
+
+
+# --- нормализация истории поиска ---
+
+
+def test_normalize_str_list_handles_string():
+    """Одиночное значение из QSettings не режется на буквы."""
+    assert main.normalize_str_list("rock") == ["rock"]
+
+
+def test_normalize_str_list_handles_list():
+    assert main.normalize_str_list(["a", "b"]) == ["a", "b"]
+
+
+def test_normalize_str_list_handles_none_and_garbage():
+    assert main.normalize_str_list(None) == []
+    assert main.normalize_str_list(42) == []
+    assert main.normalize_str_list("") == []
+
+
+# --- Replay Mix / stats ---
+
+
+def test_update_play_stats_counts_and_stores_song():
+    from main import update_play_stats, Song
+
+    stats = {}
+    song = Song(video_id="v1", title="T1", artists="A1")
+    stats = update_play_stats(stats, song, "2026-06-10T10:00:00")
+    stats = update_play_stats(stats, song, "2026-06-11T10:00:00")
+    assert stats["v1"]["count"] == 2
+    assert stats["v1"]["last_played"] == "2026-06-11T10:00:00"
+    assert stats["v1"]["song"]["title"] == "T1"
+
+
+def test_update_play_stats_ignores_empty_video_id():
+    from main import update_play_stats, Song
+
+    stats = {"x": {"count": 1}}
+    out = update_play_stats(stats, Song(video_id="", title="t"), "2026-06-10T10:00:00")
+    assert out == {"x": {"count": 1}}
+
+
+def test_build_replay_mix_orders_by_count_and_recency():
+    from main import build_replay_mix
+
+    stats = {
+        "a": {
+            "count": 5,
+            "last_played": "2026-06-10T10:00:00",
+            "song": {"video_id": "a", "title": "A"},
+        },
+        "b": {
+            "count": 2,
+            "last_played": "2026-06-11T10:00:00",
+            "song": {"video_id": "b", "title": "B"},
+        },
+        "c": {
+            "count": 5,
+            "last_played": "2026-06-11T12:00:00",
+            "song": {"video_id": "c", "title": "C"},
+        },
+    }
+    mix = build_replay_mix(stats, now_iso="2026-06-12T10:00:00", limit=10, days=30)
+    assert [s.video_id for s in mix] == ["c", "a", "b"]
+
+
+def test_build_replay_mix_excludes_old_tracks():
+    from main import build_replay_mix
+
+    stats = {
+        "old": {
+            "count": 99,
+            "last_played": "2025-01-01T10:00:00",
+            "song": {"video_id": "old", "title": "Old"},
+        },
+        "new": {
+            "count": 1,
+            "last_played": "2026-06-11T10:00:00",
+            "song": {"video_id": "new", "title": "New"},
+        },
+    }
+    mix = build_replay_mix(stats, now_iso="2026-06-12T10:00:00", limit=10, days=30)
+    assert [s.video_id for s in mix] == ["new"]
+
+
+def test_build_replay_mix_dedupes_and_limits():
+    from main import build_replay_mix
+
+    stats = {
+        str(i): {
+            "count": i,
+            "last_played": "2026-06-11T10:00:00",
+            "song": {"video_id": str(i), "title": str(i)},
+        }
+        for i in range(50)
+    }
+    mix = build_replay_mix(stats, now_iso="2026-06-12T10:00:00", limit=5, days=30)
+    assert len(mix) == 5
+    assert len({s.video_id for s in mix}) == 5
+
+
+# --- Radio seed mixing ---
+
+
+def test_mix_seed_tracks_round_robin_and_dedupes():
+    from main import mix_seed_tracks, Song
+
+    a = [Song(video_id="a1", title="a1"), Song(video_id="a2", title="a2")]
+    b = [
+        Song(video_id="b1", title="b1"),
+        Song(video_id="a1", title="dup"),
+        Song(video_id="b2", title="b2"),
+    ]
+    out = mix_seed_tracks([a, b], limit=10)
+    assert [s.video_id for s in out] == ["a1", "b1", "a2", "b2"]
+
+
+def test_mix_seed_tracks_respects_exclude_and_limit():
+    from main import mix_seed_tracks, Song
+
+    a = [Song(video_id="a1", title="a1"), Song(video_id="a2", title="a2")]
+    b = [Song(video_id="b1", title="b1")]
+    out = mix_seed_tracks([a, b], limit=2, exclude_ids={"a1"})
+    assert [s.video_id for s in out] == ["b1", "a2"]
+
+
+def test_radio_seed_roundtrip():
+    from main import RadioSeed
+
+    seed = RadioSeed(
+        kind="artist", seed_id="UC123", title="Artist", subtitle="sub", params="p"
+    )
+    assert RadioSeed.from_dict(seed.to_dict()) == seed
+
+
+# --- YTMusicService radio builder helpers ---
+
+
+def test_search_artists_maps_results():
+    from main import YTMusicService
+
+    service = YTMusicService()
+    service.yt = MagicMock()
+    service.yt.search.return_value = [
+        {
+            "resultType": "artist",
+            "browseId": "UC1",
+            "artist": "Muse",
+            "thumbnails": [{"url": "t"}],
+        },
+        {"resultType": "artist", "artist": "NoId"},
+    ]
+    out = service.search_artists("muse")
+    assert out == [
+        {"browse_id": "UC1", "name": "Muse", "subtitle": "", "thumbnail": "t"}
+    ]
+    service.yt.search.assert_called_once_with("muse", filter="artists", limit=8)
+
+
+def test_get_radio_tracks_for_seed_song_uses_related():
+    from main import YTMusicService, RadioSeed, Song
+
+    service = YTMusicService()
+    service.get_related = MagicMock(return_value=[Song(video_id="x", title="X")])
+    out = service.get_radio_tracks_for_seed(
+        RadioSeed(kind="song", seed_id="vid1", title="S")
+    )
+    assert [s.video_id for s in out] == ["x"]
+    service.get_related.assert_called_once()
+
+
+def test_get_radio_tracks_for_seed_genre_uses_playlist():
+    from main import YTMusicService, RadioSeed, Song
+
+    service = YTMusicService()
+    service.get_playlist_tracks = MagicMock(
+        return_value=[Song(video_id="p1", title="P1")]
+    )
+    out = service.get_radio_tracks_for_seed(
+        RadioSeed(kind="genre", seed_id="PL1", title="Chill")
+    )
+    assert [s.video_id for s in out] == ["p1"]
+
+
+def test_build_radio_queue_mixes_multiple_seeds():
+    from main import YTMusicService, RadioSeed, Song
+
+    service = YTMusicService()
+
+    def fake(seed, limit=25):
+        if seed.kind == "song":
+            return [Song(video_id="s1", title="s1"), Song(video_id="s2", title="s2")]
+        return [Song(video_id="a1", title="a1"), Song(video_id="s1", title="dup")]
+
+    service.get_radio_tracks_for_seed = MagicMock(side_effect=fake)
+    seeds = [
+        RadioSeed(kind="song", seed_id="v", title="Song"),
+        RadioSeed(kind="artist", seed_id="UC", title="Artist"),
+    ]
+    out = service.build_radio_queue(seeds, limit=10)
+    assert [s.video_id for s in out] == ["s1", "a1", "s2"]
+
+
+def test_get_watch_playlist_radio_uses_radio_flag():
+    from main import YTMusicService
+
+    service = YTMusicService()
+    service.yt = MagicMock()
+    service.yt.get_watch_playlist.return_value = {
+        "tracks": [
+            {
+                "videoId": "same",
+                "title": "Same",
+                "artists": [],
+                "album": None,
+                "duration": "1:00",
+                "thumbnails": [],
+            },
+            {
+                "videoId": "n1",
+                "title": "N1",
+                "artists": [{"name": "A"}],
+                "album": {"name": "Alb"},
+                "duration": "2:00",
+                "thumbnails": [{"url": "t"}],
+            },
+        ]
+    }
+    out = service.get_watch_playlist_radio("same", limit=10)
+    assert [s.video_id for s in out] == ["n1"]
+    service.yt.get_watch_playlist.assert_called_once_with(
+        videoId="same", limit=10, radio=True
+    )

@@ -1,0 +1,5657 @@
+from __future__ import annotations
+
+import sys
+import os
+import contextlib
+import json
+import shutil
+import subprocess
+import tempfile
+import webbrowser
+from dataclasses import dataclass
+from typing import Optional
+from io import BytesIO
+from pathlib import Path
+
+from PyQt6.QtCore import (
+    Qt,
+    QThread,
+    QTimer,
+    QEvent,
+    QSettings,
+    QStringListModel,
+    pyqtSignal,
+    QPoint,
+    QRect,
+    QSize,
+    QUrl,
+    QRectF,
+    QPropertyAnimation,
+    QEasingCurve,
+)
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket
+from PyQt6.QtGui import QKeySequence, QShortcut
+from PyQt6.QtGui import (
+    QPixmap,
+    QImage,
+    QFont,
+    QIcon,
+    QPainter,
+    QColor,
+    QBrush,
+    QPainterPath,
+    QLinearGradient,
+    QRadialGradient,
+)
+from PyQt6.QtWidgets import (
+    QApplication,
+    QMainWindow,
+    QWidget,
+    QVBoxLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QListWidget,
+    QListWidgetItem,
+    QAbstractItemView,
+    QCompleter,
+    QFrame,
+    QMessageBox,
+    QMenu,
+    QSystemTrayIcon,
+    QDialog,
+    QTabWidget,
+    QComboBox,
+    QGroupBox,
+    QFileDialog,
+    QSlider,
+    QSizePolicy,
+)
+
+try:
+    from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
+
+    _HAS_MULTIMEDIA = True
+except Exception:  # pragma: no cover
+    _HAS_MULTIMEDIA = False
+
+from PIL import Image
+import requests
+
+# ---------- опциональные зависимости ----------
+try:
+    from ytmusicapi import YTMusic
+
+    _HAS_YTMUSIC = True
+except Exception:  # pragma: no cover
+    _HAS_YTMUSIC = False
+
+try:
+    import yt_dlp  # type: ignore
+
+    _HAS_YTDLP = True
+except Exception:  # pragma: no cover
+    _HAS_YTDLP = False
+
+try:
+    import pygame  # type: ignore
+
+    _HAS_PYGAME = True
+except Exception:  # pragma: no cover
+    _HAS_PYGAME = False
+
+
+SINGLE_INSTANCE_KEY = "SubQ.YouTubeMusicWidget"
+APP_TITLE = "YouTube Music — Виджет"
+WINDOW_W = 480
+COVER_SIZE = 64
+HISTORY_LIMIT = 20
+PLAY_HISTORY_LIMIT = 20
+REPLAY_MIX_LIMIT = 30
+REPLAY_DAYS = 30
+RADIO_CANDIDATES_PER_SEED = 25
+ENVELOPE_RATE = 8000  # Гц для анализа громкости
+ENVELOPE_WINDOW = 0.05  # окно анализа (50 мс)
+VIDEO_MAX_HEIGHT = 1080
+VIDEO_QUALITY_LEVELS = ("auto", "360p", "480p", "720p", "1080p", "Максимум")
+VIDEO_OUTPUT_EXTS = (".playable.mp4", ".mp4", ".mkv", ".webm", ".mov")
+
+
+def format_ms(ms: int) -> str:
+    """Миллисекунды -> "м:сс"."""
+    try:
+        total = max(0, int(ms)) // 1000
+    except (TypeError, ValueError):
+        return "0:00"
+    return f"{total // 60}:{total % 60:02d}"
+
+
+def compute_side_position(main_rect: QRect, size: QSize, avail: QRect) -> QPoint:
+    """Ставит окно рядом с основным: слева, если места нет - справа."""
+    x = main_rect.left() - size.width() - 12
+    if x < avail.left():
+        x = main_rect.right() + 12
+    if x + size.width() > avail.right() + 1:
+        x = max(avail.left(), avail.right() - size.width() + 1)
+    y = min(
+        max(avail.top(), main_rect.top()),
+        avail.bottom() - size.height() + 1,
+    )
+    return QPoint(x, max(avail.top(), y))
+
+
+def normalize_str_list(value) -> list[str]:
+    """QSettings может вернуть строку вместо списка - приводим к списку."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value] if value else []
+    if isinstance(value, (list, tuple)):
+        return [str(item) for item in value if str(item)]
+    return []
+
+
+def remember_query(
+    history: list[str], query: str, limit: int = HISTORY_LIMIT
+) -> list[str]:
+    """Добавляет запрос в начало истории поиска (без дублей, с ограничением)."""
+    query = query.strip()
+    if not query:
+        return list(history)
+    fresh = [h for h in history if h.casefold() != query.casefold()]
+    return [query, *fresh][:limit]
+
+
+@dataclass
+class Song:
+    video_id: str
+    title: str
+    artists: str = ""
+    album: str = ""
+    duration: str = ""
+    thumbnail: Optional[str] = None
+    liked: bool = False
+    stream_url: Optional[str] = None
+    source: str = "youtube"  # youtube | soundcloud | local | radio
+    source_url: Optional[str] = None
+
+    def to_dict(self) -> dict:
+        """Данные трека для истории (без одноразовой ссылки на поток)."""
+        return {
+            "video_id": self.video_id,
+            "title": self.title,
+            "artists": self.artists,
+            "album": self.album,
+            "duration": self.duration,
+            "thumbnail": self.thumbnail,
+            "liked": self.liked,
+            "source": self.source,
+            "source_url": self.source_url,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> Song:
+        return cls(
+            video_id=str(data.get("video_id", "")),
+            title=str(data.get("title", "")),
+            artists=str(data.get("artists", "")),
+            album=str(data.get("album", "")),
+            duration=str(data.get("duration", "")),
+            thumbnail=data.get("thumbnail"),
+            liked=bool(data.get("liked", False)),
+            source=str(data.get("source", "youtube") or "youtube"),
+            source_url=data.get("source_url"),
+        )
+
+
+def push_played(
+    history: list[Song], song: Song, limit: int = PLAY_HISTORY_LIMIT
+) -> list[Song]:
+    """Добавляет трек в начало истории прослушивания (без дублей)."""
+    if not song.video_id:
+        return list(history)
+    fresh = [s for s in history if s.video_id != song.video_id]
+    return [song, *fresh][:limit]
+
+
+def set_liked_in_list(
+    songs: list[Song], song: Song, liked: bool, limit: int = 500
+) -> list[Song]:
+    """Добавить/убрать трек из списка понравившихся (по video_id)."""
+    if not song.video_id:
+        return list(songs)
+    fresh = [s for s in songs if s.video_id != song.video_id]
+    if not liked:
+        return fresh[:limit]
+    liked_song = Song.from_dict(song.to_dict())
+    liked_song.liked = True
+    return [liked_song, *fresh][:limit]
+
+
+def mark_liked_songs(songs: list[Song], liked_ids: set[str]) -> list[Song]:
+    """Проставить liked по списку избранных id (для UI)."""
+    out: list[Song] = []
+    for song in songs:
+        copy = Song.from_dict(song.to_dict())
+        copy.liked = song.video_id in liked_ids
+        out.append(copy)
+    return out
+
+
+def compute_energy_envelope(
+    pcm: bytes, sample_rate: int, window_sec: float = ENVELOPE_WINDOW
+) -> list[float]:
+    """RMS-громкость PCM (s16le, моно) по окнам, нормализованная в 0..1."""
+    import array
+    import math
+
+    if not pcm or sample_rate <= 0 or window_sec <= 0:
+        return []
+    samples = array.array("h")
+    usable = len(pcm) - (len(pcm) % 2)
+    samples.frombytes(pcm[:usable])
+    if sys.byteorder == "big":  # pragma: no cover
+        samples.byteswap()
+    window = max(1, int(sample_rate * window_sec))
+    out: list[float] = []
+    for start in range(0, len(samples), window):
+        chunk = samples[start : start + window]
+        if not chunk:
+            break
+        acc = 0
+        for value in chunk:
+            acc += value * value
+        out.append(math.sqrt(acc / len(chunk)))
+    peak = max(out) if out else 0.0
+    if peak <= 0:
+        return [0.0 for _ in out]
+    return [min(1.0, value / peak) for value in out]
+
+
+def compute_onset_envelope(energy: list[float], decay: float = 0.5) -> list[float]:
+    """Фронты громкости (акценты бита): положительный прирост энергии."""
+    if not energy:
+        return []
+    diffs = [
+        max(0.0, value - (energy[i - 1] if i else 0.0))
+        for i, value in enumerate(energy)
+    ]
+    peak = max(diffs)
+    if peak <= 0:
+        return [0.0 for _ in diffs]
+    smoothed: list[float] = []
+    carry = 0.0
+    for value in diffs:
+        carry = max(value / peak, carry * decay)
+        smoothed.append(carry)
+    return smoothed
+
+
+def envelope_value_at(
+    envelope: list[float], position_ms: int, window_sec: float = ENVELOPE_WINDOW
+) -> float:
+    """Значение огибающей в позиции воспроизведения (мс)."""
+    if not envelope or position_ms < 0 or window_sec <= 0:
+        return 0.0
+    index = int(position_ms / 1000 / window_sec)
+    if index < 0 or index >= len(envelope):
+        return 0.0
+    return envelope[index]
+
+
+def lyrics_to_lines(data) -> tuple[str, list[tuple[float, str]]]:
+    """Разобрать ответ ytmusicapi.get_lyrics в (текст, [(секунды, строка)])."""
+    if not isinstance(data, dict):
+        return "", []
+    raw = data.get("lyrics")
+    if isinstance(raw, str):
+        return raw.strip(), []
+    if not isinstance(raw, list):
+        return "", []
+    all_lines: list[str] = []
+    timed: list[tuple[float, str]] = []
+    for line in raw:
+        if isinstance(line, dict):
+            text = str(line.get("text", ""))
+            start = line.get("start_time")
+        else:
+            text = str(getattr(line, "text", ""))
+            start = getattr(line, "start_time", None)
+        text = text.strip()
+        if not text:
+            continue
+        all_lines.append(text)
+        if start is not None:
+            # ytmusicapi отдаёт время в миллисекундах
+            timed.append((float(start) / 1000.0, text))
+    if timed:
+        timed.sort(key=lambda item: item[0])
+        return "\n".join(text for _, text in timed), timed
+    return "\n".join(all_lines), []
+
+
+def active_lyric_index(timed: list[tuple[float, str]], position_ms: int) -> int:
+    """Индекс текущей строки синхронного текста (-1, если ещё рано)."""
+    if not timed or position_ms < 0:
+        return -1
+    pos = position_ms / 1000.0
+    index = -1
+    for i, (start, _) in enumerate(timed):
+        if start <= pos:
+            index = i
+        else:
+            break
+    return index
+
+
+LOCAL_PLAYABLE = (".mp3", ".ogg", ".wav")
+LOCAL_AUDIO_EXTS = {".mp3", ".ogg", ".wav", ".flac", ".m4a", ".opus", ".aac"}
+
+
+def safe_name(text: str, limit: int = 120) -> str:
+    """Безопасное имя файла из произвольной строки."""
+    import re
+
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", text or "").strip("_")
+    return cleaned[:limit] or "track"
+
+
+def format_duration(seconds) -> str:
+    """Секунды -> "м:сс" (пустая строка, если неизвестно)."""
+    try:
+        total = int(seconds or 0)
+    except (TypeError, ValueError):
+        return ""
+    if total <= 0:
+        return ""
+    return f"{total // 60}:{total % 60:02d}"
+
+
+def parse_radio_stations(raw) -> list[dict]:
+    """Нормализует ответ radio-browser в список станций."""
+    stations: list[dict] = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        url = item.get("url_resolved") or item.get("url")
+        name = (item.get("name") or "").strip()
+        if not url or not name:
+            continue
+        lowered = url.lower()
+        # HLS-плейлисты отсекаем; остальное проверит живая проверка потока
+        if ".m3u8" in lowered or "hls" in lowered:
+            continue
+        stations.append(
+            {
+                "name": name,
+                "url": url,
+                "tags": item.get("tags") or "",
+                "country": item.get("country") or "",
+                "favicon": item.get("favicon") or "",
+            }
+        )
+    return stations
+
+
+def radio_stations_url(country: str = "", limit: int = 100) -> str:
+    """URL каталога radio-browser (без ключей)."""
+    base = "https://de1.api.radio-browser.info/json"
+    if country:
+        country_q = requests.utils.quote(country)
+        return (
+            f"{base}/stations/bycountry/{country_q}"
+            f"?limit={limit}&order=clickcount&reverse=true&hidebroken=true"
+        )
+    return f"{base}/stations/topclick/{limit}?hidebroken=true"
+
+
+def fetch_radio_stations(limit: int = 100, country: str = "") -> list[dict]:
+    """Бесплатный каталог интернет-радио (radio-browser, без ключей)."""
+    resp = requests.get(
+        radio_stations_url(country, limit),
+        headers={"User-Agent": "YouTubeMusicWidget/1.0"},
+        timeout=15,
+    )
+    resp.raise_for_status()
+    return parse_radio_stations(resp.json())
+
+
+def merge_stations(*groups) -> list[dict]:
+    """Объединяет списки станций без дублей по URL."""
+    seen: set[str] = set()
+    merged: list[dict] = []
+    for group in groups:
+        for station in group or []:
+            url = station.get("url")
+            if not url or url in seen:
+                continue
+            seen.add(url)
+            merged.append(station)
+    return merged
+
+
+def probe_station(url: str, timeout: float = 5) -> bool:
+    """Проверяет, что станция реально отдаёт аудио."""
+    try:
+        direct = resolve_radio_url(url)
+        resp = requests.get(
+            direct,
+            stream=True,
+            timeout=(3, timeout),
+            headers={"User-Agent": "YouTubeMusicWidget/1.0"},
+        )
+        with resp:
+            if resp.status_code >= 400:
+                return False
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if ctype and not any(
+                token in ctype
+                for token in ("audio", "mpeg", "ogg", "octet-stream", "aac")
+            ):
+                return False
+            return bool(next(resp.iter_content(2048), b""))
+    except Exception:
+        return False
+
+
+def alive_stations(stations: list[dict], probe=None, workers: int = 12) -> list[dict]:
+    """Оставляет только станции, которые отвечают аудио-потоком."""
+    if not stations:
+        return []
+    check = probe or probe_station
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        results = list(pool.map(lambda st: check(st.get("url", "")), stations))
+    return [st for st, ok in zip(stations, results, strict=False) if ok]
+
+
+def fetch_station_catalog(limit_world: int = 40, limit_ru: int = 40) -> list[dict]:
+    """Лучшие мировые + российские станции, только живые."""
+    groups: list[list[dict]] = []
+    for country, limit in (("", limit_world), ("Russia", limit_ru)):
+        try:
+            groups.append(fetch_radio_stations(limit, country))
+        except Exception:
+            continue
+    merged = merge_stations(*groups)
+    return alive_stations(merged)
+
+
+def scan_audio_files(folder: str) -> list[Path]:
+    """Все аудиофайлы в папке (рекурсивно)."""
+    root = Path(folder)
+    if not root.is_dir():
+        return []
+    return sorted(
+        p
+        for p in root.rglob("*")
+        if p.is_file() and p.suffix.lower() in LOCAL_AUDIO_EXTS
+    )
+
+
+def soundcloud_search(query: str, limit: int = 15) -> list["Song"]:
+    """Поиск треков на SoundCloud через yt-dlp (без аккаунта)."""
+    if not _HAS_YTDLP:
+        raise RuntimeError("yt-dlp не установлен")
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": True,
+        "noprogress": True,
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(f"scsearch{limit}:{query}", download=False)
+    songs: list[Song] = []
+    for entry in info.get("entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        url = entry.get("webpage_url") or entry.get("url")
+        vid = str(entry.get("id") or url or "")
+        if not vid:
+            continue
+        thumbs = entry.get("thumbnails") or []
+        thumb = thumbs[-1]["url"] if thumbs else entry.get("thumbnail")
+        songs.append(
+            Song(
+                video_id=vid,
+                title=entry.get("title") or "?",
+                artists=entry.get("uploader") or entry.get("channel") or "",
+                duration=format_duration(entry.get("duration")),
+                thumbnail=thumb,
+                source="soundcloud",
+                source_url=url,
+            )
+        )
+    return songs
+
+
+def today_key(now: Optional[object] = None) -> str:
+    """Ключ дня для кэша дневного микса (YYYY-MM-DD)."""
+    import datetime as _dt
+
+    if now is None:
+        now = _dt.datetime.now()
+    if hasattr(now, "date"):
+        return now.date().isoformat()
+    return str(now)
+
+
+def update_play_stats(
+    stats: dict, song: "Song", now_iso: str, limit: int = 500
+) -> dict:
+    """Обновляет статистику прослушиваний (для Replay Mix)."""
+    if not song.video_id:
+        return dict(stats)
+    out = {k: dict(v) for k, v in (stats or {}).items() if isinstance(v, dict)}
+    entry = out.get(song.video_id, {})
+    entry["count"] = int(entry.get("count", 0) or 0) + 1
+    entry["last_played"] = now_iso
+    entry["song"] = song.to_dict()
+    out[song.video_id] = entry
+    # ограничиваем размер, оставляя самые часто/свежие
+    if len(out) > limit:
+        ranked = sorted(
+            out.items(),
+            key=lambda kv: (
+                int(kv[1].get("count", 0) or 0),
+                str(kv[1].get("last_played", "")),
+            ),
+            reverse=True,
+        )
+        out = {k: v for k, v in ranked[:limit]}
+    return out
+
+
+def build_replay_mix(
+    stats: dict,
+    now_iso: str,
+    limit: int = REPLAY_MIX_LIMIT,
+    days: int = REPLAY_DAYS,
+) -> list["Song"]:
+    """Строит Replay Mix: самые прослушиваемые треки за последние N дней."""
+    import datetime as _dt
+
+    try:
+        now = _dt.datetime.fromisoformat(now_iso)
+    except Exception:
+        now = _dt.datetime.now()
+    cutoff = now - _dt.timedelta(days=max(1, days))
+    items: list[tuple[int, str, Song]] = []
+    for vid, entry in (stats or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        last = str(entry.get("last_played", ""))
+        try:
+            last_dt = _dt.datetime.fromisoformat(last)
+        except Exception:
+            continue
+        if last_dt < cutoff:
+            continue
+        song_data = entry.get("song") if isinstance(entry.get("song"), dict) else {}
+        song = Song.from_dict(song_data)
+        if not song.video_id:
+            song.video_id = str(vid)
+        count = int(entry.get("count", 0) or 0)
+        if song.video_id and count > 0:
+            items.append((count, last, song))
+    items.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    seen: set[str] = set()
+    result: list[Song] = []
+    for _, _, song in items:
+        if song.video_id in seen:
+            continue
+        seen.add(song.video_id)
+        result.append(song)
+        if len(result) >= limit:
+            break
+    return result
+
+
+@dataclass
+class RadioSeed:
+    kind: str  # song | artist | genre | playlist
+    seed_id: str
+    title: str
+    subtitle: str = ""
+    params: str = ""  # для жанров/mood
+
+    def to_dict(self) -> dict:
+        return {
+            "kind": self.kind,
+            "seed_id": self.seed_id,
+            "title": self.title,
+            "subtitle": self.subtitle,
+            "params": self.params,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "RadioSeed":
+        return cls(
+            kind=str(data.get("kind", "song")),
+            seed_id=str(data.get("seed_id", "")),
+            title=str(data.get("title", "")),
+            subtitle=str(data.get("subtitle", "")),
+            params=str(data.get("params", "")),
+        )
+
+
+def mix_seed_tracks(
+    seed_tracks: list[list["Song"]],
+    limit: int = 100,
+    exclude_ids: Optional[set[str]] = None,
+) -> list["Song"]:
+    """Смешивает треки от нескольких затравок round-robin, без дублей."""
+    exclude = set(exclude_ids or set())
+    seen: set[str] = set(exclude)
+    result: list[Song] = []
+    max_len = max((len(x) for x in seed_tracks), default=0)
+    for i in range(max_len):
+        for tracks in seed_tracks:
+            if i >= len(tracks):
+                continue
+            song = tracks[i]
+            vid = song.video_id
+            if not vid or vid in seen:
+                continue
+            seen.add(vid)
+            result.append(song)
+            if len(result) >= limit:
+                return result
+    return result
+
+
+# --------------------------------------------------------------------------- #
+# Сервис YouTube Music
+# --------------------------------------------------------------------------- #
+class YTMusicService:
+    """Обёртка над ytmusicapi: поиск, похожие треки, ссылка на поток."""
+
+    def __init__(self) -> None:
+        self.yt = None
+        self.init_error: Optional[str] = None
+        if _HAS_YTMUSIC:
+            try:
+                self.yt = YTMusic()
+            except Exception as exc:  # например, нет файлов переводов в .exe
+                self.init_error = str(exc)
+                self.yt = None
+
+    def available(self) -> bool:
+        return self.yt is not None
+
+    def search(self, query: str, limit: int = 10) -> list[Song]:
+        if not self.yt:
+            raise RuntimeError("ytmusicapi не установлен")
+        raw = self.yt.search(query, filter="songs", limit=limit)
+        songs: list[Song] = []
+        for item in raw:
+            if item.get("resultType") != "song":
+                continue
+            thumbs = item.get("thumbnails") or []
+            thumb = thumbs[-1]["url"] if thumbs else None
+            artists = ", ".join(a.get("name", "") for a in (item.get("artists") or []))
+            album = ""
+            if item.get("album"):
+                album = (item.get("album") or {}).get("name", "")
+            songs.append(
+                Song(
+                    video_id=item.get("videoId", ""),
+                    title=item.get("title", ""),
+                    artists=artists,
+                    album=album,
+                    duration=item.get("duration", ""),
+                    thumbnail=thumb,
+                    liked=bool(item.get("likeStatus")),
+                )
+            )
+        return songs
+
+    def get_related(self, video_id: str, limit: int = 15) -> list[Song]:
+        """Похожие треки (аналог «Похожих» в Яндекс Музыке) через watch playlist."""
+        if not self.yt:
+            raise RuntimeError("ytmusicapi не установлен")
+        data = self.yt.get_watch_playlist(video_id, limit=limit)
+        songs: list[Song] = []
+        # ytmusicapi возвращает очередь в ключе "tracks" (старые версии — "playlist")
+        for item in data.get("tracks") or data.get("playlist") or []:
+            if item.get("videoId") == video_id:
+                continue
+            thumbs = item.get("thumbnails") or []
+            thumb = thumbs[-1]["url"] if thumbs else None
+            artists = ", ".join(a.get("name", "") for a in (item.get("artists") or []))
+            album = ""
+            if item.get("album"):
+                album = (item.get("album") or {}).get("name", "")
+            songs.append(
+                Song(
+                    video_id=item.get("videoId", ""),
+                    title=item.get("title", ""),
+                    artists=artists,
+                    album=album,
+                    duration=item.get("duration", ""),
+                    thumbnail=thumb,
+                )
+            )
+            if len(songs) >= limit:
+                break
+        return songs
+
+    def search_artists(self, query: str, limit: int = 8) -> list[dict]:
+        """Поиск артистов для радио-конструктора."""
+        if not self.yt:
+            raise RuntimeError("ytmusicapi не установлен")
+        raw = self.yt.search(query, filter="artists", limit=limit)
+        items: list[dict] = []
+        for item in raw:
+            if (
+                item.get("resultType") not in ("artist", None)
+                and "artist" not in str(item.get("category", "")).lower()
+            ):
+                # ytmusicapi usually returns resultType artist
+                pass
+            browse_id = item.get("browseId") or ""
+            if not browse_id:
+                continue
+            thumbs = item.get("thumbnails") or []
+            thumb = thumbs[-1]["url"] if thumbs else None
+            items.append(
+                {
+                    "browse_id": browse_id,
+                    "name": item.get("artist") or item.get("title") or "",
+                    "subtitle": item.get("radioId") or "",
+                    "thumbnail": thumb,
+                }
+            )
+        return items
+
+    def get_artist_seed_tracks(self, channel_id: str, limit: int = 20) -> list[Song]:
+        """Берёт треки артиста (топ-песни / shuffle) как затравку радио."""
+        if not self.yt:
+            raise RuntimeError("ytmusicapi не установлен")
+        data = self.yt.get_artist(channel_id)
+        songs: list[Song] = []
+        # top songs
+        songs_section = data.get("songs") or {}
+        results = songs_section.get("results") or []
+        browse_id = songs_section.get("browseId")
+        params = songs_section.get("params")
+        # if there is a "more songs" playlist, fetch it for better variety
+        if browse_id and params:
+            try:
+                more = self.yt.get_playlist(browse_id, limit=limit)
+                results = (more.get("tracks") or [])[:limit]
+            except Exception:
+                pass
+        elif browse_id and not params:
+            # sometimes browseId is a playlist
+            try:
+                more = self.yt.get_playlist(browse_id, limit=limit)
+                results = (more.get("tracks") or [])[:limit]
+            except Exception:
+                pass
+        for item in results:
+            vid = item.get("videoId")
+            if not vid:
+                continue
+            thumbs = item.get("thumbnails") or []
+            thumb = thumbs[-1]["url"] if thumbs else None
+            artists = ", ".join(a.get("name", "") for a in (item.get("artists") or []))
+            if not artists:
+                artists = data.get("name", "")
+            album = ""
+            if item.get("album"):
+                album = (item.get("album") or {}).get("name", "")
+            songs.append(
+                Song(
+                    video_id=vid,
+                    title=item.get("title", ""),
+                    artists=artists,
+                    album=album,
+                    duration=item.get("duration") or "",
+                    thumbnail=thumb,
+                )
+            )
+            if len(songs) >= limit:
+                break
+        # fallback: radio from artist shuffleId/radioId
+        if not songs:
+            radio_id = data.get("radioId") or data.get("shuffleId")
+            if radio_id:
+                try:
+                    wp = self.yt.get_watch_playlist(playlistId=radio_id, limit=limit)
+                    for item in (wp.get("tracks") or [])[:limit]:
+                        vid = item.get("videoId")
+                        if not vid:
+                            continue
+                        thumbs = item.get("thumbnails") or []
+                        thumb = thumbs[-1]["url"] if thumbs else None
+                        artists = ", ".join(
+                            a.get("name", "") for a in (item.get("artists") or [])
+                        )
+                        album = (
+                            (item.get("album") or {}).get("name", "")
+                            if item.get("album")
+                            else ""
+                        )
+                        songs.append(
+                            Song(
+                                video_id=vid,
+                                title=item.get("title", ""),
+                                artists=artists,
+                                album=album,
+                                duration=item.get("duration") or "",
+                                thumbnail=thumb,
+                            )
+                        )
+                except Exception:
+                    pass
+        return songs[:limit]
+
+    def get_mood_categories(self) -> dict:
+        if not self.yt:
+            raise RuntimeError("ytmusicapi не установлен")
+        return self.yt.get_mood_categories()
+
+    def get_mood_playlists(self, params: str) -> list[dict]:
+        if not self.yt:
+            raise RuntimeError("ytmusicapi не установлен")
+        return self.yt.get_mood_playlists(params)
+
+    def get_playlist_tracks(self, playlist_id: str, limit: int = 30) -> list[Song]:
+        if not self.yt:
+            raise RuntimeError("ytmusicapi не установлен")
+        data = self.yt.get_playlist(playlist_id, limit=limit)
+        songs: list[Song] = []
+        for item in (data.get("tracks") or [])[:limit]:
+            vid = item.get("videoId")
+            if not vid:
+                continue
+            thumbs = item.get("thumbnails") or []
+            thumb = thumbs[-1]["url"] if thumbs else None
+            artists = ", ".join(a.get("name", "") for a in (item.get("artists") or []))
+            album = (
+                (item.get("album") or {}).get("name", "") if item.get("album") else ""
+            )
+            songs.append(
+                Song(
+                    video_id=vid,
+                    title=item.get("title", ""),
+                    artists=artists,
+                    album=album,
+                    duration=item.get("duration") or item.get("length") or "",
+                    thumbnail=thumb,
+                )
+            )
+        return songs
+
+    def get_radio_tracks_for_seed(
+        self, seed: "RadioSeed", limit: int = RADIO_CANDIDATES_PER_SEED
+    ) -> list[Song]:
+        """Возвращает кандидатов для одной затравки радио."""
+        kind = seed.kind
+        if kind == "song":
+            return self.get_related(seed.seed_id, limit=limit)
+        if kind == "artist":
+            tracks = self.get_artist_seed_tracks(seed.seed_id, limit=limit)
+            # enrich with radio from first track for variety
+            if tracks:
+                try:
+                    extra = self.get_watch_playlist_radio(
+                        tracks[0].video_id, limit=max(5, limit // 2)
+                    )
+                    tracks.extend(extra)
+                except Exception:
+                    pass
+            # dedupe
+            seen: set[str] = set()
+            out: list[Song] = []
+            for t in tracks:
+                if not t.video_id or t.video_id in seen:
+                    continue
+                seen.add(t.video_id)
+                out.append(t)
+                if len(out) >= limit:
+                    break
+            return out
+        if kind in ("genre", "playlist"):
+            playlist_id = seed.seed_id
+            tracks = self.get_playlist_tracks(playlist_id, limit=limit)
+            # if playlist gave few tracks, try to expand via first track radio
+            if len(tracks) < 5 and tracks:
+                try:
+                    tracks.extend(
+                        self.get_watch_playlist_radio(
+                            tracks[0].video_id, limit=limit - len(tracks)
+                        )
+                    )
+                except Exception:
+                    pass
+            return tracks[:limit]
+        return []
+
+    def find_thumbnail(self, title: str, artists: str = "") -> Optional[str]:
+        """Ищет обложку через поиск YouTube Music, если её нет у трека."""
+        if not self.yt or not title.strip():
+            return None
+        query = f"{title} {artists}".strip()
+        raw = self.yt.search(query, filter="songs", limit=1)
+        for item in raw:
+            thumbs = item.get("thumbnails") or []
+            if thumbs:
+                return thumbs[-1].get("url")
+        return None
+
+    def get_lyrics(self, video_id: str) -> Optional[dict]:
+        """Текст песни с таймкодами (если доступны)."""
+        if not self.yt:
+            raise RuntimeError("ytmusicapi не установлен")
+        watch = self.yt.get_watch_playlist(videoId=video_id)
+        browse_id = watch.get("lyrics")
+        if not browse_id:
+            return None
+        data = self.yt.get_lyrics(browse_id, timestamps=True)
+        plain, timed = lyrics_to_lines(data)
+        if not plain and not timed:
+            return None
+        source = data.get("source") if isinstance(data, dict) else None
+        return {"plain": plain, "timed": timed, "source": source}
+
+    def get_watch_playlist_radio(self, video_id: str, limit: int = 25) -> list[Song]:
+        """Радио-очередь от конкретного трека."""
+        if not self.yt:
+            raise RuntimeError("ytmusicapi не установлен")
+        data = self.yt.get_watch_playlist(videoId=video_id, limit=limit, radio=True)
+        songs: list[Song] = []
+        for item in data.get("tracks") or data.get("playlist") or []:
+            vid = item.get("videoId")
+            if not vid or vid == video_id:
+                continue
+            thumbs = item.get("thumbnails") or []
+            thumb = thumbs[-1]["url"] if thumbs else None
+            artists = ", ".join(a.get("name", "") for a in (item.get("artists") or []))
+            album = (
+                (item.get("album") or {}).get("name", "") if item.get("album") else ""
+            )
+            songs.append(
+                Song(
+                    video_id=vid,
+                    title=item.get("title", ""),
+                    artists=artists,
+                    album=album,
+                    duration=item.get("duration") or "",
+                    thumbnail=thumb,
+                )
+            )
+            if len(songs) >= limit:
+                break
+        return songs
+
+    def build_radio_queue(
+        self,
+        seeds: list["RadioSeed"],
+        limit: int = 60,
+        exclude_ids: Optional[set[str]] = None,
+    ) -> list[Song]:
+        """Строит очередь радио из нескольких затравок (песни/артисты/жанры)."""
+        seed_tracks: list[list[Song]] = []
+        for seed in seeds:
+            try:
+                tracks = self.get_radio_tracks_for_seed(
+                    seed, limit=RADIO_CANDIDATES_PER_SEED
+                )
+            except Exception:
+                tracks = []
+            if tracks:
+                seed_tracks.append(tracks)
+        return mix_seed_tracks(seed_tracks, limit=limit, exclude_ids=exclude_ids)
+
+    def resolve_stream_url(self, video_id: str) -> Optional[str]:
+        """Прямая ссылка на аудиопоток через yt-dlp (для воспроизведения)."""
+        if not _HAS_YTDLP:
+            return None
+        try:
+            ydl_opts = {
+                "format": "bestaudio/best",
+                "quiet": True,
+                "no_warnings": True,
+                "skip_download": True,
+                "noplaylist": True,
+            }
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(
+                    f"https://music.youtube.com/watch?v={video_id}", download=False
+                )
+            return info.get("url")
+        except Exception:
+            return None
+
+
+# --------------------------------------------------------------------------- #
+# Рабочие потоки (сеть не блокирует интерфейс)
+# --------------------------------------------------------------------------- #
+class SearchWorker(QThread):
+    finished = pyqtSignal(object)  # list[Song] | Exception
+
+    def __init__(self, service: YTMusicService, query: str) -> None:
+        super().__init__()
+        self.service = service
+        self.query = query
+
+    def run(self) -> None:
+        try:
+            self.finished.emit((self.query, self.service.search(self.query)))
+        except Exception as exc:  # pragma: no cover
+            self.finished.emit((self.query, exc))
+
+
+class RadioBuildWorker(QThread):
+    """Собирает радио-очередь из нескольких затравок (песни/артисты/жанры)."""
+
+    finished = pyqtSignal(object)  # list[Song] | Exception
+
+    def __init__(
+        self,
+        service: YTMusicService,
+        seeds: list[RadioSeed],
+        limit: int = 60,
+        exclude_ids: Optional[set[str]] = None,
+    ) -> None:
+        super().__init__()
+        self.service = service
+        self.seeds = list(seeds)
+        self.limit = limit
+        self.exclude_ids = set(exclude_ids or set())
+
+    def run(self) -> None:
+        try:
+            songs = self.service.build_radio_queue(
+                self.seeds, limit=self.limit, exclude_ids=self.exclude_ids
+            )
+            self.finished.emit(songs)
+        except Exception as exc:  # pragma: no cover
+            self.finished.emit(exc)
+
+
+class RelatedWorker(QThread):
+    finished = pyqtSignal(object)  # list[Song] | Exception
+
+    def __init__(self, service: YTMusicService, video_id: str) -> None:
+        super().__init__()
+        self.service = service
+        self.video_id = video_id
+
+    def run(self) -> None:
+        try:
+            self.finished.emit((self.video_id, self.service.get_related(self.video_id)))
+        except Exception as exc:  # pragma: no cover
+            self.finished.emit((self.video_id, exc))
+
+
+class CoverLoader(QThread):
+    finished = pyqtSignal(object)  # (video_id, QImage | None)
+
+    def __init__(
+        self,
+        song: Song,
+        size: int = COVER_SIZE,
+        service: Optional["YTMusicService"] = None,
+    ) -> None:
+        super().__init__()
+        self.song = song
+        self.size = size
+        self.service = service
+
+    def run(self) -> None:
+        url = self.song.thumbnail
+        if not url and self.service is not None:
+            try:
+                url = self.service.find_thumbnail(self.song.title, self.song.artists)
+            except Exception:  # нет сети и т.п.
+                url = None
+        image = None
+        if url:
+            try:
+                resp = requests.get(url, timeout=8)
+                resp.raise_for_status()
+                img = Image.open(BytesIO(resp.content)).convert("RGB")
+                img = img.resize((self.size, self.size), Image.LANCZOS)
+                data = img.tobytes("raw", "RGB")
+                # копируем данные: буфер bytes должен жить вместе с изображением
+                image = QImage(
+                    data, img.width, img.height, QImage.Format.Format_RGB888
+                ).copy()
+            except Exception:  # pragma: no cover
+                image = None
+        self.finished.emit((self.song.video_id, image))
+
+
+# --------------------------------------------------------------------------- #
+# Плеер и загрузка трека
+# --------------------------------------------------------------------------- #
+_FFMPEG_ZIP_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+_FFMPEG_SHA_URL = _FFMPEG_ZIP_URL + ".sha256"
+
+
+def _ffmpeg_tools_dir() -> Path:
+    """Папка для переносного ffmpeg, который скачивает само приложение."""
+    base = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / (
+        "SubQ/YouTubeMusicWidget/tools"
+    )
+    return base / "ffmpeg"
+
+
+def ensure_ffmpeg() -> Optional[str]:
+    """Находит ffmpeg; если его нет — скачивает и проверяет SHA256."""
+    existing = _find_ffmpeg()
+    if existing:
+        return existing
+    folder = _ffmpeg_tools_dir()
+    exe_name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
+    probe_name = "ffprobe.exe" if sys.platform == "win32" else "ffprobe"
+    exe = folder / exe_name
+    probe = folder / probe_name
+    if exe.exists() and probe.exists():
+        return str(folder)
+    try:
+        import hashlib
+        import zipfile
+
+        folder.mkdir(parents=True, exist_ok=True)
+        expected = (
+            requests.get(_FFMPEG_SHA_URL, timeout=(10, 30))
+            .text.strip()
+            .split()[0]
+            .lower()
+        )
+        part = folder.parent / "ffmpeg.zip.part"
+        digest = hashlib.sha256()
+        with requests.get(_FFMPEG_ZIP_URL, stream=True, timeout=(10, 60)) as response:
+            response.raise_for_status()
+            with open(part, "wb") as handle:
+                for chunk in response.iter_content(1024 * 1024):
+                    if chunk:
+                        handle.write(chunk)
+                        digest.update(chunk)
+        if digest.hexdigest().lower() != expected:
+            part.unlink(missing_ok=True)
+            log_video("ffmpeg auto-download: SHA256 не совпал")
+            return None
+        wanted = {exe_name, probe_name, "ffmpeg", "ffprobe"}
+        with zipfile.ZipFile(part) as archive:
+            for member in archive.namelist():
+                name = Path(member).name
+                if name not in wanted:
+                    continue
+                with archive.open(member) as src, open(folder / name, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                if sys.platform != "win32":
+                    os.chmod(folder / name, 0o755)
+        part.unlink(missing_ok=True)
+        log_video(f"ffmpeg auto-download ok: {folder}")
+        return str(folder) if exe.exists() else None
+    except Exception as exc:
+        log_video(f"ffmpeg auto-download failed: {exc}")
+        return None
+
+
+def _find_ffmpeg() -> Optional[str]:
+    """Ищет ffmpeg в PATH и типичных местах установки. Возвращает папку с exe."""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return str(Path(exe).parent)
+    candidates = [
+        str(_ffmpeg_tools_dir()),
+        r"C:\ffmpeg\bin",
+        r"C:\Program Files\ffmpeg\bin",
+        r"C:\Program Files (x86)\ffmpeg\bin",
+        str(Path.home() / "ffmpeg" / "bin"),
+    ]
+    for folder in candidates:
+        if Path(folder, "ffmpeg.exe").exists():
+            return folder
+    return None
+
+
+_CRASH_LOG_HANDLE = None
+_QT_MESSAGE_HANDLER = None
+
+
+def _install_crash_logging() -> None:
+    """Пишет падения (включая нативные) в crash.log для диагностики."""
+    global _CRASH_LOG_HANDLE
+    import faulthandler
+    import traceback
+
+    try:
+        folder = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / (
+            "SubQ/YouTubeMusicWidget"
+        )
+        folder.mkdir(parents=True, exist_ok=True)
+        _CRASH_LOG_HANDLE = open(folder / "crash.log", "a", encoding="utf-8")
+        faulthandler.enable(file=_CRASH_LOG_HANDLE, all_threads=True)
+
+        def hook(exc_type, exc, tb):
+            with open(folder / "crash.log", "a", encoding="utf-8") as handle:
+                handle.write("".join(traceback.format_exception(exc_type, exc, tb)))
+            sys.__excepthook__(exc_type, exc, tb)
+
+        sys.excepthook = hook
+
+        # сообщения Qt (в т.ч. qFatal) тоже в лог - иначе в оконной сборке их не видно
+        from PyQt6.QtCore import qInstallMessageHandler
+
+        def handler(mode, context, message):
+            try:
+                with open(folder / "qt.log", "a", encoding="utf-8") as handle:
+                    handle.write(f"{mode}: {message}\n")
+            except Exception:
+                pass
+
+        global _QT_MESSAGE_HANDLER
+        _QT_MESSAGE_HANDLER = handler
+        qInstallMessageHandler(handler)
+    except Exception:
+        pass
+
+
+def resize_hit_test(local: QPoint, size: QSize, margin: int = 8) -> Optional[int]:
+    """Код WM_NCHITTEST для края окна; None — внутри окна."""
+    x, y = local.x(), local.y()
+    left, right = x <= margin, x >= size.width() - margin
+    top, bottom = y <= margin, y >= size.height() - margin
+    if top and left:
+        return 13  # HTTOPLEFT
+    if top and right:
+        return 14  # HTTOPRIGHT
+    if bottom and left:
+        return 16  # HTBOTTOMLEFT
+    if bottom and right:
+        return 17  # HTBOTTOMRIGHT
+    if left:
+        return 10  # HTLEFT
+    if right:
+        return 11  # HTRIGHT
+    if top:
+        return 12  # HTTOP
+    if bottom:
+        return 15  # HTBOTTOM
+    return None
+
+
+def _hidden_process_flags() -> int:
+    """Флаги, чтобы дочерние процессы не открывали консольных окон."""
+    if sys.platform == "win32":
+        return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return 0
+
+
+def _patch_subprocess_hidden() -> None:
+    """Прячет консольные окна у всех дочерних процессов (yt-dlp, ffmpeg)."""
+    if sys.platform != "win32":
+        return
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if not flags or getattr(subprocess.Popen, "_hidden_patched", False):
+        return
+    original = subprocess.Popen
+
+    class _HiddenPopen(original):
+        _hidden_patched = True
+
+        def __init__(self, *args, **kwargs):
+            if "creationflags" not in kwargs:
+                kwargs["creationflags"] = flags
+            super().__init__(*args, **kwargs)
+
+    subprocess.Popen = _HiddenPopen
+
+
+def video_format_selector(max_height: int = VIDEO_MAX_HEIGHT) -> str:
+    """Формат yt-dlp: видео до max_height, по возможности H.264 (играет везде).
+
+    max_height <= 0 означает «максимум, без ограничения высоты».
+    """
+    height = int(max_height)
+    if height <= 0:
+        return "bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo+bestaudio/best"
+    return (
+        f"bestvideo[height<={height}][vcodec^=avc1]+bestaudio[acodec^=mp4a]/"
+        f"bestvideo[height<={height}][vcodec^=avc1]+bestaudio/"
+        f"bestvideo[height<={height}]+bestaudio/"
+        f"best[height<={height}]/best"
+    )
+
+
+def pick_auto_height(speed_bps: float) -> int:
+    """Авто-качество 360..1080 по скорости сети (байт/с)."""
+    kbps = max(0.0, float(speed_bps)) / 1024
+    if kbps < 400:
+        return 360
+    if kbps < 800:
+        return 480
+    if kbps < 1500:
+        return 720
+    return 1080
+
+
+def measure_speed_bps(
+    url: str,
+    headers: Optional[dict] = None,
+    duration: float = 2.5,
+    max_bytes: int = 3_000_000,
+) -> float:
+    """Оценивает скорость сети коротким чтением потока (байт/с)."""
+    import time
+
+    start = time.monotonic()
+    total = 0
+    try:
+        with requests.get(
+            url, stream=True, timeout=(5, 10), headers=headers or {}
+        ) as resp:
+            resp.raise_for_status()
+            for chunk in resp.iter_content(65536):
+                total += len(chunk)
+                if time.monotonic() - start >= duration or total >= max_bytes:
+                    break
+    except Exception:
+        return 0.0
+    elapsed = max(0.001, time.monotonic() - start)
+    return total / elapsed
+
+
+def log_video(message: str) -> None:
+    """Пишет шаги видео-конвейера в файл для диагностики."""
+    try:
+        folder = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / (
+            "SubQ/YouTubeMusicWidget"
+        )
+        folder.mkdir(parents=True, exist_ok=True)
+        stamp = __import__("datetime").datetime.now().isoformat(timespec="seconds")
+        with open(folder / "video.log", "a", encoding="utf-8") as handle:
+            handle.write(f"{stamp} {message}\n")
+    except Exception:
+        pass
+
+
+def log_video_stack(message: str, limit: int = 8) -> None:
+    """Пишет в лог сообщение и стек вызовов (для поиска багов)."""
+    import traceback
+
+    log_video(message + "\n" + "".join(traceback.format_stack(limit=limit)))
+
+
+def has_video_stream(path: str) -> bool:
+    """Проверяет, что в файле есть видео-дорожка, а не только звук."""
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        folder = _find_ffmpeg()
+        if folder:
+            candidate = Path(folder) / (
+                "ffprobe.exe" if sys.platform == "win32" else "ffprobe"
+            )
+            if candidate.exists():
+                ffprobe = str(candidate)
+    if not ffprobe:
+        return True  # нечем проверить - доверяемся расширению
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=codec_type",
+                "-of",
+                "csv=p=0",
+                path,
+            ],
+            capture_output=True,
+            text=True,
+            creationflags=_hidden_process_flags(),
+            timeout=30,
+        )
+        return "video" in (proc.stdout or "").lower()
+    except Exception:
+        return True
+
+
+def _find_ffprobe() -> Optional[str]:
+    exe = shutil.which("ffprobe")
+    if exe:
+        return exe
+    folder = _find_ffmpeg()
+    if folder:
+        candidate = Path(folder) / (
+            "ffprobe.exe" if sys.platform == "win32" else "ffprobe"
+        )
+        if candidate.exists():
+            return str(candidate)
+    return None
+
+
+def probe_media_codecs(path: str) -> tuple[Optional[str], Optional[str]]:
+    """Возвращает (video_codec, audio_codec) файла через ffprobe."""
+    ffprobe = _find_ffprobe()
+    if not ffprobe:
+        return None, None
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,codec_name",
+                "-of",
+                "json",
+                path,
+            ],
+            capture_output=True,
+            text=True,
+            creationflags=_hidden_process_flags(),
+            timeout=30,
+        )
+        import json as _json
+
+        data = _json.loads(proc.stdout or "{}")
+    except Exception:
+        return None, None
+    video = audio = None
+    for stream in data.get("streams") or []:
+        kind = stream.get("codec_type")
+        if kind == "video" and video is None:
+            video = stream.get("codec_name")
+        elif kind == "audio" and audio is None:
+            audio = stream.get("codec_name")
+    return video, audio
+
+
+def video_transcode_args(
+    video_codec: Optional[str],
+    audio_codec: Optional[str],
+    src: str,
+    dst: str,
+) -> list[str]:
+    """Аргументы ffmpeg: перепаковка для совместимых кодеков, иначе перекодирование."""
+    ffmpeg = _find_ffmpeg()
+    exe = (
+        str(Path(ffmpeg) / ("ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"))
+        if ffmpeg
+        else "ffmpeg"
+    )
+    base = [exe, "-y", "-v", "error", "-i", src]
+    if video_codec == "h264" and audio_codec in ("aac", "mp3"):
+        # уже совместимо: только перепаковка (быстро)
+        return base + ["-c", "copy", "-movflags", "+faststart", dst]
+    return base + [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "23",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-movflags",
+        "+faststart",
+        dst,
+    ]
+
+
+def ensure_playable_video(path: str, out_dir: str) -> Optional[str]:
+    """Готовит видео к воспроизведению: H.264/AAC (как VLC с кодеками)."""
+    if path.endswith(".playable.mp4"):
+        return path  # уже подготовлено
+    video_codec, audio_codec = probe_media_codecs(path)
+    log_video(f"codecs video={video_codec} audio={audio_codec}")
+    if video_codec is None:
+        return path  # не смогли определить - играем как есть
+    target = Path(out_dir) / (Path(path).stem + ".playable.mp4")
+    if target.exists():
+        return str(target)
+    args = video_transcode_args(video_codec, audio_codec, path, str(target))
+    try:
+        subprocess.run(
+            args,
+            check=True,
+            creationflags=_hidden_process_flags(),
+            timeout=1800,
+        )
+    except Exception as exc:
+        log_video(f"transcode failed: {exc}")
+        return path
+    return str(target) if target.exists() else path
+
+
+def _find_video_file(out_dir_p: Path, name: str) -> Optional[Path]:
+    """Ищет уже готовый видеофайл (yt-dlp может сохранить не только в mp4)."""
+    for ext in VIDEO_OUTPUT_EXTS:
+        candidate = out_dir_p / f"{name}{ext}"
+        if candidate.exists() and has_video_stream(str(candidate)):
+            return candidate
+    return None
+
+
+def _auto_video_height(video_id: str) -> int:
+    """Оценивает скорость сети и выбирает высоту видео 360..1080."""
+    opts = {"quiet": True, "no_warnings": True, "noplaylist": True}
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(
+                f"https://music.youtube.com/watch?v={video_id}", download=False
+            )
+        formats = [
+            f for f in info.get("formats") or [] if f.get("url") and f.get("height")
+        ]
+        if not formats:
+            return 720
+        probe = min(formats, key=lambda f: f.get("height") or 9999)
+        speed = measure_speed_bps(probe["url"], probe.get("http_headers"))
+        return pick_auto_height(speed)
+    except Exception:
+        return 720
+
+
+def _ffprobe_bin() -> Optional[str]:
+    """Путь к ffprobe (системный или рядом с ffmpeg)."""
+    found = shutil.which("ffprobe")
+    if found:
+        return found
+    folder = _find_ffmpeg()
+    if folder:
+        candidate = Path(folder) / (
+            "ffprobe.exe" if sys.platform == "win32" else "ffprobe"
+        )
+        if candidate.exists():
+            return str(candidate)
+    return None
+
+
+def probe_media_duration(path: str) -> float:
+    """Длительность файла в секундах (0, если не удалось определить)."""
+    ffprobe = _ffprobe_bin()
+    if not ffprobe:
+        return 0.0
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            creationflags=_hidden_process_flags(),
+        )
+        return float((proc.stdout or "0").strip())
+    except Exception:
+        return 0.0
+
+
+def video_frame_diffs(frames: list[bytes]) -> list[float]:
+    """Средняя разница между соседними кадрами (0 = одна и та же картинка)."""
+    diffs: list[float] = []
+    for first, second in zip(frames, frames[1:], strict=False):
+        if not first or len(first) != len(second):
+            continue
+        diffs.append(
+            round(
+                sum(abs(a - b) for a, b in zip(first, second, strict=False))
+                / len(first),
+                3,
+            )
+        )
+    return diffs
+
+
+def is_static_video(path: str) -> bool:
+    """Определяет art track: во всё время идёт одна и та же обложка."""
+    folder = _find_ffmpeg()
+    if not folder:
+        return False
+    ffmpeg = Path(folder) / ("ffmpeg.exe" if sys.platform == "win32" else "ffmpeg")
+    if not ffmpeg.exists():
+        return False
+    raws: list[bytes] = []
+    for timestamp in (2, 6, 12, 25, 50):
+        try:
+            proc = subprocess.run(
+                [
+                    str(ffmpeg),
+                    "-v",
+                    "error",
+                    "-ss",
+                    str(timestamp),
+                    "-i",
+                    path,
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=64:64",
+                    "-pix_fmt",
+                    "gray",
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ],
+                capture_output=True,
+                timeout=20,
+                creationflags=_hidden_process_flags(),
+            )
+        except Exception:
+            continue
+        if proc.returncode == 0 and len(proc.stdout) == 64 * 64:
+            raws.append(proc.stdout)
+    if len(raws) < 3:
+        return False  # мало кадров — лучше оставить как есть
+    diffs = video_frame_diffs(raws)
+    static = bool(diffs) and max(diffs) < 3.0
+    log_video(f"static_check path={Path(path).name} diffs={diffs} static={static}")
+    return static
+
+
+def _text_words(text: str) -> set[str]:
+    import re
+
+    return set(re.findall(r"[a-z0-9]+", (text or "").lower()))
+
+
+def rank_video_candidates(
+    entries: list[dict],
+    title: str,
+    artists: str,
+    exclude_id: str,
+    target_duration: float = 0.0,
+) -> list[tuple[int, str]]:
+    """Оценивает результаты YouTube-поиска: настоящий клип выше обложек/лириков."""
+    ranked: list[tuple[int, str]] = []
+    title_words = _text_words(title) - {
+        "the",
+        "a",
+        "of",
+        "feat",
+        "ft",
+        "with",
+        "official",
+        "video",
+        "music",
+    }
+    artist = (artists or "").split(",")[0].strip().lower()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        video_id = str(entry.get("id") or "")
+        if not video_id or video_id == exclude_id:
+            continue
+        name = f"{entry.get('title') or ''} {entry.get('channel') or ''}".lower()
+        words = _text_words(name)
+        score = 3 * len(title_words & words)
+        if artist and artist in name:
+            score += 4
+        if "official" in name:
+            score += 4
+        if "music video" in name:
+            score += 3
+        elif "video" in name or "clip" in name or "клип" in name:
+            score += 2
+        for bad in (
+            "lyrics",
+            "lyric",
+            "live",
+            "cover",
+            "karaoke",
+            "instrumental",
+            "remix",
+            "slowed",
+            "sped",
+            "reaction",
+            "audio",
+            "topic",
+            "mashup",
+        ):
+            if bad in name:
+                score -= 5
+        duration = float(entry.get("duration") or 0)
+        if target_duration > 0 and duration > 0:
+            delta = abs(duration - target_duration)
+            if delta <= 15:
+                score += 4
+            elif delta <= 45:
+                score += 2
+            else:
+                score -= 3
+        if score >= 4:
+            ranked.append((score, video_id))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    return ranked
+
+
+def search_real_video_ids(
+    title: str,
+    artists: str,
+    exclude_id: str,
+    target_duration: float = 0.0,
+    limit: int = 8,
+) -> list[str]:
+    """Ищет на YouTube реальный клип вместо статичной обложки YouTube Music."""
+    if not _HAS_YTDLP:
+        return []
+    import re
+
+    artist = (artists or "").split(",")[0].strip()
+    clean_title = re.sub(r"\([^)]*\)", " ", title or "").strip()
+    query = f"{artist} {clean_title} official video".strip()
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": "in_playlist",
+        "skip_download": True,
+        "noplaylist": False,
+    }
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
+        entries = list((info or {}).get("entries") or [])
+    except Exception as exc:
+        log_video(f"clip search failed: {type(exc).__name__}: {exc}")
+        return []
+    return [
+        video_id
+        for _score, video_id in rank_video_candidates(
+            entries, title, artists, exclude_id, target_duration
+        )
+    ][:5]
+
+
+def download_video(
+    video_id: str,
+    out_dir: str,
+    max_height: int = VIDEO_MAX_HEIGHT,
+    auto_quality: bool = False,
+    site: str = "music",
+) -> Optional[str]:
+    """Скачивает видео (до max_height, авто-качество 360..1080). Путь к файлу."""
+    if not _HAS_YTDLP:
+        raise RuntimeError("yt-dlp не установлен")
+    out_dir_p = Path(out_dir)
+    out_dir_p.mkdir(parents=True, exist_ok=True)
+    name = safe_name(video_id)
+    existing = _find_video_file(out_dir_p, name)
+    if existing is not None:
+        return str(existing)
+    for leftover in out_dir_p.glob(f"{name}.*.part"):
+        with contextlib.suppress(OSError):
+            leftover.unlink()
+    for leftover in out_dir_p.glob(f"{name}.*.ytdl"):
+        with contextlib.suppress(OSError):
+            leftover.unlink()
+    if auto_quality:
+        max_height = max(360, min(int(max_height), _auto_video_height(video_id)))
+    opts = {
+        "format": video_format_selector(max_height),
+        "outtmpl": str(out_dir_p / f"{name}.%(ext)s"),
+        "merge_output_format": "mp4",
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "noplaylist": True,
+    }
+    ffmpeg = _find_ffmpeg()
+    if ffmpeg:
+        opts["ffmpeg_location"] = ffmpeg
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        host = "www.youtube.com" if site == "youtube" else "music.youtube.com"
+        ydl.download([f"https://{host}/watch?v={video_id}"])
+    found = _find_video_file(out_dir_p, name)
+    return str(found) if found is not None else None
+
+
+def _find_ffplay() -> Optional[str]:
+    """Ищет ffplay (надёжнее pygame для интернет-радио)."""
+    exe = shutil.which("ffplay")
+    if exe:
+        return exe
+    folder = _find_ffmpeg()
+    if folder:
+        candidate = Path(folder) / (
+            "ffplay.exe" if sys.platform == "win32" else "ffplay"
+        )
+        if candidate.exists():
+            return str(candidate)
+    return None
+
+
+def _create_kill_on_close_job():
+    """Job object Windows: дочерние процессы (ffplay) умрут вместе с приложением."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.windll.kernel32
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+    info.BasicLimitInformation.LimitFlags = 0x00002000  # KILL_ON_JOB_CLOSE
+    ok = kernel32.SetInformationJobObject(
+        job, 9, ctypes.byref(info), ctypes.sizeof(info)
+    )
+    if not ok:
+        kernel32.CloseHandle(job)
+        return None
+    return job
+
+
+def _assign_to_job(job, proc) -> None:
+    """Добавляет процесс в job (best-effort)."""
+    if not job or proc is None:
+        return
+    import ctypes
+
+    handle = getattr(proc, "_handle", None)
+    if handle:
+        with contextlib.suppress(Exception):
+            ctypes.windll.kernel32.AssignProcessToJobObject(job, int(handle))
+
+
+def download_audio(
+    video_id: str, out_dir: str, source_url: Optional[str] = None
+) -> Optional[str]:
+    """Скачивает аудио трека и конвертирует в MP3. Возвращает путь к файлу.
+
+    source_url - ссылка на трек (SoundCloud) или локальный файл. Если не задана,
+    качаем с YouTube Music. pygame не умеет играть URL и opus/webm, поэтому
+    yt-dlp забирает bestaudio, а ffmpeg конвертирует его в MP3.
+    """
+    local = Path(source_url) if source_url else None
+    if local is not None and local.exists() and local.is_file():
+        if local.suffix.lower() in LOCAL_PLAYABLE:
+            return str(local)
+        # локальный файл в формате, который pygame не играет - конвертируем
+        ffmpeg = _find_ffmpeg()
+        if not ffmpeg:
+            raise RuntimeError("ffmpeg не найден")
+        out_dir_p = Path(out_dir)
+        out_dir_p.mkdir(parents=True, exist_ok=True)
+        mp3 = out_dir_p / f"{safe_name(video_id)}.mp3"
+        exe = Path(ffmpeg) / ("ffmpeg.exe" if sys.platform == "win32" else "ffmpeg")
+        subprocess.run(
+            [
+                str(exe),
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(local),
+                "-codec:a",
+                "libmp3lame",
+                "-q:a",
+                "2",
+                str(mp3),
+            ],
+            check=True,
+            creationflags=_hidden_process_flags(),
+        )
+        return str(mp3) if mp3.exists() else None
+    if not _HAS_YTDLP:
+        raise RuntimeError("yt-dlp не установлен")
+    out_dir_p = Path(out_dir)
+    out_dir_p.mkdir(parents=True, exist_ok=True)
+    name = safe_name(video_id)
+    outtmpl = str(out_dir_p / f"{name}.%(ext)s")
+    opts = {
+        "format": "bestaudio/best",
+        "outtmpl": outtmpl,
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "noplaylist": True,
+        "postprocessors": [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
+            }
+        ],
+    }
+    ffmpeg = _find_ffmpeg()
+    if ffmpeg:
+        opts["ffmpeg_location"] = ffmpeg
+    target = source_url or f"https://music.youtube.com/watch?v={video_id}"
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        ydl.download([target])
+    mp3 = out_dir_p / f"{name}.mp3"
+    return str(mp3) if mp3.exists() else None
+
+
+def decode_pcm(path: str, sample_rate: int = ENVELOPE_RATE) -> bytes:
+    """Декодирует аудиофайл в моно PCM s16le (для анализа громкости)."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        folder = _find_ffmpeg()
+        if folder:
+            candidate = Path(folder) / (
+                "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
+            )
+            if candidate.exists():
+                ffmpeg = str(candidate)
+    if not ffmpeg:
+        return b""
+    proc = subprocess.run(
+        [
+            ffmpeg,
+            "-v",
+            "error",
+            "-i",
+            path,
+            "-f",
+            "s16le",
+            "-ac",
+            "1",
+            "-ar",
+            str(sample_rate),
+            "pipe:1",
+        ],
+        capture_output=True,
+        check=False,
+        creationflags=_hidden_process_flags(),
+    )
+    return proc.stdout or b""
+
+
+class DownloadWorker(QThread):
+    """Фоновое скачивание и конвертация трека в MP3."""
+
+    finished = pyqtSignal(object)  # (video_id: str, path: str|None, error: str|None)
+
+    def __init__(self, song: Song, out_dir: str) -> None:
+        super().__init__()
+        self.song = song
+        self.out_dir = out_dir
+
+    def run(self) -> None:
+        try:
+            path = download_audio(
+                self.song.video_id, self.out_dir, self.song.source_url
+            )
+            self.finished.emit((self.song.video_id, path, None))
+        except Exception as exc:  # pragma: no cover
+            self.finished.emit((self.song.video_id, None, str(exc)))
+
+
+class SoundCloudSearchWorker(QThread):
+    """Поиск треков на SoundCloud (через yt-dlp)."""
+
+    finished = pyqtSignal(object)  # list[Song] | Exception
+
+    def __init__(self, query: str, limit: int = 15) -> None:
+        super().__init__()
+        self.query = query
+        self.limit = limit
+
+    def run(self) -> None:
+        try:
+            self.finished.emit((self.query, soundcloud_search(self.query, self.limit)))
+        except Exception as exc:  # pragma: no cover
+            self.finished.emit((self.query, exc))
+
+
+class RadioStationsWorker(QThread):
+    """Загружает каталог бесплатных интернет-станций."""
+
+    finished = pyqtSignal(object)  # list[dict] | Exception
+
+    def run(self) -> None:
+        try:
+            self.finished.emit(fetch_station_catalog())
+        except Exception as exc:  # pragma: no cover
+            self.finished.emit(exc)
+
+
+class VideoPrepareWorker(QThread):
+    """Перекодирует локальное видео в H.264/AAC, докачивая ffmpeg при нужде."""
+
+    finished = pyqtSignal(object)  # (source, prepared|None, error|None)
+
+    def __init__(self, path: str, out_dir: str) -> None:
+        super().__init__()
+        self.path = path
+        self.out_dir = out_dir
+
+    def run(self) -> None:
+        try:
+            folder = ensure_ffmpeg()
+            if not folder:
+                self.finished.emit((self.path, None, "ffmpeg не найден"))
+                return
+            prepared = ensure_playable_video(self.path, self.out_dir)
+            if not prepared:
+                self.finished.emit((self.path, None, "не удалось подготовить видео"))
+                return
+            self.finished.emit((self.path, prepared, None))
+        except Exception as exc:  # pragma: no cover
+            self.finished.emit((self.path, None, str(exc)))
+
+
+class VideoDownloadWorker(QThread):
+    """Фоновое скачивание видео (авто-качество 360..1080)."""
+
+    finished = pyqtSignal(object)  # (video_id, path, error, height, clip_id)
+    status = pyqtSignal(str)  # тексты для строки состояния
+
+    def __init__(
+        self,
+        video_id: str,
+        out_dir: str,
+        max_height: int = VIDEO_MAX_HEIGHT,
+        auto_quality: bool = True,
+        title: str = "",
+        artists: str = "",
+    ) -> None:
+        super().__init__()
+        self.video_id = video_id
+        self.out_dir = out_dir
+        self.max_height = max_height
+        self.auto_quality = auto_quality
+        self.title = title
+        self.artists = artists
+        self.height = 0
+        self.art_track = False
+
+    def run(self) -> None:
+        try:
+            ensure_ffmpeg()
+            if self.auto_quality:
+                self.height = max(
+                    360, min(self.max_height, _auto_video_height(self.video_id))
+                )
+            path = download_video(
+                self.video_id,
+                self.out_dir,
+                self.height or self.max_height,
+                auto_quality=False,
+            )
+            if path:
+                path = ensure_playable_video(path, self.out_dir)
+            clip_id: Optional[str] = None
+            if path and self.title and is_static_video(path):
+                self.art_track = True
+                self.status.emit("Обложка вместо клипа — ищу видео…")
+                log_video(f"art track detected id={self.video_id}")
+                candidates = search_real_video_ids(
+                    self.title,
+                    self.artists,
+                    self.video_id,
+                    probe_media_duration(path),
+                )
+                for index, candidate in enumerate(candidates, 1):
+                    self.status.emit(f"Проверяю клип {index}/{len(candidates)}…")
+                    clip = download_video(
+                        candidate,
+                        self.out_dir,
+                        self.height or self.max_height,
+                        auto_quality=False,
+                        site="youtube",
+                    )
+                    if clip:
+                        clip = ensure_playable_video(clip, self.out_dir)
+                    if clip and not is_static_video(clip):
+                        path = clip
+                        clip_id = candidate
+                        log_video(f"real clip found id={candidate} path={clip}")
+                        self.status.emit("Нашёл настоящий клип 🎬")
+                        break
+                if not clip_id:
+                    self.status.emit("Клип не найден — показываю обложку")
+            self.finished.emit((self.video_id, path, None, self.height, clip_id))
+        except Exception as exc:  # pragma: no cover
+            self.finished.emit((self.video_id, None, str(exc), self.height, None))
+
+
+class LyricsWorker(QThread):
+    """Загружает текст песни через ytmusicapi."""
+
+    finished = pyqtSignal(object)  # (video_id, dict | None | Exception)
+
+    def __init__(self, service: YTMusicService, video_id: str) -> None:
+        super().__init__()
+        self.service = service
+        self.video_id = video_id
+
+    def run(self) -> None:
+        try:
+            self.finished.emit((self.video_id, self.service.get_lyrics(self.video_id)))
+        except Exception as exc:  # нет текста, сеть и т.п.
+            self.finished.emit((self.video_id, exc))
+
+
+class EnvelopeWorker(QThread):
+    """Считает огибающую громкости для пульсации фона."""
+
+    finished = pyqtSignal(object)  # (video_id, list[float])
+
+    def __init__(self, video_id: str, path: str) -> None:
+        super().__init__()
+        self.video_id = video_id
+        self.path = path
+
+    def run(self) -> None:
+        try:
+            pcm = decode_pcm(self.path)
+            envelope = compute_onset_envelope(
+                compute_energy_envelope(pcm, ENVELOPE_RATE, ENVELOPE_WINDOW)
+            )
+        except Exception:
+            envelope = []
+        self.finished.emit((self.video_id, envelope))
+
+
+def resolve_radio_url(url: str) -> str:
+    """Разворачивает плейлист станции (.pls/.m3u) в прямой поток."""
+    lowered = url.lower()
+    if not any(ext in lowered for ext in (".pls", ".m3u")):
+        return url
+    try:
+        text = requests.get(
+            url, headers={"User-Agent": "YouTubeMusicWidget/1.0"}, timeout=10
+        ).text
+    except Exception:
+        return url
+    for line in text.splitlines():
+        line = line.strip()
+        if line.lower().startswith("file1="):
+            return line.split("=", 1)[1].strip()
+        if line.startswith("http://") or line.startswith("https://"):
+            return line
+    return url
+
+
+class HttpAudioStream:
+    """Файловый объект для потокового аудио (интернет-радио)."""
+
+    def __init__(self, url: str) -> None:
+        self._resp = requests.get(
+            resolve_radio_url(url),
+            stream=True,
+            timeout=(10, 30),
+            headers={
+                "User-Agent": "YouTubeMusicWidget/1.0",
+                "Icy-MetaData": "0",
+            },
+        )
+        self._resp.raise_for_status()
+        self._chunks = self._resp.iter_content(chunk_size=8192)
+        self._buffer = b""
+
+    def read(self, size: int = -1) -> bytes:
+        # size < 0 значит "сколько есть": НЕ дочитываем бесконечный поток до конца
+        if size is None or size < 0:
+            if not self._buffer:
+                try:
+                    self._buffer = next(self._chunks)
+                except StopIteration:
+                    return b""
+            data, self._buffer = self._buffer, b""
+            return data
+        while len(self._buffer) < size:
+            try:
+                chunk = next(self._chunks)
+            except StopIteration:
+                break
+            if not chunk:
+                break
+            self._buffer += chunk
+        data, self._buffer = self._buffer[:size], self._buffer[size:]
+        return data
+
+    def close(self) -> None:
+        with contextlib.suppress(Exception):
+            self._resp.close()
+
+
+class AudioPlayer:
+    """Воспроизведение локального MP3-файла или потока через pygame."""
+
+    def __init__(self) -> None:
+        self._mixer = None
+        self._current_file: Optional[str] = None
+        self._stream: Optional[HttpAudioStream] = None
+        self._stream_proc = None  # subprocess.Popen для ffplay
+        self._job = _create_kill_on_close_job()
+        self._paused = False
+        if _HAS_PYGAME:
+            try:
+                pygame.mixer.init()
+                self._mixer = pygame.mixer
+            except Exception:  # pragma: no cover
+                self._mixer = None
+
+    def available(self) -> bool:
+        return self._mixer is not None
+
+    def position_ms(self) -> int:
+        """Позиция воспроизведения в миллисекундах (-1, если нет плеера)."""
+        if not self._mixer:
+            return -1
+        try:
+            return int(self._mixer.music.get_pos())
+        except Exception:  # pragma: no cover
+            return -1
+
+    def play_file(self, path: str) -> bool:
+        if not self._mixer:
+            return False
+        try:
+            self._mixer.music.stop()
+            self._mixer.music.load(path)
+            self._mixer.music.play()
+            self._current_file = path
+            self._paused = False
+            return True
+        except Exception:  # pragma: no cover
+            return False
+
+    def play_stream(self, url: str) -> bool:
+        """Потоковое воспроизведение (интернет-радио)."""
+        self._stop_stream_proc()
+        ffplay = _find_ffplay()
+        if ffplay:
+            try:
+                flags = 0
+                if sys.platform == "win32":
+                    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                self._stream_proc = subprocess.Popen(
+                    [ffplay, "-nodisp", "-autoexit", "-loglevel", "quiet", url],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=flags,
+                )
+                _assign_to_job(self._job, self._stream_proc)
+                self._current_file = url
+                self._paused = False
+                return True
+            except Exception:  # pragma: no cover
+                self._stream_proc = None
+        if not self._mixer:
+            return False
+        try:
+            stream = HttpAudioStream(url)
+            self._mixer.music.stop()
+            self._mixer.music.load(stream)
+            self._mixer.music.play()
+            self._stream = stream
+            self._current_file = url
+            self._paused = False
+            return True
+        except Exception:  # pragma: no cover
+            return False
+
+    def _stop_stream_proc(self) -> None:
+        proc = self._stream_proc
+        self._stream_proc = None
+        if proc is None or proc.poll() is not None:
+            return
+        with contextlib.suppress(Exception):
+            proc.terminate()
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=2)
+        if proc.poll() is None:
+            with contextlib.suppress(Exception):
+                proc.kill()
+
+    def toggle_pause(self) -> None:
+        if not self._mixer:
+            return
+        if self._paused:
+            self._mixer.music.unpause()
+        else:
+            self._mixer.music.pause()
+        self._paused = not self._paused
+
+    def stop(self) -> None:
+        self._stop_stream_proc()
+        if self._mixer:
+            self._mixer.music.stop()
+        if self._stream is not None:
+            self._stream.close()
+            self._stream = None
+        self._current_file = None
+        self._paused = False
+
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
+    @property
+    def is_playing(self) -> bool:
+        if self._stream_proc is not None:
+            return self._stream_proc.poll() is None and not self._paused
+        return bool(self._mixer and self._mixer.music.get_busy() and not self._paused)
+
+
+# --------------------------------------------------------------------------- #
+# Список песен с кастомными строками
+# --------------------------------------------------------------------------- #
+class SongListWidget(QListWidget):
+    song_clicked = pyqtSignal(Song)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setStyleSheet(
+            """
+            QListWidget { background: transparent; border: none; outline: none; }
+            QListWidget::item { border: none; padding: 6px 8px; }
+        """
+        )
+
+    def add_song(self, song: Song) -> None:
+        item = QListWidgetItem(self)
+        w = SongRow(song)
+        w.clicked.connect(lambda s=song: self.song_clicked.emit(s))
+        item.setSizeHint(w.sizeHint())
+        self.addItem(item)
+        self.setItemWidget(item, w)
+
+
+class SongRow(QFrame):
+    clicked = pyqtSignal(Song)
+
+    def __init__(self, song: Song) -> None:
+        super().__init__()
+        self.song = song
+        self.setFixedHeight(44)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._set_style(hover=False)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 4, 10, 4)
+        lay.setSpacing(10)
+
+        self.title = QLabel(song.title)
+        self.title.setStyleSheet("color: #fff; font-weight: 600; font-size: 13px;")
+        self.title.setWordWrap(True)
+
+        self.sub = QLabel(
+            f"{song.artists}" + (f" · {song.album}" if song.album else "")
+        )
+        self.sub.setStyleSheet("color: #aaa; font-size: 11px;")
+        self.sub.setWordWrap(True)
+
+        info = QVBoxLayout()
+        info.setSpacing(1)
+        info.addWidget(self.title)
+        info.addWidget(self.sub)
+        info.addStretch()
+
+        lay.addLayout(info, 1)
+        lay.addStretch()
+
+        dur = QLabel(song.duration or "")
+        dur.setStyleSheet("color: #888; font-size: 11px;")
+        lay.addWidget(dur)
+
+    def _set_style(self, hover: bool = False) -> None:
+        bg = "rgba(255,255,255,0.10)" if hover else "transparent"
+        self.setStyleSheet(
+            f"""
+            SongRow {{ background: {bg}; border-radius: 8px; }}
+        """
+        )
+
+    def mousePressEvent(self, event) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.song)
+        super().mousePressEvent(event)
+
+    def enterEvent(self, event) -> None:  # type: ignore[override]
+        self._set_style(hover=True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # type: ignore[override]
+        self._set_style(hover=False)
+        super().leaveEvent(event)
+
+
+# --------------------------------------------------------------------------- #
+# Основной виджет
+# --------------------------------------------------------------------------- #
+class SeedListWidget(QListWidget):
+    """Список выбранных затравок радио."""
+
+    def set_seeds(self, seeds: list[RadioSeed]) -> None:
+        self.clear()
+        for seed in seeds:
+            kind = {
+                "song": "Трек",
+                "artist": "Артист",
+                "genre": "Жанр",
+                "playlist": "Плейлист",
+            }.get(seed.kind, seed.kind)
+            text = f"[{kind}] {seed.title}"
+            if seed.subtitle:
+                text += f" — {seed.subtitle}"
+            item = QListWidgetItem(text)
+            item.setData(Qt.ItemDataRole.UserRole, seed)
+            self.addItem(item)
+
+    def selected_seed(self) -> Optional[RadioSeed]:
+        item = self.currentItem()
+        if not item:
+            return None
+        seed = item.data(Qt.ItemDataRole.UserRole)
+        return seed if isinstance(seed, RadioSeed) else None
+
+
+class RadioBuilderDialog(QDialog):
+    """Профессиональный конструктор радио: артисты + треки + жанры."""
+
+    def __init__(
+        self, service: YTMusicService, seeds: list[RadioSeed], parent=None
+    ) -> None:
+        super().__init__(parent)
+        self.service = service
+        self._seeds: list[RadioSeed] = list(seeds)
+        self._artist_results: list[dict] = []
+        self._song_results: list[Song] = []
+        self._mood_categories: dict = {}
+        self._mood_playlists: list[dict] = []
+        self._artist_worker: Optional[SearchWorker] = None
+        self._song_worker: Optional[SearchWorker] = None
+        self._mood_worker: Optional[RadioBuildWorker] = (
+            None  # not used; use simple threads below
+        )
+        self._genre_worker = None
+        self._playlists_worker = None
+        self.setWindowTitle("Радио-конструктор")
+        self.resize(760, 560)
+        self._build_ui()
+        self._refresh_seeds()
+        self._load_genres()
+
+    def _build_ui(self) -> None:
+        lay = QVBoxLayout(self)
+        lay.setSpacing(10)
+
+        title = QLabel("Соберите своё радио")
+        title.setStyleSheet("font-size:18px; font-weight:700;")
+        subtitle = QLabel(
+            "Выберите артистов, треки и жанры/настроения. Радио будет смешивать похожие треки из всех выбранных затравок."
+        )
+        subtitle.setWordWrap(True)
+        subtitle.setStyleSheet("color:#666;")
+        lay.addWidget(title)
+        lay.addWidget(subtitle)
+
+        top = QHBoxLayout()
+        tabs = QTabWidget()
+        top.addWidget(tabs, 2)
+
+        # --- Songs tab ---
+        songs_tab = QWidget()
+        st = QVBoxLayout(songs_tab)
+        row = QHBoxLayout()
+        self.song_query = QLineEdit()
+        self.song_query.setPlaceholderText("Поиск трека...")
+        self.song_query.returnPressed.connect(self._search_songs)
+        btn = QPushButton("Найти")
+        btn.clicked.connect(self._search_songs)
+        row.addWidget(self.song_query, 1)
+        row.addWidget(btn)
+        st.addLayout(row)
+        self.song_results = QListWidget()
+        self.song_results.itemDoubleClicked.connect(self._add_song_seed)
+        st.addWidget(self.song_results, 1)
+        add_song = QPushButton("Добавить трек в радио")
+        add_song.clicked.connect(self._add_song_seed)
+        st.addWidget(add_song)
+        tabs.addTab(songs_tab, "Треки")
+
+        # --- Artists tab ---
+        artists_tab = QWidget()
+        at = QVBoxLayout(artists_tab)
+        row = QHBoxLayout()
+        self.artist_query = QLineEdit()
+        self.artist_query.setPlaceholderText("Поиск артиста...")
+        self.artist_query.returnPressed.connect(self._search_artists)
+        btn = QPushButton("Найти")
+        btn.clicked.connect(self._search_artists)
+        row.addWidget(self.artist_query, 1)
+        row.addWidget(btn)
+        at.addLayout(row)
+        self.artist_results = QListWidget()
+        self.artist_results.itemDoubleClicked.connect(self._add_artist_seed)
+        at.addWidget(self.artist_results, 1)
+        add_artist = QPushButton("Добавить артиста в радио")
+        add_artist.clicked.connect(self._add_artist_seed)
+        at.addWidget(add_artist)
+        tabs.addTab(artists_tab, "Артисты")
+
+        # --- Genres tab ---
+        genres_tab = QWidget()
+        gt = QVBoxLayout(genres_tab)
+        gt.addWidget(QLabel("Жанры и настроения (из YouTube Music)"))
+        self.genre_category = QComboBox()
+        self.genre_category.currentIndexChanged.connect(self._on_genre_category_changed)
+        gt.addWidget(self.genre_category)
+        self.genre_playlists = QListWidget()
+        self.genre_playlists.itemDoubleClicked.connect(self._add_genre_seed)
+        gt.addWidget(self.genre_playlists, 1)
+        add_genre = QPushButton("Добавить жанр/плейлист в радио")
+        add_genre.clicked.connect(self._add_genre_seed)
+        gt.addWidget(add_genre)
+        tabs.addTab(genres_tab, "Жанры и настроения")
+
+        # --- Selected seeds ---
+        right = QGroupBox("Выбранные затравки")
+        rl = QVBoxLayout(right)
+        self.seed_list = SeedListWidget()
+        rl.addWidget(self.seed_list, 1)
+        btns = QHBoxLayout()
+        remove_btn = QPushButton("Удалить")
+        remove_btn.clicked.connect(self._remove_seed)
+        clear_btn = QPushButton("Очистить")
+        clear_btn.clicked.connect(self._clear_seeds)
+        btns.addWidget(remove_btn)
+        btns.addWidget(clear_btn)
+        rl.addLayout(btns)
+        hint = QLabel("Совет: смешайте 2-5 затравок для лучшего результата.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#666; font-size:11px;")
+        rl.addWidget(hint)
+        top.addWidget(right, 1)
+        lay.addLayout(top, 1)
+
+        # bottom buttons
+        bottom = QHBoxLayout()
+        self.status = QLabel("")
+        self.status.setStyleSheet("color:#666;")
+        bottom.addWidget(self.status, 1)
+        self.start_btn = QPushButton("Запустить радио")
+        self.start_btn.setDefault(True)
+        self.start_btn.clicked.connect(self.accept)
+        cancel = QPushButton("Отмена")
+        cancel.clicked.connect(self.reject)
+        bottom.addWidget(cancel)
+        bottom.addWidget(self.start_btn)
+        lay.addLayout(bottom)
+
+    def seeds(self) -> list[RadioSeed]:
+        return list(self._seeds)
+
+    def _refresh_seeds(self) -> None:
+        self.seed_list.set_seeds(self._seeds)
+        self.start_btn.setEnabled(bool(self._seeds))
+
+    def _add_seed(self, seed: RadioSeed) -> None:
+        if not seed.seed_id:
+            return
+        if any(s.kind == seed.kind and s.seed_id == seed.seed_id for s in self._seeds):
+            self.status.setText("Эта затравка уже добавлена")
+            return
+        self._seeds.append(seed)
+        self._refresh_seeds()
+        self.status.setText(f"Добавлено: {seed.title}")
+
+    def _remove_seed(self) -> None:
+        seed = self.seed_list.selected_seed()
+        if not seed:
+            return
+        self._seeds = [
+            s
+            for s in self._seeds
+            if not (s.kind == seed.kind and s.seed_id == seed.seed_id)
+        ]
+        self._refresh_seeds()
+
+    def _clear_seeds(self) -> None:
+        self._seeds = []
+        self._refresh_seeds()
+
+    # songs
+    def _search_songs(self) -> None:
+        q = self.song_query.text().strip()
+        if not q:
+            return
+        self.status.setText("Ищу треки...")
+        self._song_worker = SearchWorker(self.service, q)
+        self._song_worker.finished.connect(self._on_songs_found)
+        self._song_worker.start()
+
+    def _on_songs_found(self, result) -> None:
+        self.song_results.clear()
+        self._song_results = []
+        if isinstance(result, Exception):
+            self.status.setText(f"Ошибка поиска: {result}")
+            return
+        for song in result:
+            if not isinstance(song, Song):
+                continue
+            self._song_results.append(song)
+            text = f"{song.title} — {song.artists}" + (
+                f" ({song.duration})" if song.duration else ""
+            )
+            item = QListWidgetItem(text)
+            item.setData(Qt.ItemDataRole.UserRole, song)
+            self.song_results.addItem(item)
+        self.status.setText(f"Найдено треков: {len(self._song_results)}")
+
+    def _add_song_seed(self) -> None:
+        item = self.song_results.currentItem()
+        if not item:
+            return
+        song = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(song, Song):
+            return
+        self._add_seed(
+            RadioSeed(
+                kind="song",
+                seed_id=song.video_id,
+                title=song.title,
+                subtitle=song.artists,
+            )
+        )
+
+    # artists
+    def _search_artists(self) -> None:
+        q = self.artist_query.text().strip()
+        if not q:
+            return
+        self.status.setText("Ищу артистов...")
+        self._artist_worker = _ArtistSearchWorker(self.service, q)
+        self._artist_worker.finished.connect(self._on_artists_found)
+        self._artist_worker.start()
+
+    def _on_artists_found(self, result) -> None:
+        self.artist_results.clear()
+        self._artist_results = []
+        if isinstance(result, Exception):
+            self.status.setText(f"Ошибка поиска: {result}")
+            return
+        for a in result:
+            if not isinstance(a, dict):
+                continue
+            self._artist_results.append(a)
+            name = a.get("name") or "?"
+            sub = a.get("subtitle") or "Артист"
+            item = QListWidgetItem(f"{name} — {sub}")
+            item.setData(Qt.ItemDataRole.UserRole, a)
+            self.artist_results.addItem(item)
+        self.status.setText(f"Найдено артистов: {len(self._artist_results)}")
+
+    def _add_artist_seed(self) -> None:
+        item = self.artist_results.currentItem()
+        if not item:
+            return
+        a = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(a, dict):
+            return
+        self._add_seed(
+            RadioSeed(
+                kind="artist",
+                seed_id=str(a.get("browse_id", "")),
+                title=str(a.get("name", "")),
+                subtitle="Артист",
+            )
+        )
+
+    # genres/moods
+    def _load_genres(self) -> None:
+        self.status.setText("Загружаю жанры...")
+        self._genre_worker = _MoodCategoriesWorker(self.service)
+        self._genre_worker.finished.connect(self._on_genres_loaded)
+        self._genre_worker.start()
+
+    def _on_genres_loaded(self, result) -> None:
+        self.genre_category.clear()
+        self._mood_categories = {}
+        if isinstance(result, Exception):
+            self.status.setText(f"Жанры недоступны: {result}")
+            return
+        self._mood_categories = result if isinstance(result, dict) else {}
+        # flatten categories: section -> list of {title, params}
+        for section, items in self._mood_categories.items():
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                title = item.get("title") or "?"
+                params = item.get("params") or ""
+                if not params:
+                    continue
+                label = f"{section}: {title}"
+                self.genre_category.addItem(
+                    label, {"title": title, "params": params, "section": section}
+                )
+        self.status.setText(
+            "Жанры загружены" if self.genre_category.count() else "Жанры не найдены"
+        )
+
+    def _on_genre_category_changed(self, _index: int) -> None:
+        data = self.genre_category.currentData()
+        if not isinstance(data, dict) or not data.get("params"):
+            self.genre_playlists.clear()
+            return
+        params = str(data["params"])
+        self.status.setText("Загружаю плейлисты жанра...")
+        self._playlists_worker = _MoodPlaylistsWorker(self.service, params)
+        self._playlists_worker.finished.connect(self._on_mood_playlists_loaded)
+        self._playlists_worker.start()
+
+    def _on_mood_playlists_loaded(self, result) -> None:
+        self.genre_playlists.clear()
+        self._mood_playlists = []
+        if isinstance(result, Exception):
+            self.status.setText(f"Ошибка: {result}")
+            return
+        for p in result if isinstance(result, list) else []:
+            if not isinstance(p, dict):
+                continue
+            pid = p.get("playlistId") or ""
+            title = p.get("title") or "?"
+            if not pid:
+                continue
+            self._mood_playlists.append(p)
+            item = QListWidgetItem(title)
+            item.setData(Qt.ItemDataRole.UserRole, p)
+            self.genre_playlists.addItem(item)
+        self.status.setText(f"Плейлистов: {len(self._mood_playlists)}")
+
+    def _add_genre_seed(self) -> None:
+        item = self.genre_playlists.currentItem()
+        cat = self.genre_category.currentData()
+        if item is None and isinstance(cat, dict) and cat.get("params"):
+            # allow adding category itself? no playlist id; skip
+            self.status.setText("Выберите плейлист жанра")
+            return
+        if not item:
+            return
+        p = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(p, dict):
+            return
+        pid = str(p.get("playlistId") or "")
+        title = str(p.get("title") or "")
+        subtitle = (
+            str((cat or {}).get("title") or "Жанр/настроение")
+            if isinstance(cat, dict)
+            else "Жанр/настроение"
+        )
+        if not pid:
+            return
+        self._add_seed(
+            RadioSeed(kind="genre", seed_id=pid, title=title, subtitle=subtitle)
+        )
+
+
+class _ArtistSearchWorker(QThread):
+    finished = pyqtSignal(object)
+
+    def __init__(self, service: YTMusicService, query: str) -> None:
+        super().__init__()
+        self.service = service
+        self.query = query
+
+    def run(self) -> None:
+        try:
+            self.finished.emit(self.service.search_artists(self.query))
+        except Exception as exc:
+            self.finished.emit(exc)
+
+
+class _MoodCategoriesWorker(QThread):
+    finished = pyqtSignal(object)
+
+    def __init__(self, service: YTMusicService) -> None:
+        super().__init__()
+        self.service = service
+
+    def run(self) -> None:
+        try:
+            self.finished.emit(self.service.get_mood_categories())
+        except Exception as exc:
+            self.finished.emit(exc)
+
+
+class _MoodPlaylistsWorker(QThread):
+    finished = pyqtSignal(object)
+
+    def __init__(self, service: YTMusicService, params: str) -> None:
+        super().__init__()
+        self.service = service
+        self.params = params
+
+    def run(self) -> None:
+        try:
+            self.finished.emit(self.service.get_mood_playlists(self.params))
+        except Exception as exc:
+            self.finished.emit(exc)
+
+
+class VideoCanvas(QWidget):
+    """Видео-полотно: рисует кадры из QVideoSink через QPainter.
+
+    QVideoWidget в этом окружении получает кадры, но не показывает их на экране.
+    Здесь каждый кадр превращается в QImage и рисуется обычным QWidget-ом.
+    """
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self._image = QImage()
+        self._frames = 0
+        self._aspect = Qt.AspectRatioMode.KeepAspectRatio
+        self._sink = QVideoSink() if _HAS_MULTIMEDIA else None
+        if self._sink is not None:
+            self._sink.videoFrameChanged.connect(self.set_frame)
+
+    def videoSink(self) -> Optional["QVideoSink"]:
+        return self._sink
+
+    def setAspectRatioMode(self, mode) -> None:
+        self._aspect = mode
+
+    def set_frame(self, frame) -> None:
+        try:
+            image = frame.toImage()
+            if image.isNull():
+                return
+            self._image = image.copy()
+            self._frames += 1
+            self.update()
+        except Exception as exc:
+            log_video(f"video frame error: {type(exc).__name__}: {exc}")
+
+    def clear_frame(self) -> None:
+        self._image = QImage()
+        self.update()
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#000000"))
+        if not self._image.isNull():
+            scaled = self._image.scaled(
+                self.size(),
+                self._aspect,  # type: ignore[arg-type]
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            painter.drawImage(
+                (self.width() - scaled.width()) // 2,
+                (self.height() - scaled.height()) // 2,
+                scaled,
+            )
+        painter.end()
+
+
+class LyricsScreen(QWidget):
+    """Экран с обложкой/видео, текстом песни и пульсирующим под музыку фоном."""
+
+    video_requested = pyqtSignal()
+    video_disabled = pyqtSignal()
+    video_finished = pyqtSignal()
+    video_failed = pyqtSignal()
+    local_video_requested = pyqtSignal(str)
+    quality_changed = pyqtSignal(str)
+    text_toggled = pyqtSignal(bool)
+
+    def __init__(self, position_provider, parent=None) -> None:
+        super().__init__(parent)
+        self._embedded = parent is not None
+        self._position = position_provider
+        self._drag_pos: Optional[QPoint] = None
+        self._pulse = 0.0
+        self._breath = 0.0
+        self._envelope: list[float] = []
+        self._timed: list[tuple[float, str]] = []
+        self._active = -1
+        self._video_active = False
+        self._video_loading = False
+        self._text_enabled = True
+        self._player = None
+        self._audio_out = None
+        if not self._embedded:
+            self.setWindowFlags(
+                Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint
+            )
+            self.resize(480, 720)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self._build_ui()
+        if _HAS_MULTIMEDIA:
+            self._player = QMediaPlayer(self)
+            self._audio_out = QAudioOutput(self)
+            self._player.setAudioOutput(self._audio_out)
+            self._player.setVideoSink(self.video.videoSink())
+            self.video.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self.video.setMouseTracking(True)
+            self.video.installEventFilter(self)
+            self._player.mediaStatusChanged.connect(self._on_media_status)
+            self._player.errorOccurred.connect(self._on_media_error)
+            self._player.positionChanged.connect(self._on_video_position)
+            self._player.durationChanged.connect(self._on_video_duration)
+            self._audio_out.setVolume(0.8)
+        if self._embedded:
+            # встроенная панель: без лишней шапки и большой обложки
+            self.btn_close.hide()
+            self.lbl_head.hide()
+            self.lbl_cover.hide()
+            self.lbl_title.hide()
+            self.lbl_artist.hide()
+            self.video.setMinimumHeight(self._normal_video_height())
+            self.video.setMaximumHeight(16777215)
+            self.video.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+            )
+            self.setMinimumHeight(200)
+        self._timer = QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self._tick)
+        self._controls_timer = QTimer(self)
+        self._controls_timer.setSingleShot(True)
+        self._controls_timer.setInterval(3000)
+        self._controls_timer.timeout.connect(self._hide_controls_if_fullscreen)
+        self._status_timer = QTimer(self)
+        self._status_timer.setSingleShot(True)
+        self._status_timer.setInterval(3000)
+        self._status_timer.timeout.connect(self._auto_hide_status)
+
+    def _build_ui(self) -> None:
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 18, 24, 24)
+        lay.setSpacing(10)
+
+        head = QHBoxLayout()
+        head.addWidget(QLabel(""))
+        self.lbl_head = QLabel("СЕЙЧАС ИГРАЕТ")
+        self.lbl_head.setStyleSheet(
+            "color:#aaa; font-size:10px; font-weight:600; letter-spacing:2px;"
+        )
+        head.addWidget(self.lbl_head)
+        head.addStretch()
+        self.btn_video = QPushButton("🎬 видео")
+        self.btn_video.setCheckable(True)
+        self.btn_video.setFixedHeight(24)
+        self.btn_video.setToolTip(
+            "Видео 360-1080p (авто по скорости сети) с субтитрами"
+        )
+        self.btn_video.setStyleSheet(
+            """
+            QPushButton { color:#ccc; background:rgba(255,255,255,0.08);
+                          border-radius:12px; font-size:11px; border:none;
+                          padding: 0 8px; }
+            QPushButton:hover { background:rgba(255,255,255,0.18); color:#fff; }
+            QPushButton:checked { background:#ff2d55; color:#fff; }
+        """
+        )
+        self.btn_video.setEnabled(_HAS_MULTIMEDIA)
+        if not _HAS_MULTIMEDIA:
+            self.btn_video.setToolTip("QtMultimedia недоступен")
+        self.btn_local_video = QPushButton("📂")
+        self.btn_local_video.setFixedHeight(24)
+        self.btn_local_video.setToolTip("Открыть локальное видео")
+        self.btn_local_video.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_local_video.setStyleSheet(
+            """
+            QPushButton { color:#ccc; background:rgba(255,255,255,0.08);
+                          border-radius:12px; font-size:11px; border:none;
+                          padding: 0 8px; }
+            QPushButton:hover { background:rgba(255,255,255,0.18); color:#fff; }
+        """
+        )
+        self.btn_local_video.clicked.connect(self._open_local_video)
+        head.addWidget(self.btn_local_video)
+        self.cmb_quality = QComboBox()
+        self.cmb_quality.addItems(VIDEO_QUALITY_LEVELS)
+        self.cmb_quality.setFixedHeight(24)
+        self.cmb_quality.setFixedWidth(78)
+        self.cmb_quality.setToolTip("Качество видео (авто по скорости сети / максимум)")
+        self.cmb_quality.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.cmb_quality.setStyleSheet(
+            """
+            QComboBox { color:#ccc; background:rgba(255,255,255,0.08);
+                        border:none; border-radius:12px; font-size:11px;
+                        padding:0 6px; }
+            QComboBox QAbstractItemView { color:#fff; background:#1a1a1e;
+                        selection-background-color:#ff2d55; }
+        """
+        )
+        head.addWidget(self.cmb_quality)
+        self.btn_text = QPushButton("📝")
+        self.btn_text.setCheckable(True)
+        self.btn_text.setChecked(True)
+        self.btn_text.setFixedHeight(24)
+        self.btn_text.setToolTip("Субтитры и текст песни (выключить на полном экране)")
+        self.btn_text.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_text.setStyleSheet(
+            """
+            QPushButton { color:#ccc; background:rgba(255,255,255,0.08);
+                          border:none; border-radius:12px; font-size:11px;
+                          padding:0 6px; }
+            QPushButton:checked { background:#ff2d55; color:#fff; }
+        """
+        )
+        head.addWidget(self.btn_text)
+        self.btn_video.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_video.toggled.connect(self._on_video_toggled)
+        self.cmb_quality.currentIndexChanged.connect(self._on_quality_selected)
+        self.btn_text.toggled.connect(self._on_text_toggled)
+        head.addWidget(self.btn_video)
+        self.btn_close = QPushButton("✕")
+        self.btn_close.setFixedSize(28, 28)
+        self.btn_close.setStyleSheet(
+            """
+            QPushButton { color:#ccc; background:rgba(255,255,255,0.08);
+                          border-radius:14px; font-size:14px; border:none; }
+            QPushButton:hover { background:rgba(255,255,255,0.18); color:#fff; }
+        """
+        )
+        self.btn_close.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_close.clicked.connect(self.close)
+        head.addWidget(self.btn_close)
+        head.setContentsMargins(10, 0, 10, 0)
+
+        self.video = VideoCanvas() if _HAS_MULTIMEDIA else QWidget()
+        self.video.setFixedHeight(self._normal_video_height())
+        self.video.hide()
+        lay.addWidget(self.video, 3)
+
+        self.lbl_video_status = QLabel("")
+        self.lbl_video_status.setStyleSheet("color:#ff0; font-size:11px;")
+        self.lbl_video_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_video_status.hide()
+        lay.addWidget(self.lbl_video_status)
+
+        # элементы управления как на YouTube
+        self.video_controls = QWidget()
+        self.video_controls.setObjectName("videoControls")
+        self.video_controls.setStyleSheet(
+            """
+            #videoControls { background: rgba(18,18,20,0.72); border-radius: 12px; }
+            QPushButton { color:#fff; background:transparent; border:none;
+                          font-size:13px; padding: 0 4px; }
+            QPushButton:hover { color:#ff2d55; }
+            QLabel { color: rgba(255,255,255,0.75); font-size:11px; }
+            QSlider::groove:horizontal { height:3px; border-radius:1px;
+                                         background: rgba(255,255,255,0.22); }
+            QSlider::sub-page:horizontal { height:3px; border-radius:1px;
+                                           background: #ffffff; }
+            QSlider::handle:horizontal { width:11px; height:11px; margin:-4px 0;
+                                         border-radius:5px; background:#ffffff; }
+            """
+        )
+        vc = QHBoxLayout(self.video_controls)
+        vc.setContentsMargins(10, 4, 10, 4)
+        vc.setSpacing(6)
+        self.btn_vplay = QPushButton("⏸")
+        self.btn_vplay.setFixedSize(28, 24)
+        self.btn_vplay.clicked.connect(self._toggle_video_play)
+        self.btn_vstop = QPushButton("⏹")
+        self.btn_vstop.setFixedSize(28, 24)
+        self.btn_vstop.setToolTip("Стоп")
+        self.btn_vstop.clicked.connect(self._stop_video_playback)
+        self.slider_pos = QSlider(Qt.Orientation.Horizontal)
+        self.slider_pos.setRange(0, 0)
+        self.slider_pos.sliderMoved.connect(self._seek_video)
+        self.slider_pos.sliderReleased.connect(
+            lambda: self._seek_video(self.slider_pos.value())
+        )
+        self.slider_pos.installEventFilter(self)
+        self.lbl_time = QLabel("0:00 / 0:00")
+        self.lbl_time.setStyleSheet("color:#bbb; font-size:10px;")
+        self.slider_vol = QSlider(Qt.Orientation.Horizontal)
+        self.slider_vol.setRange(0, 100)
+        self.slider_vol.setValue(80)
+        self.slider_vol.setFixedWidth(60)
+        self.slider_vol.valueChanged.connect(self._set_video_volume)
+        self.btn_vmute = QPushButton("🔊")
+        self.btn_vmute.setFixedSize(28, 24)
+        self.btn_vmute.setToolTip("Без звука (M)")
+        self.btn_vmute.clicked.connect(self._toggle_mute)
+        self.btn_full = QPushButton("⛶")
+        self.btn_full.setFixedSize(28, 24)
+        self.btn_full.setToolTip("Полный экран (Esc - выйти)")
+        self.btn_full.clicked.connect(self._toggle_fullscreen)
+        for b in (self.btn_vplay, self.btn_vstop, self.btn_vmute, self.btn_full):
+            b.setStyleSheet(
+                """
+                QPushButton { color:#fff; background:rgba(255,255,255,0.10);
+                              border-radius:6px; border:none; font-size:12px; }
+                QPushButton:hover { background:rgba(255,255,255,0.25); }
+            """
+            )
+        vc.addWidget(self.btn_vplay)
+        vc.addWidget(self.btn_vstop)
+        vc.addWidget(self.slider_pos, 1)
+        vc.addWidget(self.lbl_time)
+        vc.addWidget(self.btn_vmute)
+        vc.addWidget(self.slider_vol)
+        vc.addWidget(self.btn_full)
+        self.video_controls.hide()
+        self._esc_fullscreen = QShortcut(QKeySequence("Escape"), self)
+        self._esc_fullscreen.setContext(Qt.ShortcutContext.ApplicationShortcut)
+        self._esc_fullscreen.activated.connect(self._exit_fullscreen)
+
+        self.lbl_subtitle = QLabel("")
+        self.lbl_subtitle.setWordWrap(True)
+        self.lbl_subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_subtitle.setStyleSheet(
+            "color:#fff; font-size:15px; font-weight:600;"
+            "background:rgba(0,0,0,0.35); border-radius:8px; padding:6px 10px;"
+        )
+        self.lbl_subtitle.hide()
+        lay.addWidget(self.lbl_subtitle)
+        lay.addWidget(self.video_controls)
+        lay.addLayout(head)
+
+        self.lbl_cover = QLabel("🎵")
+        self.lbl_cover.setFixedSize(220, 220)
+        self.lbl_cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_cover.setStyleSheet(
+            "background:#222; border-radius:14px; color:#666; font-size:48px;"
+        )
+        lay.addWidget(self.lbl_cover, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        self.lbl_title = QLabel("")
+        self.lbl_title.setStyleSheet("color:#fff; font-size:18px; font-weight:700;")
+        self.lbl_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_title.setWordWrap(True)
+        lay.addWidget(self.lbl_title)
+
+        self.lbl_artist = QLabel("")
+        self.lbl_artist.setStyleSheet("color:#bbb; font-size:13px;")
+        self.lbl_artist.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(self.lbl_artist)
+
+        self.list_lyrics = QListWidget()
+        self.list_lyrics.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.list_lyrics.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.list_lyrics.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.list_lyrics.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.list_lyrics.setStyleSheet(
+            """
+            QListWidget { background:transparent; border:none; color:#999; font-size:15px; }
+            QListWidget::item { padding:7px 10px; }
+        """
+        )
+        lay.addWidget(self.list_lyrics, 1)
+
+        self.lbl_empty = QLabel("Загружаю текст…")
+        self.lbl_empty.setStyleSheet("color:#777; font-size:12px;")
+        self.lbl_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(self.lbl_empty)
+        if self._embedded:
+            lay.setContentsMargins(0, 8, 0, 8)
+            lay.setSpacing(6)
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.fillRect(self.rect(), QColor("#0f0f11"))
+        if self._video_active or self._video_loading:
+            # пока играет/грузится видео - никакого пульса и перерисовок
+            p.end()
+            return
+        rect = self.rect().adjusted(1, 1, -1, -1)
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(rect), 18, 18)
+        p.setClipPath(path)
+        bg = QLinearGradient(0, 0, self.width(), self.height())
+        bg.setColorAt(0, QColor("#0f0f11"))
+        bg.setColorAt(1, QColor("#1a1a1e"))
+        p.fillPath(path, QBrush(bg))
+        # пульсирующее свечение под обложкой
+        pulse = max(0.0, min(1.0, self._pulse))
+        radius = min(self.width(), self.height()) * (0.40 + 0.35 * pulse)
+        glow = QRadialGradient(self.width() / 2, 250, max(1.0, radius))
+        inner = QColor("#ff2d55")
+        inner.setAlpha(int(22 + 120 * pulse))
+        outer = QColor("#ff2d55")
+        outer.setAlpha(0)
+        glow.setColorAt(0, inner)
+        glow.setColorAt(1, outer)
+        p.fillPath(path, QBrush(glow))
+        p.end()
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        self._timer.start()
+        super().showEvent(event)
+
+    def hideEvent(self, event) -> None:  # type: ignore[override]
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def show_song(self, song: Song) -> None:
+        self.lbl_title.setText(song.title)
+        self.lbl_artist.setText(song.artists or "")
+        self.set_lyrics("", [], message="Загружаю текст…")
+        self.set_cover(None)
+        self._envelope = []
+        self._pulse = 0.0
+        self.lbl_subtitle.setText("")
+        self.lbl_subtitle.hide()
+
+    def set_cover(self, pixmap) -> None:
+        if pixmap is not None and not pixmap.isNull():
+            self.lbl_cover.setPixmap(pixmap)
+            self.lbl_cover.setText("")
+        else:
+            self.lbl_cover.setPixmap(QPixmap())
+            self.lbl_cover.setText("🎵")
+
+    def set_lyrics(
+        self, plain: str, timed: list[tuple[float, str]], message: str = ""
+    ) -> None:
+        self._timed = list(timed)
+        self._active = -1
+        self.list_lyrics.clear()
+        lines = (
+            [text for _, text in timed]
+            if timed
+            else [line for line in plain.splitlines() if line.strip()]
+        )
+        for line in lines:
+            QListWidgetItem(line, self.list_lyrics)
+        if lines:
+            self.lbl_empty.hide()
+        else:
+            self.lbl_empty.setText(message or "Текст не найден")
+            self.lbl_empty.show()
+        self.list_lyrics.scrollToTop()
+        if not self._text_enabled:
+            self.list_lyrics.hide()
+            self.lbl_empty.hide()
+
+    def set_envelope(self, envelope: list[float]) -> None:
+        self._envelope = list(envelope or [])
+
+    def clear_envelope(self) -> None:
+        self._envelope = []
+        self._pulse = 0.0
+
+    def _tick(self) -> None:
+        if self._video_active and self._player is not None:
+            position = int(self._player.position())
+        else:
+            try:
+                position = int(self._position())
+            except Exception:
+                position = -1
+        if self._timed:
+            index = active_lyric_index(self._timed, position)
+            if index != self._active:
+                self._set_active(index)
+            if self._video_active and self._text_enabled:
+                if 0 <= index < len(self._timed):
+                    self.lbl_subtitle.setText(self._timed[index][1])
+                    self.lbl_subtitle.show()
+                else:
+                    self.lbl_subtitle.hide()
+        if self._video_active or self._video_loading:
+            return  # без пульсации, чтобы не мешать видео
+        if self._envelope and position >= 0:
+            target = envelope_value_at(self._envelope, position, ENVELOPE_WINDOW)
+            self._pulse = max(target, self._pulse * 0.86)
+        else:
+            import math
+
+            self._breath += 0.033
+            self._pulse = 0.18 + 0.12 * (1 + math.sin(self._breath * 2.1)) / 2
+        self.update()
+
+    def _set_active(self, index: int) -> None:
+        if 0 <= self._active < self.list_lyrics.count():
+            item = self.list_lyrics.item(self._active)
+            font = item.font()
+            font.setBold(False)
+            item.setFont(font)
+            item.setForeground(QBrush(QColor("#999")))
+        self._active = index
+        if 0 <= index < self.list_lyrics.count():
+            item = self.list_lyrics.item(index)
+            font = item.font()
+            font.setBold(True)
+            item.setFont(font)
+            item.setForeground(QBrush(QColor("#fff")))
+            self.list_lyrics.scrollToItem(
+                item, QAbstractItemView.ScrollHint.PositionAtCenter
+            )
+
+    # ----- видео -----
+    def _on_quality_selected(self, _index: int) -> None:
+        self.quality_changed.emit(self.cmb_quality.currentText())
+
+    def _on_text_toggled(self, checked: bool) -> None:
+        self.set_text_enabled(checked)
+        self.text_toggled.emit(checked)
+
+    def set_text_enabled(self, enabled: bool) -> None:
+        """Включает/выключает субтитры и текст песни."""
+        self._text_enabled = enabled
+        self.btn_text.blockSignals(True)
+        self.btn_text.setChecked(enabled)
+        self.btn_text.blockSignals(False)
+        if not enabled:
+            self.lbl_subtitle.hide()
+            self.list_lyrics.hide()
+            self.lbl_empty.hide()
+        elif self._timed or self.list_lyrics.count():
+            self.list_lyrics.show()
+            if not self._timed:
+                self.lbl_empty.show()
+
+    def _update_video_text(self) -> None:
+        self.btn_video.setText("🎬 вкл" if self.btn_video.isChecked() else "🎬 видео")
+
+    def _on_video_toggled(self, checked: bool) -> None:
+        import time
+
+        log_video_stack(f"video_toggled checked={checked}")
+        now = time.monotonic()
+        # двойной клик не должен сразу выключать только что включённое видео
+        if not checked and now - getattr(self, "_video_on_at", 0.0) < 0.8:
+            self.btn_video.blockSignals(True)
+            self.btn_video.setChecked(True)
+            self.btn_video.blockSignals(False)
+            self._update_video_text()
+            return
+        if checked:
+            self._video_on_at = now
+            self.video_requested.emit()
+        else:
+            self.stop_video()
+            self.video_disabled.emit()
+        self._update_video_text()
+
+    def play_video(self, path: str) -> None:
+        if self._player is None:
+            self.set_video_status("Видео недоступно (QtMultimedia)")
+            return
+        log_video(f"play_video path={path}")
+        if hasattr(self.video, "clear_frame"):
+            self.video.clear_frame()
+        self._video_loading = True
+        self.update()
+        self.set_video_status("Загружаю видео…")
+        self._player.setSource(QUrl.fromLocalFile(path))
+        self._player.play()
+        self.video_controls.show()
+
+    def _open_local_video(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Открыть видео",
+            "",
+            "Видео (*.mp4 *.mkv *.webm *.mov *.avi)",
+        )
+        if path:
+            self.local_video_requested.emit(path)
+
+    def begin_video_load(self) -> None:
+        """Сразу показывает видео-область, пока файл качается."""
+        if self._player is None:
+            return
+        self.video.show()
+        self.video.raise_()
+        self.lbl_cover.hide()
+        self._video_loading = True
+        self.update()
+        self.set_video_status("Загружаю видео...")
+
+    def set_video_status(self, text: str) -> None:
+        if text:
+            self.lbl_video_status.setText(text)
+            self.lbl_video_status.show()
+            if self._video_active:
+                self._status_timer.start()
+        else:
+            self.lbl_video_status.hide()
+
+    def stop_video(self) -> None:
+        if self._player is not None:
+            self._player.stop()
+            self._player.setSource(QUrl())
+        if hasattr(self.video, "clear_frame"):
+            self.video.clear_frame()
+        self._video_active = False
+        self._video_loading = False
+        self._status_timer.stop()
+        self.video.hide()
+        self.video_controls.hide()
+        self.lbl_subtitle.hide()
+        self.lbl_cover.show()
+        self.set_video_status("")
+
+    def toggle_video_pause(self) -> bool:
+        """Пауза/продолжение видео. True, если теперь играет."""
+        if self._player is None:
+            return False
+        if self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self._player.pause()
+            return False
+        self._player.play()
+        return True
+
+    def _on_media_status(self, status) -> None:
+        log_video(f"media_status={status.name}")
+        if status in (
+            QMediaPlayer.MediaStatus.LoadedMedia,
+            QMediaPlayer.MediaStatus.BufferedMedia,
+        ):
+            if self._player is not None and self._player.hasVideo():
+                self._video_active = True
+                self._video_loading = False
+                self.video.show()
+                self.video.raise_()
+                self.lbl_cover.hide()
+                self.set_video_status("Видео играет")
+                log_video("video sink ready (hasVideo=True)")
+            else:
+                self.set_video_status("В файле нет видео-дорожки")
+                log_video("no video stream in file")
+                self.stop_video()
+                self.video_failed.emit()
+        elif status == QMediaPlayer.MediaStatus.EndOfMedia:
+            self.video_finished.emit()
+        elif status == QMediaPlayer.MediaStatus.InvalidMedia:
+            self.set_video_status("Плеер не смог открыть видео")
+            log_video("invalid media")
+            self.stop_video()
+            self.video_failed.emit()
+        elif status == QMediaPlayer.MediaStatus.NoMedia:
+            position = self._player.position() if self._player is not None else -1
+            duration = self._player.duration() if self._player is not None else -1
+            log_video(f"NoMedia position={position} duration={duration}")
+
+    def _on_media_error(self, error, error_string: str) -> None:
+        log_video(f"player_error={error.name} {error_string}")
+
+    @property
+    def video_active(self) -> bool:
+        return self._video_active
+
+    def _video_position_ms(self) -> int:
+        return int(self._player.position()) if self._player is not None else 0
+
+    def _on_video_position(self, ms: int) -> None:
+        if not self.slider_pos.isSliderDown():
+            self.slider_pos.blockSignals(True)
+            self.slider_pos.setValue(int(ms))
+            self.slider_pos.blockSignals(False)
+        self.lbl_time.setText(
+            f"{format_ms(ms)} / {format_ms(self.slider_pos.maximum())}"
+        )
+
+    def _on_video_duration(self, ms: int) -> None:
+        self.slider_pos.setRange(0, int(ms))
+        self._on_video_position(self._video_position_ms())
+
+    def _seek_video(self, value: int) -> None:
+        if self._player is not None:
+            self._player.setPosition(int(value))
+
+    def _set_video_volume(self, value: int) -> None:
+        if self._audio_out is not None:
+            self._audio_out.setVolume(value / 100)
+
+    def _toggle_video_play(self) -> None:
+        playing = self.toggle_video_pause()
+        self.btn_vplay.setText("⏸" if playing else "▶")
+
+    def _seek_by(self, delta_ms: int) -> None:
+        if self._player is None:
+            return
+        target = max(
+            0, min(self._player.duration(), self._player.position() + delta_ms)
+        )
+        self._player.setPosition(target)
+
+    def _stop_video_playback(self) -> None:
+        if self._player is not None:
+            self._player.stop()
+            self._player.setPosition(0)
+        self.btn_vplay.setText("▶")
+
+    def _toggle_mute(self) -> None:
+        if self._audio_out is None:
+            return
+        muted = not self._audio_out.isMuted()
+        self._audio_out.setMuted(muted)
+        self.btn_vmute.setText("🔇" if muted else "🔊")
+
+    def _normal_video_height(self) -> int:
+        return 120 if self._embedded else 220
+
+    def _show_controls_temp(self) -> None:
+        """Показывает управление и перезапускает таймер автоскрытия."""
+        if self._video_active:
+            self.video_controls.show()
+            if self.lbl_video_status.text():
+                self.lbl_video_status.show()
+                self._status_timer.start()
+        if self.window().isFullScreen():
+            self._controls_timer.start()
+
+    def _auto_hide_status(self) -> None:
+        """Прячет строку статуса во время видео, если мышь не на ней."""
+        if not self._video_active:
+            return
+        if self.lbl_video_status.underMouse():
+            self._status_timer.start()
+            return
+        if (
+            self._player is not None
+            and self._player.playbackState() == QMediaPlayer.PlaybackState.PausedState
+        ):
+            self._status_timer.start()
+            return
+        self.lbl_video_status.hide()
+
+    def _hide_controls_if_fullscreen(self) -> None:
+        if not self.window().isFullScreen() or not self._video_active:
+            return
+        if self.video_controls.underMouse():
+            self._controls_timer.start()
+            return
+        if (
+            self._player is not None
+            and self._player.playbackState() == QMediaPlayer.PlaybackState.PausedState
+        ):
+            self._controls_timer.start()
+            return
+        self.video_controls.hide()
+
+    def _toggle_fullscreen(self) -> None:
+        if self.window().isFullScreen():
+            self._exit_fullscreen()
+        else:
+            self._enter_fullscreen()
+
+    def _layout_fullscreen_overlays(self) -> None:
+        """Располагает управление и субтитры поверх видео без полей."""
+        if not self.window().isFullScreen():
+            return
+        margin = 24
+        self.video.setGeometry(0, 0, self.width(), self.height())
+        self.video.lower()
+        controls_h = max(34, self.video_controls.sizeHint().height())
+        self.video_controls.setGeometry(
+            margin,
+            self.height() - controls_h - margin,
+            max(100, self.width() - 2 * margin),
+            controls_h,
+        )
+        self.video_controls.raise_()
+        if self.lbl_subtitle.isVisible():
+            hint = self.lbl_subtitle.sizeHint()
+            height = max(30, min(72, hint.height()))
+            self.lbl_subtitle.setGeometry(
+                margin,
+                self.height() - controls_h - margin - height - 10,
+                max(100, self.width() - 2 * margin),
+                height,
+            )
+            self.lbl_subtitle.raise_()
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        self._layout_fullscreen_overlays()
+
+    def _enter_fullscreen(self) -> None:
+        if not self._video_active:
+            return
+        self._saved_geometry = self.window().geometry()
+        # убираем ВСЁ, кроме видео: ни полей, ни статуса, ни списков
+        self._fullscreen_hidden_main: list[QWidget] = []
+        central = self.window().centralWidget()
+        root_layout = central.layout() if central is not None else None
+        self._saved_root_margins = (
+            root_layout.contentsMargins() if root_layout is not None else None
+        )
+        self._saved_root_spacing = (
+            root_layout.spacing() if root_layout is not None else 0
+        )
+        if root_layout is not None:
+            root_layout.setContentsMargins(0, 0, 0, 0)
+            root_layout.setSpacing(0)
+        if central is not None:
+            for child in central.findChildren(
+                QWidget, options=Qt.FindChildOption.FindDirectChildrenOnly
+            ):
+                if child is not self and child.isVisible():
+                    child.hide()
+                    self._fullscreen_hidden_main.append(child)
+        lay = self.layout()
+        self._saved_panel_margins = lay.contentsMargins() if lay is not None else None
+        self._saved_panel_spacing = lay.spacing() if lay is not None else 0
+        if lay is not None:
+            lay.setContentsMargins(0, 0, 0, 0)
+            lay.setSpacing(0)
+        self._fullscreen_hidden = []
+        for widget in (
+            self.lbl_head,
+            self.btn_video,
+            self.btn_local_video,
+            self.btn_close,
+            self.lbl_cover,
+            self.lbl_title,
+            self.lbl_artist,
+            self.list_lyrics,
+            self.lbl_empty,
+            self.lbl_video_status,
+        ):
+            if widget.isVisible():
+                self._fullscreen_hidden.append(widget)
+                widget.hide()
+        # видео, панель управления и субтитры становятся плавающими
+        self._fs_overlay_saved: list[tuple[QWidget, int, bool]] = []
+        if lay is not None:
+            for widget in (self.video, self.video_controls, self.lbl_subtitle):
+                index = lay.indexOf(widget)
+                if index < 0:
+                    continue
+                visible = widget.isVisible()
+                lay.removeWidget(widget)
+                widget.setParent(self)
+                self._fs_overlay_saved.append((widget, index, visible))
+                widget.show()
+        self.video.setMinimumHeight(0)
+        self.video.setMaximumHeight(16777215)
+        self.video.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+        )
+        self.video.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatioByExpanding)
+        self.window().showFullScreen()
+        self._layout_fullscreen_overlays()
+        self._controls_timer.start()
+
+    def _exit_fullscreen(self) -> None:
+        window = self.window()
+        if not window.isFullScreen():
+            return
+        window.showNormal()
+        if getattr(self, "_saved_geometry", None) is not None:
+            window.setGeometry(self._saved_geometry)
+        lay = self.layout()
+        for widget, index, visible in getattr(self, "_fs_overlay_saved", []):
+            if lay is not None:
+                lay.insertWidget(index, widget)
+            widget.setVisible(visible)
+        self._fs_overlay_saved = []
+        if lay is not None:
+            lay.invalidate()
+            lay.activate()
+        window_layout = window.layout()
+        if window_layout is not None:
+            window_layout.invalidate()
+            window_layout.activate()
+        self.updateGeometry()
+        if lay is not None:
+            if getattr(self, "_saved_panel_margins", None) is not None:
+                lay.setContentsMargins(self._saved_panel_margins)
+            lay.setSpacing(getattr(self, "_saved_panel_spacing", 10))
+        central = window.centralWidget()
+        root_layout = central.layout() if central is not None else None
+        if root_layout is not None:
+            if getattr(self, "_saved_root_margins", None) is not None:
+                root_layout.setContentsMargins(self._saved_root_margins)
+            root_layout.setSpacing(getattr(self, "_saved_root_spacing", 10))
+        if self._embedded:
+            self.video.setMinimumHeight(self._normal_video_height())
+            self.video.setMaximumHeight(16777215)
+            self.video.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+            )
+        else:
+            self.video.setFixedHeight(self._normal_video_height())
+            self.video.setSizePolicy(
+                QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
+            )
+        self.video.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
+        for widget in getattr(self, "_fullscreen_hidden", []):
+            widget.show()
+        self._fullscreen_hidden = []
+        for widget in getattr(self, "_fullscreen_hidden_main", []):
+            widget.show()
+        self._fullscreen_hidden_main = []
+        self.video_controls.show()
+        self._controls_timer.stop()
+        if lay is not None:
+            lay.invalidate()
+            lay.activate()
+        self.updateGeometry()
+        self.video.updateGeometry()
+        if not self._embedded:
+            # после плавающего полноэкранного геометрия может остаться старой
+            self.video.setGeometry(
+                24, 0, max(100, self.width() - 48), self._normal_video_height()
+            )
+
+    def eventFilter(self, obj, event) -> bool:  # type: ignore[override]
+        if (
+            obj is self.slider_pos
+            and event.type() == QEvent.Type.MouseButtonPress
+            and event.button() == Qt.MouseButton.LeftButton
+        ):
+            # клик по любой точке полосы -> перемотка туда
+            sl = self.slider_pos
+            if sl.maximum() > sl.minimum():
+                frac = min(max(event.position().x() / max(1, sl.width()), 0.0), 1.0)
+                value = round(sl.minimum() + frac * (sl.maximum() - sl.minimum()))
+                sl.setValue(value)
+                self._seek_video(value)
+            return False  # слайдер сам продолжит drag с этой позиции
+        if obj is self.video and event.type() == QEvent.Type.MouseButtonDblClick:
+            self._toggle_fullscreen()
+            return True
+        if obj is self.video and event.type() == QEvent.Type.MouseMove:
+            self._show_controls_temp()
+        return super().eventFilter(obj, event)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._toggle_fullscreen()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def keyPressEvent(self, event) -> None:  # type: ignore[override]
+        self._show_controls_temp()
+        key = event.key()
+        if key == Qt.Key.Key_Escape and self.window().isFullScreen():
+            self._exit_fullscreen()
+            return
+        if self._video_active and self._player is not None:
+            if key == Qt.Key.Key_Space:
+                self._toggle_video_play()
+                return
+            if key == Qt.Key.Key_Left:
+                self._seek_by(-5000)
+                return
+            if key == Qt.Key.Key_Right:
+                self._seek_by(5000)
+                return
+            if key == Qt.Key.Key_Up:
+                self.slider_vol.setValue(self.slider_vol.value() + 5)
+                return
+            if key == Qt.Key.Key_Down:
+                self.slider_vol.setValue(self.slider_vol.value() - 5)
+                return
+            if key in (Qt.Key.Key_F, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self._toggle_fullscreen()
+                return
+            if key == Qt.Key.Key_M:
+                self._toggle_mute()
+                return
+        super().keyPressEvent(event)
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        was_video = self._video_active
+        self.stop_video()
+        if self.isFullScreen():
+            self.showNormal()
+        if was_video:
+            self.video_disabled.emit()
+        super().closeEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_pos = (
+                event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            )
+            event.accept()
+
+    def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
+        if self._drag_pos and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+            event.accept()
+
+
+class RadioStationsDialog(QDialog):
+    """Список бесплатных интернет-станций (radio-browser)."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._stations: list[dict] = []
+        self._station: Optional[dict] = None
+        self._worker: Optional[RadioStationsWorker] = None
+        self.setWindowTitle("Интернет-радио")
+        self.resize(520, 480)
+        lay = QVBoxLayout(self)
+        self.ed_filter = QLineEdit()
+        self.ed_filter.setPlaceholderText("Фильтр станций…")
+        self.ed_filter.textChanged.connect(self._apply_filter)
+        lay.addWidget(self.ed_filter)
+        self.list_stations = QListWidget()
+        self.list_stations.itemDoubleClicked.connect(self._choose)
+        lay.addWidget(self.list_stations, 1)
+        self.lbl_status = QLabel("Загружаю станции…")
+        self.lbl_status.setStyleSheet("color:#888;")
+        lay.addWidget(self.lbl_status)
+        btns = QHBoxLayout()
+        btns.addStretch()
+        self.btn_play = QPushButton("Включить")
+        self.btn_play.clicked.connect(self._choose)
+        self.btn_play.setEnabled(False)
+        cancel = QPushButton("Закрыть")
+        cancel.clicked.connect(self.reject)
+        btns.addWidget(cancel)
+        btns.addWidget(self.btn_play)
+        lay.addLayout(btns)
+        cached = self._load_cache()
+        if cached:
+            self._stations = cached
+            self.lbl_status.setText(f"Станций: {len(cached)} (из кэша)")
+            self._apply_filter()
+        else:
+            self._worker = RadioStationsWorker()
+            self._worker.finished.connect(self._on_loaded)
+            self._worker.start()
+
+    def _cache_settings(self):
+        from PyQt6.QtCore import QSettings
+
+        return QSettings("SubQ", "YouTubeMusicWidget")
+
+    def _load_cache(self) -> list[dict]:
+        import json
+
+        raw = self._cache_settings().value("radio_catalog_cache", "")
+        if not raw:
+            return []
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return []
+        if not isinstance(data, dict) or data.get("date") != today_key():
+            return []
+        stations = data.get("stations")
+        return stations if isinstance(stations, list) else []
+
+    def _save_cache(self, stations: list[dict]) -> None:
+        import json
+
+        self._cache_settings().setValue(
+            "radio_catalog_cache",
+            json.dumps({"date": today_key(), "stations": stations}, ensure_ascii=False),
+        )
+
+    def _on_loaded(self, result) -> None:
+        if isinstance(result, Exception):
+            self.lbl_status.setText(f"Не удалось загрузить станции: {result}")
+            return
+        self._stations = result
+        self._save_cache(self._stations)
+        self.lbl_status.setText(f"Станций: {len(self._stations)}")
+        self._apply_filter()
+
+    def _apply_filter(self) -> None:
+        text = self.ed_filter.text().strip().casefold()
+        self.list_stations.clear()
+        for station in self._stations:
+            haystack = (
+                f"{station['name']} {station['tags']} {station['country']}"
+            ).casefold()
+            if text and text not in haystack:
+                continue
+            details = " · ".join(
+                part
+                for part in (station.get("country", ""), station.get("tags", ""))
+                if part
+            )
+            label = station["name"] + (f"  ({details})" if details else "")
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, station)
+            self.list_stations.addItem(item)
+        self.btn_play.setEnabled(self.list_stations.count() > 0)
+
+    def _choose(self) -> None:
+        item = self.list_stations.currentItem()
+        if item is None:
+            return
+        self._station = item.data(Qt.ItemDataRole.UserRole)
+        self.accept()
+
+    def station(self) -> Optional[dict]:
+        return self._station
+
+
+class ResizeGrip(QWidget):
+    """Невидимая ручка на краю окна: тянется мышкой, как рамка обычного окна."""
+
+    def __init__(self, edges: str, parent) -> None:
+        super().__init__(parent)
+        self.edges = edges
+        self._start_pos = None
+        self._start_geo = None
+        cursors = {
+            "l": Qt.CursorShape.SizeHorCursor,
+            "r": Qt.CursorShape.SizeHorCursor,
+            "t": Qt.CursorShape.SizeVerCursor,
+            "b": Qt.CursorShape.SizeVerCursor,
+            "tl": Qt.CursorShape.SizeFDiagCursor,
+            "br": Qt.CursorShape.SizeFDiagCursor,
+            "tr": Qt.CursorShape.SizeBDiagCursor,
+            "bl": Qt.CursorShape.SizeBDiagCursor,
+        }
+        self.setCursor(cursors.get(edges, Qt.CursorShape.ArrowCursor))
+        self.setStyleSheet("background: transparent;")
+
+    def mousePressEvent(self, event) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._start_pos = event.globalPosition().toPoint()
+            self._start_geo = self.window().geometry()
+            event.accept()
+
+    def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
+        if self._start_pos is None or self._start_geo is None:
+            return
+        if not event.buttons() & Qt.MouseButton.LeftButton:
+            return
+        delta = event.globalPosition().toPoint() - self._start_pos
+        geo = self._start_geo
+        min_w = self.window().minimumWidth()
+        min_h = self.window().minimumHeight()
+        left, top = geo.left(), geo.top()
+        right, bottom = geo.right(), geo.bottom()
+        if "l" in self.edges:
+            left = min(left + delta.x(), right - min_w)
+        if "r" in self.edges:
+            right = max(right + delta.x(), left + min_w)
+        if "t" in self.edges:
+            top = min(top + delta.y(), bottom - min_h)
+        if "b" in self.edges:
+            bottom = max(bottom + delta.y(), top + min_h)
+        self.window().setGeometry(left, top, right - left + 1, bottom - top + 1)
+        event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]
+        self._start_pos = None
+        self._start_geo = None
+        super().mouseReleaseEvent(event)
+
+
+class MusicWidget(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.service = YTMusicService()
+        self.player = AudioPlayer()
+        self.current_song: Optional[Song] = None
+        self._drag_pos: Optional[QPoint] = None
+        self._search_worker: Optional[SearchWorker] = None
+        self._related_worker: Optional[RelatedWorker] = None
+        self._cover_loader: Optional[CoverLoader] = None
+        self._compact_anim: Optional[QPropertyAnimation] = None
+        self._download_worker: Optional[DownloadWorker] = None
+        self._current_file: Optional[str] = None
+        self._temp_dir = tempfile.mkdtemp(prefix="ytmusic_widget_")
+        self._tray: Optional[QSystemTrayIcon] = None
+        self._force_quit = False
+        self.settings = QSettings("SubQ", "YouTubeMusicWidget")
+        self._history: list[str] = normalize_str_list(
+            self.settings.value("search_history", [])
+        )
+        self._history_model = QStringListModel(self._history, self)
+        self._last_search_query = ""
+        self._back_stack: list[Song] = []
+        self._play_history: list[Song] = self._load_play_history()
+        self._liked_songs: list[Song] = self._load_liked_songs()
+        self._showing_liked = False
+        self._play_stats: dict = self._load_play_stats()
+        self._radio_seeds: list[RadioSeed] = self._load_radio_seeds()
+        self._radio_queue: list[Song] = []
+        self._radio_enabled = False
+        self._radio_waiting = False
+        self._was_playing = False
+        self._replay_mix: list[Song] = []
+        self._replay_mix_date: str = str(
+            self.settings.value("replay_mix_date", "") or ""
+        )
+        self._lyrics_screen: Optional[LyricsScreen] = None
+        self._lyrics_worker: Optional[LyricsWorker] = None
+        self._envelope_worker: Optional[EnvelopeWorker] = None
+        self._screen_cover_loader: Optional[CoverLoader] = None
+        self._video_enabled = (
+            str(self.settings.value("video_enabled", "false")).lower() == "true"
+        )
+        self._video_quality = str(
+            self.settings.value("video_quality", "auto") or "auto"
+        )
+        if self._video_quality not in VIDEO_QUALITY_LEVELS:
+            self._video_quality = "auto"
+        self._text_enabled = (
+            str(self.settings.value("show_text", "true")).lower() == "true"
+        )
+        self._video_active = False
+        self._video_worker: Optional[VideoDownloadWorker] = None
+        self._local_video_worker: Optional[VideoPrepareWorker] = None
+        self._video_pending_id: Optional[str] = None
+        self._audio_dir = str(Path(self._temp_dir) / "audio")
+        self._video_dir = str(Path(self._temp_dir) / "video")
+
+        self._build_ui()
+        self._apply_style()
+        self._build_tray()
+        self._check_dependencies()
+        self._show_history()
+
+        # радио: следим за окончанием трека
+        self._radio_timer = QTimer(self)
+        self._radio_timer.setInterval(1000)
+        self._radio_timer.timeout.connect(self._check_track_end)
+        self._radio_timer.start()
+
+    # ----- UI -----
+    def _build_ui(self) -> None:
+        self.setWindowTitle(APP_TITLE)
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint)
+        # WA_TranslucentBackground НЕ ставим: он ломает отрисовку QVideoWidget
+        self.resize(WINDOW_W, 920)
+        self.setMinimumSize(360, 200)
+
+        root = QWidget()
+        root.setObjectName("root")
+        self.setCentralWidget(root)
+
+        lay = QVBoxLayout(root)
+        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setSpacing(10)
+
+        # заголовок
+        head = QHBoxLayout()
+        self.lbl_title = QLabel("🎵 YouTube Music")
+        self.lbl_title.setStyleSheet("color:#fff; font-size:16px; font-weight:700;")
+        self.btn_settings = QPushButton("⚙")
+        self.btn_settings.setFixedSize(28, 28)
+        self.btn_settings.clicked.connect(self._show_settings)
+        self.btn_hide = QPushButton("─")
+        self.btn_hide.setFixedSize(28, 28)
+        self.btn_hide.setToolTip("Скрыть в трей — музыка продолжит играть")
+        self.btn_hide.clicked.connect(self._hide_to_tray)
+        self.btn_close = QPushButton("✕")
+        self.btn_close.setFixedSize(28, 28)
+        self.btn_close.clicked.connect(self.close)
+        for b in (self.btn_settings, self.btn_hide, self.btn_close):
+            b.setStyleSheet(
+                """
+                QPushButton { color:#ccc; background:rgba(255,255,255,0.08);
+                              border-radius:14px; font-size:14px; }
+                QPushButton:hover { background:rgba(255,255,255,0.18); color:#fff; }
+            """
+            )
+        head.addWidget(self.lbl_title)
+        head.addStretch()
+        head.addWidget(self.btn_settings)
+        head.addWidget(self.btn_hide)
+        head.addWidget(self.btn_close)
+        lay.addLayout(head)
+
+        # поиск
+        search_lay = QHBoxLayout()
+        self.ed_search = QLineEdit()
+        self.ed_search.setPlaceholderText("Поиск песен, артистов…")
+        self.ed_search.returnPressed.connect(self._do_search)
+        self.ed_search.installEventFilter(self)
+        self._completer = QCompleter(self._history_model, self)
+        self._completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self._completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        self.ed_search.setCompleter(self._completer)
+        self.btn_search = QPushButton("Искать")
+        self.btn_search.clicked.connect(self._do_search)
+        self.btn_search.setFixedWidth(90)
+        self.btn_history = QPushButton("🕘")
+        self.btn_history.setFixedWidth(34)
+        self.btn_history.setToolTip("История прослушиваний")
+        self.btn_history.clicked.connect(self._show_history)
+        self.btn_liked = QPushButton("❤")
+        self.btn_liked.setFixedWidth(34)
+        self.btn_liked.setToolTip("Понравившиеся треки")
+        self.btn_liked.clicked.connect(self._show_liked)
+        self.btn_replay = QPushButton("↺")
+        self.btn_replay.setFixedWidth(34)
+        self.btn_replay.setToolTip("Replay Mix: треки, которые вы слушаете чаще всего")
+        self.btn_replay.clicked.connect(self._play_replay_mix)
+        self.btn_radio_builder = QPushButton("📻+")
+        self.btn_radio_builder.setFixedWidth(44)
+        self.btn_radio_builder.setToolTip("Радио-конструктор: артисты, треки, жанры")
+        self.btn_radio_builder.clicked.connect(self._open_radio_builder)
+        self.btn_local = QPushButton("📂")
+        self.btn_local.setFixedWidth(34)
+        self.btn_local.setToolTip("Открыть папку с музыкой")
+        self.btn_local.clicked.connect(self._open_local_folder)
+        self.btn_stations = QPushButton("📡")
+        self.btn_stations.setFixedWidth(34)
+        self.btn_stations.setToolTip("Интернет-радио (бесплатные станции)")
+        self.btn_stations.clicked.connect(self._open_radio_stations)
+        self.cmb_source = QComboBox()
+        self.cmb_source.addItem("YouTube", "youtube")
+        self.cmb_source.addItem("SoundCloud", "soundcloud")
+        self.cmb_source.setFixedWidth(96)
+        self.cmb_source.setStyleSheet(
+            """
+            QComboBox { color:#fff; background:rgba(255,255,255,0.10);
+                        border:1px solid rgba(255,255,255,0.18); border-radius:10px;
+                        padding:4px 8px; font-size:12px; }
+            QComboBox QAbstractItemView { color:#fff; background:#1a1a1e;
+                        selection-background-color:#ff2d55; }
+        """
+        )
+        self.ed_search.setStyleSheet(
+            """
+            QLineEdit { color:#fff; background:rgba(255,255,255,0.10);
+                        border:1px solid rgba(255,255,255,0.18); border-radius:10px;
+                        padding:6px 10px; font-size:13px; }
+            QLineEdit:focus { border-color:#ff0; }
+        """
+        )
+        search_lay.addWidget(self.ed_search)
+        search_lay.addWidget(self.btn_search)
+        lay.addLayout(search_lay)
+
+        tools_lay = QHBoxLayout()
+        tools_lay.setSpacing(6)
+        tools_lay.addWidget(self.cmb_source)
+        tools_lay.addWidget(self.btn_history)
+        tools_lay.addWidget(self.btn_liked)
+        tools_lay.addWidget(self.btn_replay)
+        tools_lay.addWidget(self.btn_radio_builder)
+        tools_lay.addWidget(self.btn_local)
+        tools_lay.addWidget(self.btn_stations)
+        tools_lay.addStretch()
+        lay.addLayout(tools_lay)
+
+        # постоянная панель видео/текста - без отдельного окна
+        self._lyrics_screen = LyricsScreen(self.player.position_ms, self)
+        self._lyrics_screen.video_requested.connect(self._request_video)
+        self._lyrics_screen.video_disabled.connect(self._disable_video)
+        self._lyrics_screen.video_finished.connect(self._on_video_finished)
+        self._lyrics_screen.video_failed.connect(self._on_video_failed)
+        self._lyrics_screen.local_video_requested.connect(self._prepare_local_video)
+        self._lyrics_screen.quality_changed.connect(self._on_quality_changed)
+        self._lyrics_screen.text_toggled.connect(self._on_text_toggled)
+        self._lyrics_screen.cmb_quality.blockSignals(True)
+        index = self._lyrics_screen.cmb_quality.findText(self._video_quality)
+        self._lyrics_screen.cmb_quality.setCurrentIndex(max(0, index))
+        self._lyrics_screen.cmb_quality.blockSignals(False)
+        self._lyrics_screen.set_text_enabled(self._text_enabled)
+        lay.addWidget(self._lyrics_screen, 3)
+
+        # результаты поиска
+        self.lbl_results = QLabel("Результаты поиска")
+        self.lbl_results.setStyleSheet(
+            "color:#aaa; font-size:11px; font-weight:600; letter-spacing:1px;"
+        )
+        lay.addWidget(self.lbl_results)
+
+        self.list_results = SongListWidget()
+        self.list_results.song_clicked.connect(self._play_song)
+        self.list_results.setMaximumHeight(160)
+        lay.addWidget(self.list_results)
+
+        # === сейчас играет ===
+        self.frame_now = QFrame()
+        self.frame_now.setObjectName("now")
+        now_lay = QHBoxLayout(self.frame_now)
+        now_lay.setContentsMargins(12, 10, 12, 10)
+        now_lay.setSpacing(12)
+
+        self.lbl_cover = QLabel()
+        self.lbl_cover.setFixedSize(COVER_SIZE, COVER_SIZE)
+        self.lbl_cover.setStyleSheet("border-radius:8px; background:#222;")
+        self.lbl_cover.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.lbl_cover.mousePressEvent = lambda e: self._open_current_in_browser()
+        now_lay.addWidget(self.lbl_cover)
+
+        info_lay = QVBoxLayout()
+        info_lay.setSpacing(2)
+        self.lbl_now_title = QLabel("—")
+        self.lbl_now_title.setStyleSheet("color:#fff; font-weight:700; font-size:14px;")
+        self.lbl_now_title.setWordWrap(True)
+        self.lbl_now_artists = QLabel("—")
+        self.lbl_now_artists.setStyleSheet("color:#aaa; font-size:12px;")
+        self.lbl_now_album = QLabel("")
+        self.lbl_now_album.setStyleSheet("color:#888; font-size:11px;")
+        info_lay.addWidget(self.lbl_now_title)
+        info_lay.addWidget(self.lbl_now_artists)
+        info_lay.addWidget(self.lbl_now_album)
+        info_lay.addStretch()
+        now_lay.addLayout(info_lay, 1)
+
+        # управления
+        ctrl_lay = QHBoxLayout()
+        ctrl_lay.setSpacing(10)
+        self.btn_prev = QPushButton("⏮")
+        self.btn_play = QPushButton("▶")
+        self.btn_next = QPushButton("⏭")
+        self.btn_like = QPushButton("♡")
+        for b in (self.btn_prev, self.btn_play, self.btn_next, self.btn_like):
+            b.setFixedSize(34, 34)
+            b.setStyleSheet(
+                """
+                QPushButton { color:#fff; font-size:16px; border-radius:17px;
+                              background:rgba(255,255,255,0.10); }
+                QPushButton:hover { background:rgba(255,255,255,0.25); }
+            """
+            )
+        self.btn_prev.clicked.connect(self._prev)
+        self.btn_play.clicked.connect(self._toggle_play)
+        self.btn_next.clicked.connect(self._next)
+        self.btn_like.clicked.connect(self._toggle_like)
+        self.btn_radio = QPushButton("📻")
+        self.btn_radio.setCheckable(True)
+        self.btn_radio.setFixedSize(34, 34)
+        self.btn_radio.setToolTip("Радио: после трека автоматически играть похожий")
+        self.btn_radio.setStyleSheet(
+            """
+            QPushButton { color:#fff; font-size:16px; border-radius:17px;
+                          background:rgba(255,255,255,0.10); }
+            QPushButton:hover { background:rgba(255,255,255,0.25); }
+            QPushButton:checked { background:#ff2d55; }
+        """
+        )
+        self.btn_radio.toggled.connect(self._toggle_radio)
+        self.btn_lyrics = QPushButton("🎤")
+        self.btn_lyrics.setFixedSize(34, 34)
+        self.btn_lyrics.setToolTip("Экран с обложкой и текстом песни")
+        self.btn_lyrics.setStyleSheet(
+            """
+            QPushButton { color:#fff; font-size:16px; border-radius:17px;
+                          background:rgba(255,255,255,0.10); }
+            QPushButton:hover { background:rgba(255,255,255,0.25); }
+        """
+        )
+        self.btn_lyrics.clicked.connect(self._open_lyrics_screen)
+        self.btn_video_main = QPushButton("🎬")
+        self.btn_video_main.setFixedSize(34, 34)
+        self.btn_video_main.setToolTip("Открыть видео текущего трека")
+        self.btn_video_main.setStyleSheet(
+            """
+            QPushButton { color:#fff; font-size:16px; border-radius:17px;
+                          background:rgba(255,255,255,0.10); }
+            QPushButton:hover { background:rgba(255,255,255,0.25); }
+        """
+        )
+        self.btn_video_main.clicked.connect(self._open_video_from_main)
+        ctrl_lay.addWidget(self.btn_prev)
+        ctrl_lay.addWidget(self.btn_play)
+        ctrl_lay.addWidget(self.btn_next)
+        ctrl_lay.addWidget(self.btn_radio)
+        ctrl_lay.addWidget(self.btn_lyrics)
+        ctrl_lay.addWidget(self.btn_video_main)
+        ctrl_lay.addStretch()
+        ctrl_lay.addWidget(self.btn_like)
+        now_lay.addLayout(ctrl_lay)
+
+        self.lbl_status = QLabel("")
+        self.lbl_status.setStyleSheet("color:#ff0; font-size:11px;")
+        now_lay.addWidget(self.lbl_status, 0, Qt.AlignmentFlag.AlignBottom)
+
+        lay.addWidget(self.frame_now)
+
+        # === похожие треки ===
+        self.lbl_similar = QLabel("Похожие треки")
+        self.lbl_similar.setStyleSheet(
+            "color:#aaa; font-size:11px; font-weight:600; letter-spacing:1px;"
+        )
+        lay.addWidget(self.lbl_similar)
+
+        self.list_similar = SongListWidget()
+        self.list_similar.song_clicked.connect(self._play_song)
+        self.list_similar.setMaximumHeight(120)
+        lay.addWidget(self.list_similar)
+
+        # компактный режим
+        self.btn_compact = QPushButton("▲ компакт")
+        self.btn_compact.setFixedHeight(24)
+        self.btn_compact.setStyleSheet(
+            """
+            QPushButton { color:#888; font-size:11px; background:transparent; border: none; }
+            QPushButton:hover { color:#fff; }
+        """
+        )
+        self.btn_compact.clicked.connect(self._toggle_compact)
+        lay.addWidget(self.btn_compact)
+
+        self._compact = False
+        self._full_height = 700
+        self._compact_height = 200
+
+        # невидимые ручки по краям: окно растягивается мышкой, как в MPC
+        self._grips: list[ResizeGrip] = []
+        for edges in ("l", "r", "t", "b", "tl", "tr", "bl", "br"):
+            grip = ResizeGrip(edges, self)
+            grip.show()
+            grip.raise_()
+            self._grips.append(grip)
+        self._position_grips()
+
+    def _position_grips(self) -> None:
+        thickness = 6
+        corner = 12
+        w, h = self.width(), self.height()
+        boxes = {
+            "l": (0, corner, thickness, max(1, h - 2 * corner)),
+            "r": (w - thickness, corner, thickness, max(1, h - 2 * corner)),
+            "t": (corner, 0, max(1, w - 2 * corner), thickness),
+            "b": (corner, h - thickness, max(1, w - 2 * corner), thickness),
+            "tl": (0, 0, corner, corner),
+            "tr": (w - corner, 0, corner, corner),
+            "bl": (0, h - corner, corner, corner),
+            "br": (w - corner, h - corner, corner, corner),
+        }
+        for grip in getattr(self, "_grips", []):
+            grip.setGeometry(*boxes[grip.edges])
+            grip.raise_()
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        self._position_grips()
+
+    def _apply_style(self) -> None:
+        self.setStyleSheet(
+            """
+            QMainWindow { background:#0f0f11; }
+            #root { background: qlineargradient(x1:0,y1:0,x2:1,y2:1,
+                        stop:0 #0f0f11, stop:1 #1a1a1e);
+                    border-radius: 16px; border: 1px solid rgba(255,255,255,0.08); }
+            #now { background: rgba(255,255,255,0.06); border-radius: 12px;
+                   border: 1px solid rgba(255,255,255,0.08); }
+        """
+        )
+
+    # ----- трей и показ окна -----
+    def _make_icon(self) -> QIcon:
+        pm = QPixmap(64, 64)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setBrush(QColor("#ff2d55"))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(2, 2, 60, 60)
+        p.setPen(QColor("#ffffff"))
+        f = p.font()
+        f.setPointSize(30)
+        f.setBold(True)
+        p.setFont(f)
+        p.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, "♪")
+        p.end()
+        return QIcon(pm)
+
+    def _build_tray(self) -> None:
+        self.setWindowIcon(self._make_icon())
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        app = QApplication.instance()
+        if app is not None:
+            app.setQuitOnLastWindowClosed(False)
+        tray = QSystemTrayIcon(self._make_icon(), self)
+        tray.setToolTip(APP_TITLE)
+        menu = QMenu()
+        act_toggle = menu.addAction("Скрыть / показать")
+        act_toggle.triggered.connect(self._toggle_visibility)
+        act_play = menu.addAction("Играть / пауза")
+        act_play.triggered.connect(self._toggle_play)
+        act_next = menu.addAction("Следующий трек")
+        act_next.triggered.connect(self._next)
+        menu.addSeparator()
+        act_quit = menu.addAction("Выход")
+        act_quit.triggered.connect(self._quit_app)
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self._tray = tray
+        self._tray_hint_shown = False
+
+    def _on_tray_activated(self, reason) -> None:
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            self._toggle_visibility()
+
+    def _toggle_visibility(self) -> None:
+        if self.isVisible() and not self.isMinimized():
+            self.hide()
+        else:
+            self.show_and_raise()
+
+    def _hide_to_tray(self) -> None:
+        """Скрывает окно, не останавливая музыку."""
+        if self._tray is None:
+            # без трея прятать некуда — сворачиваем в панель задач
+            self.showMinimized()
+            return
+        self.hide()
+        if not getattr(self, "_tray_hint_shown", False):
+            self._tray.showMessage(
+                APP_TITLE,
+                "Окно скрыто, музыка играет. Иконка ♪ в трее вернёт виджет.",
+            )
+            self._tray_hint_shown = True
+
+    def show_and_raise(self) -> None:
+        self._place_on_screen()
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _place_on_screen(self) -> None:
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        # если окно уже целиком на экране — не двигаем
+        if avail.contains(self.frameGeometry()):
+            return
+        x = avail.right() - self.width() - 24
+        y = avail.bottom() - self.height() - 24
+        self.move(max(avail.left(), x), max(avail.top(), y))
+
+    def _quit_app(self) -> None:
+        self._force_quit = True
+        self.close()
+        QApplication.quit()
+
+    # ----- зависимости / проверка -----
+    def _check_dependencies(self) -> None:
+        missing = []
+        if not _HAS_YTMUSIC:
+            missing.append("ytmusicapi")
+        if not _HAS_YTDLP:
+            missing.append("yt-dlp")
+        if not _HAS_PYGAME:
+            missing.append("pygame")
+        if missing:
+            self.lbl_status.setText(
+                "Установите: pip install " + " ".join(missing) + "  (аудио ограничено)"
+            )
+            self.lbl_status.setStyleSheet("color:#f66; font-size:11px;")
+            QMessageBox.information(
+                self,
+                "Зависимости",
+                "Для полной работы установите:\n  uv add " + " ".join(missing) + "\n\n"
+                "Без ytmusicapi поиск и похожие треки недоступны.\n"
+                "Без yt-dlp/pygame аудиопоток не Plays (откроется в браузере).",
+            )
+        elif _HAS_YTMUSIC and not self.service.available():
+            # ytmusicapi установлен, но не инициализировался (например, в .exe
+            # не попали файлы переводов locales/*/LC_MESSAGES/base.mo)
+            self.lbl_status.setText(
+                "ytmusicapi не инициализировался: " + (self.service.init_error or "?")
+            )
+            self.lbl_status.setStyleSheet("color:#f66; font-size:11px;")
+        elif not _find_ffmpeg():
+            self.lbl_status.setText("ffmpeg не найден — звук откроется в браузере")
+            self.lbl_status.setStyleSheet("color:#f66; font-size:11px;")
+
+    # ----- история прослушивания -----
+    # ----- история прослушиваний / статистика -----
+    def _load_play_history(self) -> list[Song]:
+        raw = self.settings.value("play_history", "")
+        if not raw:
+            return []
+        try:
+            items = json.loads(raw)
+        except (TypeError, ValueError):
+            return []
+        history: list[Song] = []
+        for item in items if isinstance(items, list) else []:
+            if isinstance(item, dict):
+                song = Song.from_dict(item)
+                if song.video_id:
+                    history.append(song)
+        return history[:PLAY_HISTORY_LIMIT]
+
+    def _save_play_history(self) -> None:
+        self.settings.setValue(
+            "play_history",
+            json.dumps([s.to_dict() for s in self._play_history], ensure_ascii=False),
+        )
+
+    def _load_liked_songs(self) -> list[Song]:
+        raw = self.settings.value("liked_songs", "")
+        if not raw:
+            return []
+        try:
+            items = json.loads(raw)
+        except (TypeError, ValueError):
+            return []
+        liked: list[Song] = []
+        for item in items if isinstance(items, list) else []:
+            if isinstance(item, dict):
+                song = Song.from_dict(item)
+                if song.video_id:
+                    song.liked = True
+                    liked.append(song)
+        return liked
+
+    def _save_liked_songs(self) -> None:
+        self.settings.setValue(
+            "liked_songs",
+            json.dumps([s.to_dict() for s in self._liked_songs], ensure_ascii=False),
+        )
+
+    def _liked_ids(self) -> set[str]:
+        return {s.video_id for s in self._liked_songs}
+
+    def _load_play_stats(self) -> dict:
+        raw = self.settings.value("play_stats", "")
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _save_play_stats(self) -> None:
+        self.settings.setValue(
+            "play_stats", json.dumps(self._play_stats, ensure_ascii=False)
+        )
+
+    def _load_radio_seeds(self) -> list[RadioSeed]:
+        raw = self.settings.value("radio_seeds", "")
+        if not raw:
+            return []
+        try:
+            items = json.loads(raw)
+        except (TypeError, ValueError):
+            return []
+        seeds: list[RadioSeed] = []
+        for item in items if isinstance(items, list) else []:
+            if isinstance(item, dict):
+                seed = RadioSeed.from_dict(item)
+                if seed.seed_id and seed.kind:
+                    seeds.append(seed)
+        return seeds
+
+    def _save_radio_seeds(self) -> None:
+        self.settings.setValue(
+            "radio_seeds",
+            json.dumps([s.to_dict() for s in self._radio_seeds], ensure_ascii=False),
+        )
+
+    def _remember_played(self, song: Song) -> None:
+        self._play_history = push_played(self._play_history, song)
+        self._save_play_history()
+        now_iso = __import__("datetime").datetime.now().isoformat(timespec="seconds")
+        self._play_stats = update_play_stats(self._play_stats, song, now_iso)
+        self._save_play_stats()
+        # invalidate today's replay mix cache so it rebuilds with new stats
+        self._replay_mix = []
+        self._replay_mix_date = ""
+
+    def _show_liked(self) -> None:
+        self._showing_liked = True
+        self.lbl_results.setText("Понравившиеся")
+        self.list_results.clear()
+        if not self._liked_songs:
+            self.lbl_status.setText("Пока пусто - жми ♡ у трека")
+            return
+        self.lbl_status.setText("")
+        for song in self._liked_songs:
+            self.list_results.add_song(song)
+
+    def _show_history(self) -> None:
+        self._showing_liked = False
+        self.lbl_results.setText("Недавно играли")
+        self.list_results.clear()
+        if not self._play_history:
+            self.lbl_status.setText("История пуста")
+            return
+        self.lbl_status.setText("")
+        for song in self._play_history:
+            self.list_results.add_song(song)
+
+    def _remember_search(self, query: str) -> None:
+        self._history = remember_query(self._history, query)
+        self.settings.setValue("search_history", self._history)
+        self._history_model.setStringList(self._history)
+
+    def eventFilter(self, obj, event) -> bool:  # type: ignore[override]
+        # показываем историю поиска по клику в пустое поле
+        if (
+            obj is self.ed_search
+            and event.type() == QEvent.Type.FocusIn
+            and not self.ed_search.text()
+            and self._history
+        ):
+            QTimer.singleShot(0, self._completer.complete)
+        return super().eventFilter(obj, event)
+
+    def _do_search(self) -> None:
+        q = self.ed_search.text().strip()
+        if not q:
+            return
+        self._last_search_query = q
+        source = self.cmb_source.currentData()
+        if source == "soundcloud":
+            self._remember_search(q)
+            self._showing_liked = False
+            self.lbl_results.setText("Результаты поиска SoundCloud")
+            self.list_results.clear()
+            self.lbl_status.setText("Ищу на SoundCloud…")
+            self._soundcloud_worker = SoundCloudSearchWorker(q)
+            self._soundcloud_worker.finished.connect(self._on_search_done)
+            self._soundcloud_worker.start()
+            return
+        if not self.service.available():
+            QMessageBox.warning(
+                self, "ytmusicapi", "Установите ytmusicapi: uv add ytmusicapi"
+            )
+            return
+        self._remember_search(q)
+        self._showing_liked = False
+        self.lbl_results.setText("Результаты поиска")
+        self.list_results.clear()
+        self.lbl_status.setText("Ищу…")
+        self._search_worker = SearchWorker(self.service, q)
+        self._search_worker.finished.connect(self._on_search_done)
+        self._search_worker.start()
+
+    def _on_search_done(self, result) -> None:
+        query, payload = result
+        if query != self._last_search_query:
+            return  # ответ на старый запрос
+        self.lbl_status.setText("")
+        if isinstance(payload, Exception):
+            QMessageBox.critical(self, "Ошибка поиска", str(payload))
+            return
+        self.list_results.clear()
+        for s in payload:
+            self.list_results.add_song(s)
+
+    def _play_song(self, song: Song, _push_back: bool = True) -> None:
+        log_video(f"play_song id={song.video_id} title={song.title}")
+        if (
+            _push_back
+            and self.current_song
+            and self.current_song.video_id != song.video_id
+        ):
+            self._back_stack = [self.current_song, *self._back_stack][:50]
+        song.liked = song.video_id in self._liked_ids()
+        self.current_song = song
+        # видео включено, но окно видео/текста скрыто - открываем его
+        if (
+            self._video_enabled
+            and song.source == "youtube"
+            and (self._lyrics_screen is None or not self._lyrics_screen.isVisible())
+        ):
+            self._open_lyrics_screen()
+        self._current_file = None
+        if self._video_active and self._lyrics_screen is not None:
+            self._lyrics_screen.stop_video()
+            self._video_active = False
+        self._remember_played(song)
+        self.lbl_now_title.setText(song.title)
+        self.lbl_now_artists.setText(song.artists or "—")
+        self.lbl_now_album.setText(song.album or "")
+        self.btn_like.setText("♥" if song.liked else "♡")
+        self.btn_play.setText("⏸")
+
+        self.lbl_status.setText("Загружаю трек…")
+        # обложка
+        self._cover_loader = CoverLoader(song, COVER_SIZE, self.service)
+        self._cover_loader.finished.connect(self._on_cover_loaded)
+        self._cover_loader.start()
+
+        # скачиваем и конвертируем аудио в фоне
+        self._start_download(song)
+
+        # похожие треки (есть только у YouTube Music).
+        # Очистку откладываем: клик может прийти из строки этого же списка.
+        if song.source == "youtube":
+            video_id = song.video_id
+            QTimer.singleShot(0, lambda: self._load_related(video_id))
+        else:
+            QTimer.singleShot(0, self.list_similar.clear)
+
+        if self._lyrics_screen is not None and self._lyrics_screen.isVisible():
+            self._lyrics_screen.show_song(song)
+            self._lyrics_screen.clear_envelope()
+            self._load_screen_cover(song)
+            self._load_lyrics(song.video_id if song.source == "youtube" else "")
+
+    def _start_download(self, song: Song) -> None:
+        if self._should_play_video(song):
+            self._start_video_download(song)
+            return
+        self._start_audio(song)
+
+    def _start_audio(self, song: Song) -> None:
+        if song.source == "radio" and song.source_url:
+            if self.player.play_stream(song.source_url):
+                self._current_file = song.source_url
+                self.btn_play.setText("⏸")
+                self.lbl_status.setText("Радио играет ✅")
+            else:
+                self.lbl_status.setText("Не удалось включить радио")
+            return
+        if not self.player.available():
+            self.lbl_status.setText("pygame не установлен — откройте в браузере")
+            return
+        self._download_worker = DownloadWorker(song, self._audio_dir)
+        self._download_worker.finished.connect(self._on_download_done)
+        self._download_worker.start()
+
+    def _on_download_done(self, result) -> None:
+        video_id, path, error = result
+        # пользователь мог успеть переключить трек
+        if not self.current_song or self.current_song.video_id != video_id:
+            return
+        if error or not path:
+            self.lbl_status.setText("Не удалось загрузить — откройте в браузере")
+            self.btn_play.setText("▶")
+            return
+        self._current_file = path
+        if self._video_active:
+            # видео уже играет - не запускаем второй поток
+            log_video("audio ready but video active - skip audio")
+            return
+        if self.player.play_file(path):
+            self.btn_play.setText("⏸")
+            self.lbl_status.setText("Играет ✅")
+        else:
+            self.lbl_status.setText("Ошибка воспроизведения")
+            self.btn_play.setText("▶")
+        if (
+            self._lyrics_screen is not None
+            and self._lyrics_screen.isVisible()
+            and self.current_song
+        ):
+            self._start_envelope(self.current_song.video_id, path)
+
+    def _on_cover_loaded(self, result) -> None:
+        video_id, image = result
+        # старая загрузка не должна перетирать обложку нового трека
+        if not self.current_song or self.current_song.video_id != video_id:
+            return
+        pixmap = QPixmap.fromImage(image) if image is not None else None
+        if pixmap is not None and not pixmap.isNull():
+            self.lbl_cover.setPixmap(pixmap)
+            self.lbl_cover.setText("")
+        else:
+            self.lbl_cover.setText("🎵")
+            self.lbl_cover.setStyleSheet(
+                "border-radius:8px; background:#222; color:#666; font-size:24px;"
+            )
+            self.lbl_cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+    def _load_related(self, video_id: str) -> None:
+        self.list_similar.clear()
+        self.lbl_status.setText("Подбираю похожие…")
+        self._related_worker = RelatedWorker(self.service, video_id)
+        self._related_worker.finished.connect(self._on_related_done)
+        self._related_worker.start()
+
+    def _on_related_done(self, result) -> None:
+        video_id, payload = result
+        if not self.current_song or self.current_song.video_id != video_id:
+            return  # ответ по старому треку
+        if isinstance(payload, Exception):
+            self._radio_waiting = False
+            self.lbl_status.setText("Похожие недоступны")
+            return
+        self.list_similar.clear()
+        for s in payload:
+            self.list_similar.add_song(s)
+        if self.lbl_status.text() == "Подбираю похожие…":
+            self.lbl_status.setText("Готово")
+        # радио ждало похожие для текущего трека
+        if self._radio_enabled and self._radio_waiting:
+            self._radio_waiting = False
+            self._play_next_radio(refetch=False)
+
+    def _toggle_play(self) -> None:
+        if not self.current_song:
+            return
+        if self._video_active and self._lyrics_screen is not None:
+            playing = self._lyrics_screen.toggle_video_pause()
+            self.btn_play.setText("⏸" if playing else "▶")
+            return
+        if self.current_song.source == "radio" and self.current_song.source_url:
+            if self.player.is_playing:
+                self.player.stop()
+                self.btn_play.setText("▶")
+                self.lbl_status.setText("Радио на паузе")
+            else:
+                self._start_download(self.current_song)
+            return
+        if self.player.is_playing:
+            self.player.toggle_pause()
+            self.btn_play.setText("▶")
+            return
+        if self.player.paused:
+            self.player.toggle_pause()
+            self.btn_play.setText("⏸")
+            return
+        if self.current_song.source == "radio" and self.current_song.source_url:
+            # радио после остановки включаем заново
+            self._start_download(self.current_song)
+            return
+        # есть уже загруженный файл — играем его
+        if (
+            self._current_file
+            and Path(self._current_file).exists()
+            and self.player.play_file(self._current_file)
+        ):
+            self.btn_play.setText("⏸")
+            self.lbl_status.setText("Играет ✅")
+            return
+        # иначе качаем трек заново
+        self.lbl_status.setText("Загружаю трек…")
+        self.btn_play.setText("⏸")
+        self._start_download(self.current_song)
+
+    def _prev(self) -> None:
+        while self._back_stack:
+            song = self._back_stack.pop()
+            if not self.current_song or song.video_id != self.current_song.video_id:
+                self._play_song(song, _push_back=False)
+                return
+        self.lbl_status.setText("Предыдущего трека нет")
+
+    def _take_next_similar(self) -> Optional[Song]:
+        while self.list_similar.count():
+            item = self.list_similar.item(0)
+            row = self.list_similar.itemWidget(item)
+            self.list_similar.takeItem(0)
+            song = getattr(row, "song", None)
+            if not isinstance(song, Song):
+                continue
+            # не перезапускаем текущий трек
+            if self.current_song and song.video_id == self.current_song.video_id:
+                continue
+            return song
+        return None
+
+    def _next(self) -> None:
+        # сначала очередь радио/микса, потом похожие
+        song = self._take_next_from_radio_queue() or self._take_next_similar()
+        if song:
+            self._play_song(song)
+            # подгружаем ещё, если очередь почти пуста
+            if self._radio_enabled and len(self._radio_queue) < 5:
+                self._refill_radio_queue_async()
+        else:
+            if self._radio_enabled and self.current_song:
+                self._radio_waiting = True
+                self._refill_radio_queue_async()
+            else:
+                self.lbl_status.setText("Нет следующего трека")
+
+    # ----- радио -----
+    def _toggle_radio(self, checked: bool) -> None:
+        self._radio_enabled = checked
+        if checked:
+            self.lbl_status.setText("Радио включено")
+            # если есть сохранённые затравки — строим из них; иначе из текущего трека
+            if self._radio_seeds and not self._radio_queue:
+                self._start_radio_from_seeds(list(self._radio_seeds))
+            elif (
+                self.current_song
+                and self.list_similar.count() == 0
+                and not self._radio_queue
+            ):
+                self._radio_waiting = True
+                self._load_related(self.current_song.video_id)
+        else:
+            self._radio_waiting = False
+            self.lbl_status.setText("Радио выключено")
+
+    def _refill_radio_queue_async(self) -> None:
+        if not self._radio_enabled:
+            return
+        if (
+            getattr(self, "_radio_refill_worker", None)
+            and self._radio_refill_worker.isRunning()
+        ):
+            return
+        exclude = {s.video_id for s in self._radio_queue}
+        if self.current_song:
+            exclude.add(self.current_song.video_id)
+        seeds = list(self._radio_seeds)
+        if not seeds and self.current_song:
+            seeds = [
+                RadioSeed(
+                    kind="song",
+                    seed_id=self.current_song.video_id,
+                    title=self.current_song.title,
+                    subtitle=self.current_song.artists,
+                )
+            ]
+        if not seeds:
+            return
+        self._radio_refill_worker = RadioBuildWorker(
+            self.service, seeds, limit=40, exclude_ids=exclude
+        )
+        self._radio_refill_worker.finished.connect(self._on_radio_refilled)
+        self._radio_refill_worker.start()
+
+    def _on_radio_refilled(self, result) -> None:
+        if isinstance(result, Exception):
+            self._radio_waiting = False
+            return
+        songs = [s for s in result if isinstance(s, Song) and s.video_id]
+        existing = {s.video_id for s in self._radio_queue}
+        if self.current_song:
+            existing.add(self.current_song.video_id)
+        for song in songs:
+            if song.video_id not in existing:
+                self._radio_queue.append(song)
+                existing.add(song.video_id)
+        if self._radio_waiting and not self._video_active:
+            self._radio_waiting = False
+            self._play_next_radio(refetch=False)
+
+    def _check_track_end(self) -> None:
+        if self._video_active:
+            self._was_playing = False
+            return
+        playing = self.player.is_playing
+        if self._was_playing and not playing and not self.player.paused:
+            is_radio = bool(self.current_song and self.current_song.source == "radio")
+            if is_radio:
+                # поток радио оборвался (станция умерла/сеть)
+                self.btn_play.setText("▶")
+                self.lbl_status.setText("Радио остановилось")
+            elif self._radio_enabled:
+                self._play_next_radio()
+        self._was_playing = playing
+
+    def _play_next_radio(self, refetch: bool = True) -> None:
+        song = self._take_next_from_radio_queue() or self._take_next_similar()
+        if song:
+            self._play_song(song)
+            if self._radio_enabled and len(self._radio_queue) < 5:
+                self._refill_radio_queue_async()
+            return
+        if refetch and self.current_song:
+            self._radio_waiting = True
+            self._refill_radio_queue_async()
+        elif not refetch:
+            self.lbl_status.setText("Радио: похожие треки не найдены")
+
+    def _toggle_like(self) -> None:
+        if not self.current_song:
+            return
+        self.current_song.liked = not self.current_song.liked
+        self._liked_songs = set_liked_in_list(
+            self._liked_songs, self.current_song, self.current_song.liked
+        )
+        self._save_liked_songs()
+        self.btn_like.setText("♥" if self.current_song.liked else "♡")
+        self.lbl_status.setText("В понравившихся ❤" if self.current_song.liked else "")
+        if getattr(self, "_showing_liked", False):
+            self._show_liked()
+
+    # ----- локальные файлы и радио -----
+    def _open_local_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Папка с музыкой")
+        if not folder:
+            return
+        files = scan_audio_files(folder)
+        self._showing_liked = False
+        self.lbl_results.setText(f"Локальные файлы: {len(files)}")
+        self.list_results.clear()
+        if not files:
+            self.lbl_status.setText("В папке нет аудиофайлов")
+            return
+        self.lbl_status.setText("")
+        for file_path in files:
+            self.list_results.add_song(
+                Song(
+                    video_id=f"local:{file_path}",
+                    title=file_path.stem,
+                    artists=file_path.parent.name or "Локально",
+                    source="local",
+                    source_url=str(file_path),
+                )
+            )
+
+    def _open_radio_stations(self) -> None:
+        dlg = RadioStationsDialog(self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        station = dlg.station()
+        if not station:
+            return
+        song = Song(
+            video_id=f"radio:{station['name']}",
+            title=station["name"],
+            artists=station.get("country") or "Интернет-радио",
+            thumbnail=station.get("favicon") or None,
+            source="radio",
+            source_url=station["url"],
+        )
+        self._play_song(song)
+
+    def _open_video_from_main(self) -> None:
+        self._open_lyrics_screen()
+        screen = self._lyrics_screen
+        if screen is None:
+            return
+        if not screen.btn_video.isChecked():
+            screen.btn_video.setChecked(True)
+        else:
+            screen.raise_()
+
+    # ----- видео 1080p -----
+    def _should_play_video(self, song: Song) -> bool:
+        return (
+            self._video_enabled
+            and song.source == "youtube"
+            and self._lyrics_screen is not None
+            and self._lyrics_screen.isVisible()
+        )
+
+    def _start_video_download(self, song: Song) -> None:
+        if not self._video_enabled:
+            return
+        # не запускаем второй параллельный download того же трека
+        if (
+            self._video_worker is not None
+            and self._video_worker.isRunning()
+            and self._video_pending_id == song.video_id
+        ):
+            return
+        self._video_pending_id = song.video_id
+        self.lbl_status.setText(f"Выбираю качество видео ({self._video_quality})…")
+        self.btn_play.setText("⏸")
+        if self._lyrics_screen is not None:
+            self._lyrics_screen.begin_video_load()
+        max_height, auto_quality = self._video_quality_params()
+        self._video_worker = VideoDownloadWorker(
+            song.video_id,
+            self._video_dir,
+            max_height,
+            auto_quality=auto_quality,
+            title=song.title,
+            artists=song.artists,
+        )
+        self._video_worker.finished.connect(self._on_video_downloaded)
+        self._video_worker.status.connect(self._on_video_status)
+        self._video_worker.start()
+
+    def _video_quality_params(self) -> tuple[int, bool]:
+        """(макс. высота, авто по скорости) для текущего выбора качества."""
+        if self._video_quality == "Максимум":
+            return 0, False
+        if self._video_quality == "auto":
+            return VIDEO_MAX_HEIGHT, True
+        return int(self._video_quality.rstrip("p")), False
+
+    def _on_quality_changed(self, value: str) -> None:
+        self._video_quality = value
+        self.settings.setValue("video_quality", value)
+        if self.current_song and self._video_enabled and self.current_song.source == "youtube":
+            if self._lyrics_screen is not None:
+                self._lyrics_screen.stop_video()
+            self._video_active = False
+            self._start_video_download(self.current_song)
+
+    def _on_text_toggled(self, enabled: bool) -> None:
+        self._text_enabled = enabled
+        self.settings.setValue("show_text", "true" if enabled else "false")
+
+    def _on_video_status(self, text: str) -> None:
+        self.lbl_status.setText(text)
+        if self._lyrics_screen is not None:
+            self._lyrics_screen.set_video_status(text)
+
+    def _on_video_downloaded(self, result) -> None:
+        video_id, path, error, height, clip_id = result
+        if not self._video_enabled:
+            return
+        log_video(
+            f"download_done id={video_id} path={path} error={error} height={height}"
+        )
+        if not self.current_song or self.current_song.video_id != video_id:
+            return
+        if error or not path:
+            reason = (error or "файл не создан")[:120]
+            self.lbl_status.setText(f"Видео недоступно: {reason}")
+            self._video_enabled = False
+            self.settings.setValue("video_enabled", "false")
+            if self._lyrics_screen is not None:
+                self._lyrics_screen.stop_video()
+                self._lyrics_screen.btn_video.blockSignals(True)
+                self._lyrics_screen.btn_video.setChecked(False)
+                self._lyrics_screen.btn_video.blockSignals(False)
+            self._start_audio(self.current_song)
+            return
+        self.player.stop()
+        self._video_active = True
+        self._radio_waiting = False
+        if self._lyrics_screen is not None:
+            self._lyrics_screen.play_video(path)
+            self._lyrics_screen.raise_()
+            self._lyrics_screen.activateWindow()
+        quality = f"{height}p" if height else "авто"
+        if clip_id:
+            self.lbl_status.setText(f"Клип YouTube {quality} 🎬")
+        elif getattr(self._video_worker, "art_track", False):
+            self.lbl_status.setText("Обложка YouTube (клип не найден)")
+        else:
+            self.lbl_status.setText(f"Видео {quality} 🎬")
+
+    def _prepare_local_video(self, path: str) -> None:
+        """Готовит локальный файл к воспроизведению (все кодеки -> H.264/AAC)."""
+        self.lbl_status.setText("Подготавливаю видео (H.264/AAC)…")
+        if self._lyrics_screen is not None:
+            self._lyrics_screen.begin_video_load()
+            self._lyrics_screen.set_video_status("Подготавливаю видео…")
+        self._local_video_worker = VideoPrepareWorker(path, self._video_dir)
+        self._local_video_worker.finished.connect(self._on_local_video_prepared)
+        self._local_video_worker.start()
+
+    def _on_local_video_prepared(self, result) -> None:
+        source, prepared, error = result
+        if error or not prepared:
+            reason = (error or "неизвестная ошибка")[:120]
+            self.lbl_status.setText(f"Видео недоступно: {reason}")
+            if self._lyrics_screen is not None:
+                self._lyrics_screen.stop_video()
+            return
+        if self._lyrics_screen is not None:
+            self._lyrics_screen.play_video(prepared)
+        self.lbl_status.setText("Видео H.264/AAC 🎬")
+
+    def _request_video(self) -> None:
+        if not self.current_song:
+            return
+        if self.current_song.source != "youtube":
+            self.lbl_status.setText("Видео есть только для YouTube Music")
+            if self._lyrics_screen is not None:
+                self._lyrics_screen.btn_video.blockSignals(True)
+                self._lyrics_screen.btn_video.setChecked(False)
+                self._lyrics_screen.btn_video.blockSignals(False)
+            return
+        self._video_enabled = True
+        self.settings.setValue("video_enabled", "true")
+        self._start_video_download(self.current_song)
+
+    def _disable_video(self) -> None:
+        log_video_stack("disable_video")
+        self._video_enabled = False
+        self.settings.setValue("video_enabled", "false")
+        self._video_active = False
+        if self._lyrics_screen is not None:
+            self._lyrics_screen.stop_video()
+        if self.current_song and not self.player.is_playing and not self.player.paused:
+            if self._current_file and Path(self._current_file).exists():
+                if self.player.play_file(self._current_file):
+                    self.btn_play.setText("⏸")
+                    return
+            self._start_audio(self.current_song)
+
+    def _on_video_failed(self) -> None:
+        log_video("video_failed -> fallback to audio")
+        self._video_active = False
+        self._video_enabled = False
+        self.settings.setValue("video_enabled", "false")
+        if self._lyrics_screen is not None:
+            self._lyrics_screen.btn_video.blockSignals(True)
+            self._lyrics_screen.btn_video.setChecked(False)
+            self._lyrics_screen.btn_video.blockSignals(False)
+            self._lyrics_screen.stop_video()
+        self.lbl_status.setText("Видео не воспроизвелось — играет звук")
+        if self.current_song:
+            self._start_audio(self.current_song)
+
+    def _on_video_finished(self) -> None:
+        log_video("video_finished -> next")
+        self._video_active = False
+        if self._lyrics_screen is not None:
+            self._lyrics_screen.stop_video()
+        self._next()
+
+    # ----- экран текста -----
+    def _open_lyrics_screen(self) -> None:
+        screen = self._lyrics_screen
+        if screen is None:
+            return
+        screen.btn_video.blockSignals(True)
+        screen.btn_video.setChecked(self._video_enabled)
+        screen.btn_video.blockSignals(False)
+        screen._update_video_text()
+        if self.current_song:
+            screen.show_song(self.current_song)
+            self._load_screen_cover(self.current_song)
+            self._load_lyrics(
+                self.current_song.video_id
+                if self.current_song.source == "youtube"
+                else ""
+            )
+            if self._current_file:
+                self._start_envelope(self.current_song.video_id, self._current_file)
+        else:
+            screen.set_lyrics("", [], message="Включите трек")
+        if (
+            self._video_enabled
+            and self.current_song
+            and self.current_song.source == "youtube"
+        ):
+            self._start_video_download(self.current_song)
+
+    def _place_lyrics_screen(self, screen: LyricsScreen) -> None:
+        qt_screen = self.screen() or QApplication.primaryScreen()
+        if qt_screen is None:
+            return
+        pos = compute_side_position(
+            self.frameGeometry(), screen.size(), qt_screen.availableGeometry()
+        )
+        screen.move(pos)
+
+    def _load_screen_cover(self, song: Song) -> None:
+        if self._lyrics_screen is None:
+            return
+        self._screen_cover_loader = CoverLoader(song, 220, self.service)
+        self._screen_cover_loader.finished.connect(self._on_screen_cover_loaded)
+        self._screen_cover_loader.start()
+
+    def _on_screen_cover_loaded(self, result) -> None:
+        video_id, image = result
+        if self._lyrics_screen is None:
+            return
+        if not self.current_song or self.current_song.video_id != video_id:
+            return
+        pixmap = QPixmap.fromImage(image) if image is not None else None
+        self._lyrics_screen.set_cover(pixmap)
+
+    def _load_lyrics(self, video_id: str) -> None:
+        if self._lyrics_screen is None:
+            return
+        if not video_id:
+            self._lyrics_screen.set_lyrics(
+                "", [], message="Текст доступен только для YouTube Music"
+            )
+            return
+        if not self.service.available():
+            self._lyrics_screen.set_lyrics("", [], message="ytmusicapi не установлен")
+            return
+        self._lyrics_worker = LyricsWorker(self.service, video_id)
+        self._lyrics_worker.finished.connect(self._on_lyrics_loaded)
+        self._lyrics_worker.start()
+
+    def _on_lyrics_loaded(self, result) -> None:
+        if self._lyrics_screen is None or not self.current_song:
+            return
+        video_id, data = result
+        if video_id != self.current_song.video_id:
+            return
+        if isinstance(data, Exception) or data is None:
+            self._lyrics_screen.set_lyrics("", [], message="Текст не найден")
+            return
+        self._lyrics_screen.set_lyrics(data.get("plain", ""), data.get("timed", []))
+
+    def _start_envelope(self, video_id: str, path: str) -> None:
+        if self._lyrics_screen is None:
+            return
+        self._envelope_worker = EnvelopeWorker(video_id, path)
+        self._envelope_worker.finished.connect(self._on_envelope_loaded)
+        self._envelope_worker.start()
+
+    def _on_envelope_loaded(self, result) -> None:
+        if self._lyrics_screen is None or not self.current_song:
+            return
+        video_id, envelope = result
+        if video_id != self.current_song.video_id:
+            return
+        self._lyrics_screen.set_envelope(envelope)
+
+    def _open_current_in_browser(self) -> None:
+        if self.current_song:
+            webbrowser.open(
+                f"https://music.youtube.com/watch?v={self.current_song.video_id}"
+            )
+
+    # ----- Replay Mix -----
+    def _build_replay_mix(self, force: bool = False) -> list[Song]:
+        now = __import__("datetime").datetime.now()
+        now_iso = now.isoformat(timespec="seconds")
+        today = now.date().isoformat()
+        if (not force) and self._replay_mix and self._replay_mix_date == today:
+            return list(self._replay_mix)
+        mix = build_replay_mix(
+            self._play_stats, now_iso, limit=REPLAY_MIX_LIMIT, days=REPLAY_DAYS
+        )
+        self._replay_mix = mix
+        self._replay_mix_date = today
+        self.settings.setValue("replay_mix_date", today)
+        self.settings.setValue(
+            "replay_mix_cache",
+            json.dumps([s.to_dict() for s in mix], ensure_ascii=False),
+        )
+        return list(mix)
+
+    def _load_replay_mix_cache(self) -> None:
+        if self._replay_mix:
+            return
+        today = __import__("datetime").datetime.now().date().isoformat()
+        if self._replay_mix_date != today:
+            return
+        raw = self.settings.value("replay_mix_cache", "")
+        if not raw:
+            return
+        try:
+            items = json.loads(raw)
+        except Exception:
+            return
+        out: list[Song] = []
+        for item in items if isinstance(items, list) else []:
+            if isinstance(item, dict):
+                song = Song.from_dict(item)
+                if song.video_id:
+                    out.append(song)
+        self._replay_mix = out
+
+    def _play_replay_mix(self) -> None:
+        self._load_replay_mix_cache()
+        mix = self._build_replay_mix(force=False)
+        if not mix:
+            QMessageBox.information(
+                self,
+                "Replay Mix",
+                "Пока недостаточно истории прослушиваний.\nПослушайте несколько треков, и здесь появится ваш дневной микс.",
+            )
+            return
+        self._radio_queue = list(mix[1:])
+        self._radio_enabled = True
+        self.btn_radio.setChecked(True)
+        self.lbl_results.setText("Replay Mix — ваши треки")
+        self.list_results.clear()
+        for song in mix:
+            self.list_results.add_song(song)
+        self._play_song(mix[0])
+        self.lbl_status.setText("Replay Mix: играет ваш дневной микс")
+
+    # ----- Radio Builder -----
+    def _open_radio_builder(self) -> None:
+        dlg = RadioBuilderDialog(self.service, self._radio_seeds, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        self._radio_seeds = dlg.seeds()
+        self._save_radio_seeds()
+        seeds = list(self._radio_seeds)
+        if not seeds:
+            return
+        self._start_radio_from_seeds(seeds)
+
+    def _start_radio_from_seeds(self, seeds: list[RadioSeed]) -> None:
+        if not self.service.available():
+            QMessageBox.warning(self, "ytmusicapi", "ytmusicapi не установлен")
+            return
+        self.lbl_status.setText("Собираю радио...")
+        self._radio_seeds_worker = RadioBuildWorker(self.service, seeds, limit=80)
+        self._radio_seeds_worker.finished.connect(
+            lambda result, seeds=seeds: self._on_radio_built(result, seeds)
+        )
+        self._radio_seeds_worker.start()
+
+    def _on_radio_built(self, result, seeds: list[RadioSeed]) -> None:
+        if isinstance(result, Exception):
+            QMessageBox.critical(self, "Радио", f"Не удалось собрать радио: {result}")
+            return
+        songs = [s for s in result if isinstance(s, Song) and s.video_id]
+        if not songs:
+            QMessageBox.information(
+                self,
+                "Радио",
+                "Не удалось найти треки по выбранным затравкам. Попробуйте другие артисты/жанры/треки.",
+            )
+            return
+        # keep queue and show
+        self._radio_queue = list(songs[1:])
+        self._radio_enabled = True
+        self.btn_radio.setChecked(True)
+        names = ", ".join(s.title for s in seeds[:3])
+        if len(seeds) > 3:
+            names += f" +{len(seeds) - 3}"
+        self.lbl_results.setText(f"Радио: {names}")
+        self.list_results.clear()
+        for song in songs[:40]:
+            self.list_results.add_song(song)
+        # also fill similar list with rest as preview
+        self.list_similar.clear()
+        for song in songs[1:25]:
+            self.list_similar.add_song(song)
+        self._play_song(songs[0])
+        self.lbl_status.setText("Радио запущено")
+
+    def _take_next_from_radio_queue(self) -> Optional[Song]:
+        while self._radio_queue:
+            song = self._radio_queue.pop(0)
+            if (
+                song
+                and song.video_id
+                and (
+                    not self.current_song or song.video_id != self.current_song.video_id
+                )
+            ):
+                return song
+        return None
+
+    def _show_settings(self) -> None:
+        QMessageBox.information(
+            self,
+            "Настройки",
+            "Виджет не перекрывает другие окна: можно спокойно переключиться.\n"
+            "Перетащите за заголовок, чтобы переместить.\n"
+            "Поиск и похожие треки — через YouTube Music (ytmusicapi).\n"
+            "Звук: скачивание через yt-dlp и конвертация в MP3 (нужен ffmpeg в PATH).\n\n"
+            "Установка:\nuv add PyQt6 ytmusicapi yt-dlp Pillow pygame",
+        )
+
+    def _toggle_compact(self) -> None:
+        self._compact = not self._compact
+        if self._compact:
+            self._full_height = self.height()
+        target = self._compact_height if self._compact else self._full_height
+        self.btn_compact.setText("▼ развернуть" if self._compact else "▲ компакт")
+        for w in (
+            self.ed_search,
+            self.btn_history,
+            self.btn_liked,
+            self.btn_replay,
+            self.btn_radio_builder,
+            self.cmb_source,
+            self.btn_local,
+            self.btn_stations,
+            self.btn_search,
+            self.lbl_results,
+            self.list_results,
+            self.lbl_similar,
+            self.list_similar,
+        ):
+            w.setVisible(not self._compact)
+        self._compact_anim = QPropertyAnimation(self, b"maximumHeight")
+        self._compact_anim.setDuration(250)
+        self._compact_anim.setEasingCurve(QEasingCurve.Type.InOutQuad)
+        self._compact_anim.setStartValue(self.height())
+        self._compact_anim.setEndValue(target)
+        self._compact_anim.valueChanged.connect(self._on_compact_value)
+        self._compact_anim.finished.connect(self._on_compact_finished)
+        self._compact_anim.start()
+
+    def _on_compact_value(self, value) -> None:
+        # maximumHeight сам окно не растягивает обратно — меняем размер явно
+        self.resize(self.width(), int(value))
+
+    def _on_compact_finished(self) -> None:
+        if not self._compact:
+            # снимаем ограничение, иначе окно навсегда останется урезанным
+            self.setMaximumHeight(16777215)  # QWIDGETSIZE_MAX
+
+    # ----- перетаскивание окна -----
+    def mousePressEvent(self, event) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_pos = (
+                event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            )
+            event.accept()
+
+    def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
+        if self._drag_pos and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+            event.accept()
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        # если есть трей — сворачиваемся туда, а не завершаемся
+        if not self._force_quit and self._tray is not None:
+            event.ignore()
+            self.hide()
+            if not getattr(self, "_tray_hint_shown", False):
+                self._tray.showMessage(
+                    APP_TITLE,
+                    "Виджет свёрнут в трей. Клик по иконке — показать.",
+                )
+                self._tray_hint_shown = True
+            return
+        if self._lyrics_screen is not None:
+            self._lyrics_screen.stop_video()
+        with contextlib.suppress(Exception):
+            self.player.stop()
+        if self._download_worker and self._download_worker.isRunning():
+            self._download_worker.wait(2000)
+        shutil.rmtree(self._temp_dir, ignore_errors=True)
+        if self._tray is not None:
+            self._tray.hide()
+        super().closeEvent(event)
+
+
+_SINGLE_MUTEX = None  # держим хэндл до конца процесса
+
+
+def _acquire_single_instance() -> bool:
+    """True, если это единственная копия приложения (Windows - именованный мьютекс)."""
+    global _SINGLE_MUTEX
+    if sys.platform != "win32":
+        return True
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.CreateMutexW(None, False, "Local\\SubQ.YouTubeMusicWidget")
+    if not handle:
+        return True  # не смогли проверить - не блокируем запуск
+    if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        kernel32.CloseHandle(handle)
+        return False
+    _SINGLE_MUTEX = handle
+    return True
+
+
+def _notify_existing_instance(timeout_ms: int = 500) -> bool:
+    """Сообщает уже запущенной копии «покажи окно». True, если она ответила."""
+    socket = QLocalSocket()
+    socket.connectToServer(SINGLE_INSTANCE_KEY)
+    if not socket.waitForConnected(timeout_ms):
+        return False
+    socket.write(b"show")
+    socket.waitForBytesWritten(timeout_ms)
+    socket.disconnectFromServer()
+    return True
+
+
+def _focus_existing_window() -> bool:
+    """Если виджет уже запущен — показать и поднять его окно.
+
+    Возвращает True, если найдено существующее окно (тогда новую копию
+    запускать не нужно).
+    """
+    if sys.platform != "win32":
+        return False
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    hwnd = user32.FindWindowW(None, APP_TITLE)
+    if not hwnd:
+        return False
+    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    user32.SetForegroundWindow(hwnd)
+    return True
+
+
+def main() -> None:
+    _install_crash_logging()
+    _patch_subprocess_hidden()
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    font = QFont("Segoe UI", 10)
+    app.setFont(font)
+
+    # единственный экземпляр: вторая копия показывает уже открытое окно
+    if not _acquire_single_instance():
+        if not (_notify_existing_instance() or _focus_existing_window()):
+            pass  # всё равно выходим: две копии не нужны
+        return
+
+    server = QLocalServer()
+    if not server.listen(SINGLE_INSTANCE_KEY):
+        # устаревший сокет от прошлого запуска
+        server.removeServer(SINGLE_INSTANCE_KEY)
+        server.listen(SINGLE_INSTANCE_KEY)
+
+    w = MusicWidget()
+    w.show()
+
+    def _on_new_connection() -> None:
+        conn = server.nextPendingConnection()
+        if conn is not None:
+            conn.disconnected.connect(conn.deleteLater)
+        w.show_and_raise()
+
+    server.newConnection.connect(_on_new_connection)
+
+    # поднимаем окно и ставим в видимую область экрана
+    QTimer.singleShot(0, w.show_and_raise)
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

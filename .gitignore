@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Virtualenv
+.venv/
+
+# PyInstaller
+build/
+dist/
+*.spec
+
+# Логи и временные файлы
+*.log
