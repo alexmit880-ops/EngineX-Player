@@ -3883,7 +3883,9 @@ class MpvEngine(QObject):
                 log_video(f"mpv 5.1 недоступно: устройство выдаёт {count} каналов")
                 self.surround_unavailable.emit(count)
         elif request == 10:
-            log_video(f"mpv af accepted={payload.get('data')!r} error={payload.get('error')}")
+            log_video(
+                f"mpv af accepted={payload.get('data')!r} error={payload.get('error')}"
+            )
         elif request == 8 and isinstance(payload.get("data"), list):
             channels = 0
             for track in payload["data"]:
@@ -4608,9 +4610,7 @@ class LyricsScreen(QWidget):
         )
 
     def _on_surround_unavailable(self, channels: int) -> None:
-        self.set_video_status(
-            f"5.1 недоступно: колонки в режиме {channels} каналов"
-        )
+        self.set_video_status(f"5.1 недоступно: колонки в режиме {channels} каналов")
 
     def _on_audio_params(self, _channels: int) -> None:
         settings = QSettings("SubQ", "YouTubeMusicWidget")
@@ -5105,10 +5105,7 @@ class LyricsScreen(QWidget):
                 self._seek_video(value)
             return False  # слайдер сам продолжит drag с этой позиции
         surface = obj is self.video or getattr(self.video, "_mpv_target", None) is obj
-        if (
-            (surface or obj is self.slider_vol)
-            and event.type() == QEvent.Type.Wheel
-        ):
+        if (surface or obj is self.slider_vol) and event.type() == QEvent.Type.Wheel:
             delta = event.angleDelta().y()
             if delta:
                 self._nudge_volume(5 if delta > 0 else -5)
@@ -7113,7 +7110,13 @@ class MusicWidget(QMainWindow):
             self.lbl_status.setText(f"Видео {quality} 🎬")
 
     def _prepare_local_video(self, path: str) -> None:
-        """Готовит локальный файл к воспроизведению (все кодеки -> H.264/AAC)."""
+        """Открывает локальный файл: mpv играет как есть, Qt - после подготовки."""
+        if _find_mpv():
+            # mpv сам декодирует HEVC/VP9/AV1/DTS/AC-3 и т.п. - без перекодирования
+            self.lbl_status.setText("Открываю видео…")
+            if self._lyrics_screen is not None:
+                self._lyrics_screen.play_video(path)
+            return
         self.lbl_status.setText("Подготавливаю видео (H.264/AAC)…")
         if self._lyrics_screen is not None:
             self._lyrics_screen.begin_video_load()
