@@ -643,6 +643,35 @@ def draw_icon(
     return pm
 
 
+_ICON_BUTTONS: dict[int, tuple] = {}
+
+
+def set_button_icon(
+    button: QPushButton, kind: str, size: int, color: str = "#ffffff"
+) -> None:
+    """Ставит иконку с учётом DPI экрана, на котором находится кнопка."""
+    dpr = 1.0
+    try:
+        screen = button.screen()
+        if screen is not None:
+            dpr = max(1.0, float(screen.devicePixelRatio()))
+    except Exception:
+        pass
+    button.setIconSize(QSize(size, size))
+    button.setIcon(QIcon(draw_icon(kind, size, color, dpr)))
+    _ICON_BUTTONS[id(button)] = (button, kind, size, color)
+
+
+def refresh_all_icons() -> None:
+    """Перерисовывает иконки после смены монитора/масштаба (кэш по DPR)."""
+    _ICON_CACHE.clear()
+    for key, (button, kind, size, color) in list(_ICON_BUTTONS.items()):
+        try:
+            set_button_icon(button, kind, size, color)
+        except RuntimeError:
+            _ICON_BUTTONS.pop(key, None)
+
+
 class IconButton(QPushButton):
     """Круглая кнопка с векторной иконкой вместо эмодзи."""
 
@@ -4593,8 +4622,7 @@ class LyricsScreen(QWidget):
             (self.btn_close, "close"),
         ):
             _button.setText("")
-            _button.setIcon(QIcon(draw_icon(_kind, 14)))
-            _button.setIconSize(QSize(14, 14))
+            set_button_icon(_button, _kind, 14)
 
         self.video = VideoCanvas() if _HAS_MULTIMEDIA else QWidget()
         self.video.setFixedHeight(self._normal_video_height())
@@ -4691,7 +4719,7 @@ class LyricsScreen(QWidget):
             (self.btn_settings, "gear"),
         ):
             _button.setText("")
-            _button.setIcon(QIcon(draw_icon(_kind, 15)))
+            set_button_icon(_button, _kind, 15)
             style_round_button(_button, 30)
         self.btn_vplay.setToolTip("Играть / пауза")
         vc.addWidget(self.btn_vplay)
@@ -5024,10 +5052,10 @@ class LyricsScreen(QWidget):
         )
 
     def _set_vplay_icon(self, playing: bool) -> None:
-        self.btn_vplay.setIcon(QIcon(draw_icon("pause" if playing else "play", 15)))
+        set_button_icon(self.btn_vplay, "pause" if playing else "play", 15)
 
     def _set_vmute_icon(self, muted: bool) -> None:
-        self.btn_vmute.setIcon(QIcon(draw_icon("mute" if muted else "volume", 15)))
+        set_button_icon(self.btn_vmute, "mute" if muted else "volume", 15)
 
     def _on_video_toggled(self, checked: bool) -> None:
         import time
@@ -5532,7 +5560,7 @@ class LyricsScreen(QWidget):
         )
         self.video.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatioByExpanding)
         self.window().showFullScreen()
-        self.btn_full.setIcon(QIcon(draw_icon("compress", 15)))
+        set_button_icon(self.btn_full, "compress", 15)
         self.split_video.setSizes([1, 0])
         self._layout_video_overlays()
         self._controls_timer.start()
@@ -5587,7 +5615,7 @@ class LyricsScreen(QWidget):
             widget.show()
         self._fullscreen_hidden_main = []
         self.video_controls.show()
-        self.btn_full.setIcon(QIcon(draw_icon("expand", 15)))
+        set_button_icon(self.btn_full, "expand", 15)
         self._controls_timer.stop()
         self.window().unsetCursor()
         self.split_video.setHandleWidth(getattr(self, "_saved_split_handle", 8))
@@ -6071,6 +6099,10 @@ class MusicWidget(QMainWindow):
             self.player.track_started.connect(self._on_mpv_track_started)
         self._lyrics_screen.slider_vol.setValue(self._volume)
         self._apply_style()
+        saved_geometry = self.settings.value("window_geometry")
+        if saved_geometry is not None:
+            self.restoreGeometry(saved_geometry)
+        self._log_ui_metrics()
         self._build_tray()
         self._check_dependencies()
         self._show_history()
@@ -6086,7 +6118,14 @@ class MusicWidget(QMainWindow):
         self.setWindowTitle(APP_TITLE)
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint)
         # WA_TranslucentBackground НЕ ставим: он ломает отрисовку QVideoWidget
-        self.resize(WINDOW_W, 920)
+        width, height = WINDOW_W, 920
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            # при масштабе 125-150% окно не должно вылезать за экран
+            available = screen.availableGeometry()
+            width = min(width, max(360, available.width() - 80))
+            height = min(height, max(300, available.height() - 80))
+        self.resize(width, height)
         self.setMinimumSize(360, 200)
 
         root = QWidget()
@@ -6130,8 +6169,7 @@ class MusicWidget(QMainWindow):
             (self.btn_close, "close", "Закрыть"),
         ):
             _button.setText("")
-            _button.setIcon(QIcon(draw_icon(_kind, 13)))
-            _button.setIconSize(QSize(13, 13))
+            set_button_icon(_button, _kind, 13)
             _button.setToolTip(_tip)
         lay.addLayout(head)
 
@@ -6300,10 +6338,9 @@ class MusicWidget(QMainWindow):
             (self.btn_dislike, "thumb_down", 36),
         ):
             _button.setText("")
-            _button.setIcon(QIcon(draw_icon(_kind, 18 if _diameter < 50 else 26)))
-            _button.setIconSize(
-                QSize(18 if _diameter < 50 else 26, 18 if _diameter < 50 else 26)
-            )
+            icon_size = 26 if _diameter >= 50 else 18
+            icon_color = "#111111" if _button is self.btn_play else "#ffffff"
+            set_button_icon(_button, _kind, icon_size, icon_color)
             if _diameter >= 50:
                 style_round_button(
                     _button,
@@ -6313,7 +6350,7 @@ class MusicWidget(QMainWindow):
                 )
             else:
                 style_round_button(_button, _diameter)
-        self.btn_play.setIcon(QIcon(draw_icon("play", 26, "#111111")))
+        set_button_icon(self.btn_play, "play", 26, "#111111")
         for _button, _tip in (
             (self.btn_prev, "Предыдущий трек"),
             (self.btn_play, "Играть / пауза"),
@@ -6387,7 +6424,7 @@ class MusicWidget(QMainWindow):
             (self.btn_save, "save"),
         ):
             _button.setText("")
-            _button.setIcon(QIcon(draw_icon(_kind, 16)))
+            set_button_icon(_button, _kind, 16)
             style_round_button(_button, 34)
         ctrl_lay.addWidget(self.btn_save)
         ctrl_lay.addWidget(self.btn_prev)
@@ -6579,6 +6616,26 @@ class MusicWidget(QMainWindow):
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
         self._position_grips()
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        handle = self.windowHandle()
+        if handle is not None and not getattr(self, "_screen_hooked", False):
+            handle.screenChanged.connect(self._on_screen_changed)
+            self._screen_hooked = True
+
+    def _on_screen_changed(self, _screen) -> None:
+        # другой монитор = другой DPI: перерисовываем иконки заново
+        refresh_all_icons()
+        self._log_ui_metrics()
+
+    def _log_ui_metrics(self) -> None:
+        screen = self.screen() or QApplication.primaryScreen()
+        dpr = screen.devicePixelRatio() if screen is not None else 1.0
+        dpi = screen.logicalDotsPerInch() if screen is not None else 0
+        log_video(
+            f"ui dpr={dpr} logical_dpi={dpi} window={self.width()}x{self.height()}"
+        )
 
     def _apply_style(self) -> None:
         self.setStyleSheet(
@@ -7211,19 +7268,14 @@ class MusicWidget(QMainWindow):
             self._play_next_radio(refetch=False)
 
     def _set_play_icon(self, playing: bool) -> None:
-        self.btn_play.setIcon(
-            QIcon(draw_icon("pause" if playing else "play", 26, "#111111"))
-        )
+        set_button_icon(self.btn_play, "pause" if playing else "play", 26, "#111111")
 
     def _set_like_icon(self, liked: bool) -> None:
-        self.btn_like.setIcon(
-            QIcon(
-                draw_icon(
-                    "heart_filled" if liked else "heart",
-                    18,
-                    "#ff2d55" if liked else "#ffffff",
-                )
-            )
+        set_button_icon(
+            self.btn_like,
+            "heart_filled" if liked else "heart",
+            18,
+            "#ff2d55" if liked else "#ffffff",
         )
 
     def _toggle_play(self) -> None:
@@ -8335,6 +8387,8 @@ class MusicWidget(QMainWindow):
         self.lbl_status.setText(f"Громкость: {value}%")
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
+        if not self.isFullScreen() and not self._compact:
+            self.settings.setValue("window_geometry", self.saveGeometry())
         # если есть трей — сворачиваемся туда, а не завершаемся
         if not self._force_quit and self._tray is not None:
             event.ignore()
@@ -8478,6 +8532,10 @@ def _clean_old_temp_dirs(max_age_hours: int = 24) -> None:
 def main() -> None:
     _install_crash_logging()
     _patch_subprocess_hidden()
+    # 125%/150% не должны округляться до 100%/200%
+    QApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+    )
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     font = QFont("Segoe UI", 10)
