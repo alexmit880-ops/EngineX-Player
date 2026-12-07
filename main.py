@@ -210,6 +210,29 @@ class Song:
         )
 
 
+def song_from_yt_item(item: dict) -> Optional[Song]:
+    """Превращает элемент ответа ytmusicapi (трек плейлиста) в Song."""
+    if not isinstance(item, dict):
+        return None
+    video_id = item.get("videoId") or ""
+    if not video_id:
+        return None
+    thumbs = item.get("thumbnails") or []
+    thumb = thumbs[-1].get("url") if thumbs else None
+    artists = ", ".join(a.get("name", "") for a in (item.get("artists") or []))
+    album = ""
+    if item.get("album"):
+        album = (item.get("album") or {}).get("name", "")
+    return Song(
+        video_id=video_id,
+        title=item.get("title", ""),
+        artists=artists,
+        album=album,
+        duration=item.get("duration", ""),
+        thumbnail=thumb,
+    )
+
+
 def push_played(
     history: list[Song], song: Song, limit: int = PLAY_HISTORY_LIMIT
 ) -> list[Song]:
@@ -755,6 +778,61 @@ class YTMusicService:
             if len(songs) >= limit:
                 break
         return songs
+
+    def get_playlist_songs(self, playlist_id: str, limit: int = 50) -> list[Song]:
+        """Треки подборки/чарта YouTube Music."""
+        if not self.yt:
+            raise RuntimeError("ytmusicapi не установлен")
+        data = self.yt.get_playlist(playlist_id, limit=limit)
+        songs: list[Song] = []
+        for item in data.get("tracks") or []:
+            song = song_from_yt_item(item)
+            if song is not None:
+                songs.append(song)
+        return songs
+
+    def get_charts_overview(self, limit: int = 5) -> tuple[list[Song], list[dict]]:
+        """Топ-треки и подборки чартов (RU, при ошибке - мировые)."""
+        if not self.yt:
+            raise RuntimeError("ytmusicapi не установлен")
+        try:
+            data = self.yt.get_charts(country="RU")
+        except Exception:
+            data = self.yt.get_charts()
+        playlists: list[dict] = []
+        for entry in (data.get("videos") or [])[:limit]:
+            playlist_id = entry.get("playlistId")
+            if playlist_id:
+                playlists.append(
+                    {"id": playlist_id, "title": entry.get("title") or "Чарт"}
+                )
+        top_songs: list[Song] = []
+        if playlists:
+            try:
+                top_songs = self.get_playlist_songs(playlists[0]["id"], limit=25)
+            except Exception:
+                top_songs = []
+        return top_songs, playlists
+
+    def get_home_playlists(self, limit: int = 8) -> list[dict]:
+        """Подборки с главной страницы YouTube Music."""
+        if not self.yt:
+            raise RuntimeError("ytmusicapi не установлен")
+        rows = self.yt.get_home(limit=2)
+        picks: list[dict] = []
+        seen: set[str] = set()
+        for row in rows or []:
+            for item in row.get("contents") or []:
+                playlist_id = item.get("playlistId") or ""
+                if not playlist_id or playlist_id in seen:
+                    continue
+                seen.add(playlist_id)
+                picks.append(
+                    {"id": playlist_id, "title": item.get("title") or "Подборка"}
+                )
+                if len(picks) >= limit:
+                    return picks
+        return picks
 
     def search_artists(self, query: str, limit: int = 8) -> list[dict]:
         """Поиск артистов для радио-конструктора."""
@@ -2116,6 +2194,51 @@ class VideoPrepareWorker(QThread):
             self.finished.emit((self.path, prepared, None))
         except Exception as exc:  # pragma: no cover
             self.finished.emit((self.path, None, str(exc)))
+
+
+class HomeFeedWorker(QThread):
+    """Загружает топ-треки и подборки YouTube Music."""
+
+    finished = pyqtSignal(object)  # (songs, playlists) | Exception
+
+    def __init__(self, service: YTMusicService) -> None:
+        super().__init__()
+        self.service = service
+
+    def run(self) -> None:
+        try:
+            songs, playlists = self.service.get_charts_overview()
+            merged = list(playlists)
+            known = {p["id"] for p in merged}
+            try:
+                for pick in self.service.get_home_playlists():
+                    if pick["id"] not in known:
+                        merged.append(pick)
+                        known.add(pick["id"])
+            except Exception:
+                pass
+            self.finished.emit((songs, merged[:10]))
+        except Exception as exc:
+            self.finished.emit(exc)
+
+
+class PlaylistTracksWorker(QThread):
+    """Загружает треки выбранной подборки."""
+
+    finished = pyqtSignal(object)  # (playlist_id, list[Song] | Exception)
+
+    def __init__(self, service: YTMusicService, playlist_id: str) -> None:
+        super().__init__()
+        self.service = service
+        self.playlist_id = playlist_id
+
+    def run(self) -> None:
+        try:
+            self.finished.emit(
+                (self.playlist_id, self.service.get_playlist_songs(self.playlist_id))
+            )
+        except Exception as exc:
+            self.finished.emit((self.playlist_id, exc))
 
 
 class VideoDownloadWorker(QThread):
@@ -4246,6 +4369,10 @@ class MusicWidget(QMainWindow):
         self._disliked_songs: list[Song] = self._load_disliked_songs()
         self._view = "search"
         self._library_category = "liked"
+        self._home_loaded = False
+        self._home_playlists: list[dict] = []
+        self._home_worker = None
+        self._home_playlist_worker = None
         self._showing_liked = False
         self._play_stats: dict = self._load_play_stats()
         self._radio_seeds: list[RadioSeed] = self._load_radio_seeds()
@@ -4640,6 +4767,52 @@ class MusicWidget(QMainWindow):
         self.library_panel.hide()
         lay.addWidget(self.library_panel)
 
+        # === главная: рекомендации и чарты YouTube Music ===
+        self.home_panel = QWidget()
+        home_lay = QVBoxLayout(self.home_panel)
+        home_lay.setContentsMargins(0, 4, 0, 0)
+        home_lay.setSpacing(8)
+        home_head = QHBoxLayout()
+        home_title = QLabel("Главная")
+        home_title.setStyleSheet("color:#fff; font-size:18px; font-weight:800;")
+        self.btn_home_refresh = QPushButton("↻")
+        self.btn_home_refresh.setFixedSize(28, 24)
+        self.btn_home_refresh.setToolTip("Обновить рекомендации YouTube Music")
+        self.btn_home_refresh.clicked.connect(lambda: self._load_home_feed(True))
+        home_head.addWidget(home_title)
+        home_head.addStretch()
+        home_head.addWidget(self.btn_home_refresh)
+        home_lay.addLayout(home_head)
+        self.lbl_home_top = QLabel("Топ треки")
+        self.lbl_home_top.setStyleSheet(
+            "color:#aaa; font-size:11px; font-weight:600; letter-spacing:1px;"
+        )
+        home_lay.addWidget(self.lbl_home_top)
+        self.home_list = SongListWidget()
+        self.home_list.song_clicked.connect(self._play_song)
+        self.home_list.setMaximumHeight(170)
+        home_lay.addWidget(self.home_list)
+        self.lbl_home_picks = QLabel("Подборки")
+        self.lbl_home_picks.setStyleSheet(
+            "color:#aaa; font-size:11px; font-weight:600; letter-spacing:1px;"
+        )
+        home_lay.addWidget(self.lbl_home_picks)
+        self.home_picks = QListWidget()
+        self.home_picks.setMaximumHeight(96)
+        self.home_picks.setStyleSheet(
+            """
+            QListWidget { background:rgba(255,255,255,0.04); border:none;
+                          border-radius:10px; color:#ddd; font-size:12px; }
+            QListWidget::item { padding:6px 10px; }
+            QListWidget::item:hover { background:rgba(255,255,255,0.10); }
+            QListWidget::item:selected { background:rgba(255,45,85,0.30); color:#fff; }
+            """
+        )
+        self.home_picks.itemClicked.connect(self._on_home_pick)
+        home_lay.addWidget(self.home_picks)
+        self.home_panel.hide()
+        lay.addWidget(self.home_panel)
+
         # нижняя навигация как в Spotify
         nav_bar = QWidget()
         nav_lay = QHBoxLayout(nav_bar)
@@ -4973,6 +5146,8 @@ class MusicWidget(QMainWindow):
         self._replay_mix_date = ""
 
     def _show_liked(self) -> None:
+        if self._view != "search":
+            self._set_view("search")
         self._showing_liked = True
         self.lbl_results.setText("Понравившиеся")
         self.list_results.clear()
@@ -4989,24 +5164,89 @@ class MusicWidget(QMainWindow):
         self.btn_nav_home.setChecked(name == "home")
         self.btn_nav_search.setChecked(name == "search")
         self.btn_nav_library.setChecked(name == "library")
+        home = name == "home"
         library = name == "library"
+        self.home_panel.setVisible(home)
         self.library_panel.setVisible(library)
-        self.lbl_results.setVisible(not library)
-        self.list_results.setVisible(not library)
+        self.lbl_results.setVisible(not home and not library)
+        self.list_results.setVisible(not home and not library)
         self.lbl_similar.setVisible(name == "search")
         self.list_similar.setVisible(name == "search")
         if library:
             self._show_library(self._library_category)
-        elif name == "home":
-            self._showing_liked = False
-            self.lbl_results.setText("Недавно играли")
-            self.list_results.clear()
-            for song in self._play_history:
-                self.list_results.add_song(song)
-            if not self._play_history:
-                self.lbl_status.setText("История пуста")
+        elif home:
+            if not self._home_loaded:
+                self._load_home_feed()
         else:
             self.lbl_results.setText("Результаты поиска")
+
+    def _load_home_feed(self, force: bool = False) -> None:
+        """Тянет чарты и подборки с YouTube Music."""
+        if not force and self._home_loaded:
+            return
+        if not self.service.available():
+            self.lbl_home_top.setText("ytmusicapi не установлен")
+            return
+        if self._home_worker is not None and self._home_worker.isRunning():
+            return
+        self.lbl_home_top.setText("Загружаю рекомендации…")
+        self._home_worker = HomeFeedWorker(self.service)
+        self._track_worker(self._home_worker)
+        self._home_worker.finished.connect(self._on_home_feed)
+        self._home_worker.start()
+
+    def _on_home_feed(self, result) -> None:
+        if isinstance(result, Exception):
+            self.lbl_home_top.setText("Рекомендации недоступны")
+            return
+        songs, playlists = result
+        self._home_loaded = True
+        self.lbl_home_top.setText(f"Топ треки · {len(songs)}")
+        self.home_list.clear()
+        for song in songs:
+            self.home_list.add_song(song)
+        self._home_playlists = list(playlists)
+        self.home_picks.clear()
+        history = QListWidgetItem("🕘  Недавно играли")
+        history.setData(Qt.ItemDataRole.UserRole, "__history__")
+        self.home_picks.addItem(history)
+        for pick in playlists:
+            item = QListWidgetItem(f"▶  {pick['title']}")
+            item.setData(Qt.ItemDataRole.UserRole, pick["id"])
+            self.home_picks.addItem(item)
+
+    def _on_home_pick(self, item) -> None:
+        playlist_id = item.data(Qt.ItemDataRole.UserRole)
+        if playlist_id == "__history__":
+            self.home_list.clear()
+            for song in self._play_history:
+                self.home_list.add_song(song)
+            self.lbl_home_top.setText(f"Недавно играли · {len(self._play_history)}")
+            return
+        if not playlist_id:
+            return
+        if self._home_playlist_worker is not None and self._home_playlist_worker.isRunning():
+            return
+        self.lbl_home_top.setText("Загружаю подборку…")
+        self._home_playlist_worker = PlaylistTracksWorker(self.service, playlist_id)
+        self._track_worker(self._home_playlist_worker)
+        self._home_playlist_worker.finished.connect(self._on_home_playlist)
+        self._home_playlist_worker.start()
+
+    def _on_home_playlist(self, result) -> None:
+        playlist_id, payload = result
+        if isinstance(payload, Exception):
+            self.lbl_home_top.setText("Не удалось загрузить подборку")
+            return
+        title = next(
+            (p["title"] for p in self._home_playlists if p["id"] == playlist_id),
+            "Подборка",
+        )
+        songs = filter_disliked(payload, self._disliked_ids())
+        self.lbl_home_top.setText(f"{title} · {len(songs)}")
+        self.home_list.clear()
+        for song in songs:
+            self.home_list.add_song(song)
 
     def _show_library(self, category: str) -> None:
         self._library_category = category
@@ -5034,6 +5274,8 @@ class MusicWidget(QMainWindow):
             self.lib_list.add_song(song)
 
     def _show_history(self) -> None:
+        if self._view != "search":
+            self._set_view("search")
         self._showing_liked = False
         self.lbl_results.setText("Недавно играли")
         self.list_results.clear()

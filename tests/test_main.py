@@ -1178,6 +1178,25 @@ def test_ensure_ffmpeg_uses_existing(monkeypatch):
     assert main.ensure_ffmpeg() == r"C:\ffmpeg\bin"
 
 
+def test_song_from_yt_item():
+    """Элемент ytmusicapi превращается в Song с артистами и обложкой."""
+    item = {
+        "videoId": "abc123",
+        "title": "Song",
+        "artists": [{"name": "Artist A"}, {"name": "Artist B"}],
+        "album": {"name": "Album"},
+        "duration": "3:30",
+        "thumbnails": [{"url": "http://small"}, {"url": "http://big"}],
+    }
+    song = main.song_from_yt_item(item)
+    assert song is not None
+    assert song.video_id == "abc123"
+    assert song.artists == "Artist A, Artist B"
+    assert song.album == "Album"
+    assert song.thumbnail == "http://big"
+    assert main.song_from_yt_item({"title": "no id"}) is None
+
+
 def test_song_disliked_roundtrip():
     """Дизлайк сохраняется в истории и восстанавливается."""
     song = Song("x", "T")
