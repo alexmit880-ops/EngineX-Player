@@ -2907,6 +2907,7 @@ class MpvAudioPlayer(QObject):
     """Аудио-движок на mpv (музыка и радио) с API как у AudioPlayer."""
 
     metadata_changed = pyqtSignal(str)
+    track_started = pyqtSignal(int)  # индекс файла в плейлисте mpv
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -2919,6 +2920,8 @@ class MpvAudioPlayer(QObject):
         self._volume = 100
         self._retries = 0
         self._retry_url = ""
+        self._pending_end = False
+        self._playlist_pos = -1
         self._retry_timer = QTimer(self)
         self._retry_timer.setSingleShot(True)
         self._retry_timer.timeout.connect(self._retry_stream)
@@ -2935,6 +2938,7 @@ class MpvAudioPlayer(QObject):
             self._engine.audio_params_changed.connect(self._on_channels)
             self._engine.failed.connect(self._on_failed)
             self._engine.metadata_changed.connect(self.metadata_changed.emit)
+            self._engine.playlist_pos_changed.connect(self._on_playlist_pos)
         if not self._engine.start():
             return None
         return self._engine
@@ -2948,7 +2952,23 @@ class MpvAudioPlayer(QObject):
         self._retries = 0
 
     def _on_finished(self) -> None:
+        # на стыке gapless mpv сразу начинает следующий файл: не считаем
+        # трек законченным, пока не убедимся, что продолжения не было
+        self._pending_end = True
+        QTimer.singleShot(600, self._confirm_finished)
+
+    def _confirm_finished(self) -> None:
+        if not self._pending_end:
+            return
+        self._pending_end = False
         self._playing = False
+
+    def _on_playlist_pos(self, index: int) -> None:
+        self._pending_end = False
+        if index == self._playlist_pos:
+            return
+        self._playlist_pos = index
+        self.track_started.emit(index)
 
     def _on_failed(self, message: str) -> None:
         log_video(f"mpv audio failed: {message}")
@@ -2984,6 +3004,24 @@ class MpvAudioPlayer(QObject):
     # ----- API как у AudioPlayer -----
     def position_ms(self) -> int:
         return self._engine.position_ms() if self._engine else -1
+
+    def duration_ms(self) -> int:
+        return self._engine.duration_ms() if self._engine else 0
+
+    def playlist_pos(self) -> int:
+        return self._playlist_pos
+
+    def preload_next(self, source: str) -> bool:
+        """Ставит следующий трек в плейлист mpv (стык без паузы)."""
+        engine = self._ensure_engine()
+        if engine is None:
+            return False
+        engine.load(source, append=True)
+        return True
+
+    def clear_playlist(self) -> None:
+        if self._engine is not None:
+            self._engine.clear_playlist()
 
     def play_file(self, path: str) -> bool:
         engine = self._ensure_engine()
@@ -3024,6 +3062,7 @@ class MpvAudioPlayer(QObject):
         self._paused = not playing
 
     def stop(self) -> None:
+        self.clear_playlist()
         self._retry_timer.stop()
         self._retry_url = ""
         if self._engine is not None:
@@ -3648,6 +3687,7 @@ class MpvEngine(QObject):
     failed = pyqtSignal(str)
     metadata_changed = pyqtSignal(str)  # icy-title интернет-радио
     surround_unavailable = pyqtSignal(int)  # устройство не дало 6 каналов
+    playlist_pos_changed = pyqtSignal(int)  # какой файл плейлиста играет
 
     _PIPE_COUNTER = 0
 
@@ -3756,6 +3796,10 @@ class MpvEngine(QObject):
         self._duration_ms = 0
         self._position_ms = 0
 
+    def clear_playlist(self) -> None:
+        """Убирает добавленные треки; текущий файл остаётся."""
+        self._send(["playlist-clear"])
+
     def stop_media(self) -> None:
         """Останавливает текущий файл, не завершая процесс mpv."""
         self._send(["stop"])
@@ -3779,15 +3823,22 @@ class MpvEngine(QObject):
         self._socket.write(json.dumps(payload).encode("utf-8") + b"\n")
 
     def load(
-        self, source: str, audio_source: str = "", headers: Optional[list] = None
+        self,
+        source: str,
+        audio_source: str = "",
+        headers: Optional[list] = None,
+        append: bool = False,
     ) -> None:
         if headers:
             self._send(["set_property", "http-header-fields", list(headers)])
-        # новый файл: каналы ещё неизвестны, апмикс решаем заново
-        self._source_channels = 0
+        if not append:
+            # новый файл: каналы ещё неизвестны, апмикс решаем заново
+            self._source_channels = 0
         # следим за метаданными потока (название трека в радио)
         self._send(["observe_property", 9, "metadata"])
-        command = ["loadfile", source, "replace"]
+        # источник истины о текущем треке - плейлист mpv
+        self._send(["observe_property", 14, "playlist-pos"])
+        command = ["loadfile", source, "append" if append else "replace"]
         self._send(command)
         if audio_source:
             self._send(["audio-add", audio_source, "select"])
@@ -3954,6 +4005,10 @@ class MpvEngine(QObject):
                 self.finished.emit()
             elif reason == "error":
                 self.failed.emit("mpv: ошибка воспроизведения")
+        elif event == "property-change" and payload.get("name") == "playlist-pos":
+            value = payload.get("data")
+            if value is not None:
+                self.playlist_pos_changed.emit(int(value))
         elif event == "property-change" and payload.get("name") == "metadata":
             data = payload.get("data") or {}
             title = str(data.get("icy-title") or data.get("StreamTitle") or "").strip()
@@ -5584,6 +5639,9 @@ class MusicWidget(QMainWindow):
         self._video_worker: Optional[VideoDownloadWorker] = None
         self._stream_worker: Optional[StreamResolveWorker] = None
         self._resume_position_ms = 0
+        self._prefetched_song: Optional[Song] = None
+        self._prefetched_file: Optional[str] = None
+        self._prefetch_worker: Optional[DownloadWorker] = None
         self._local_video_worker: Optional[VideoPrepareWorker] = None
         self._video_pending_id: Optional[str] = None
         self._audio_dir = str(Path(self._temp_dir) / "audio")
@@ -5592,6 +5650,8 @@ class MusicWidget(QMainWindow):
         self._build_ui()
         if hasattr(self.player, "metadata_changed"):
             self.player.metadata_changed.connect(self._on_stream_metadata)
+        if hasattr(self.player, "track_started"):
+            self.player.track_started.connect(self._on_mpv_track_started)
         self._lyrics_screen.slider_vol.setValue(self._volume)
         self._apply_style()
         self._build_tray()
@@ -6536,6 +6596,7 @@ class MusicWidget(QMainWindow):
         self, song: Song, _push_back: bool = True, _from_radio: bool = False
     ) -> None:
         log_video(f"play_song id={song.video_id} title={song.title}")
+        self._clear_prefetch()
         if not _from_radio and self._radio_enabled:
             # пользователь сам выбрал трек - радио не должно продолжать играть
             self._radio_enabled = False
@@ -6706,6 +6767,7 @@ class MusicWidget(QMainWindow):
             return
         if self.current_song.source == "radio" and self.current_song.source_url:
             if self.player.is_playing:
+                self._clear_prefetch()
                 self.player.stop()
                 self.btn_play.setText("▶")
                 self.lbl_status.setText("Радио на паузе")
@@ -6843,6 +6905,87 @@ class MusicWidget(QMainWindow):
             self._radio_waiting = False
             self._play_next_radio(refetch=False)
 
+    def _clear_prefetch(self) -> None:
+        self._prefetched_song = None
+        self._prefetched_file = None
+        if hasattr(self.player, "clear_playlist"):
+            self.player.clear_playlist()
+
+    def _maybe_prefetch_next(self) -> None:
+        """За 25 с до конца ставит следующий трек радио в плейлист mpv."""
+        if not self._mpv_audio or self._video_active:
+            return
+        if self._prefetched_song is not None or self._prefetch_worker is not None:
+            return
+        if not self._radio_enabled or not self._radio_queue:
+            return
+        if not self.player.is_playing or self.player.paused:
+            return
+        duration = self.player.duration_ms()
+        position = self.player.position_ms()
+        if duration <= 0 or position <= 0:
+            return
+        remaining = duration - position
+        if remaining > 25000 or remaining < 1500:
+            return
+        candidate = self._radio_queue[0]
+        if candidate.source == "radio" and candidate.source_url:
+            self._on_prefetch_done((candidate.video_id, candidate.source_url, None))
+            return
+        self.lbl_status.setText("Готовлю следующий трек…")
+        self._prefetch_worker = DownloadWorker(
+            candidate, self._audio_dir, profile=self._audio_profile
+        )
+        self._prefetch_worker.finished.connect(self._on_prefetch_done)
+        self._track_worker(self._prefetch_worker)
+        self._prefetch_worker.start()
+
+    def _on_prefetch_done(self, result) -> None:
+        video_id, path, error = result
+        self._prefetch_worker = None
+        if not self.current_song or not self._radio_enabled:
+            return
+        if not self._radio_queue or self._radio_queue[0].video_id != video_id:
+            return
+        if error or not path:
+            log_video(f"prefetch failed {video_id}: {error}")
+            return
+        if hasattr(self.player, "preload_next") and self.player.preload_next(path):
+            self._prefetched_song = self._radio_queue[0]
+            self._prefetched_file = path
+            log_video(f"prefetched next track {video_id}")
+
+    def _on_mpv_track_started(self, index: int) -> None:
+        """mpv сам перешёл к предзагруженному треку - подхватываем его."""
+        if self._prefetched_song is None or index <= 0:
+            return
+        song = self._prefetched_song
+        path = self._prefetched_file or ""
+        self._prefetched_song = None
+        self._prefetched_file = None
+        if self._radio_queue and self._radio_queue[0].video_id == song.video_id:
+            self._radio_queue.pop(0)
+        self.current_song = song
+        song.liked = song.video_id in self._liked_ids()
+        self.btn_like.setText("♥" if song.liked else "♡")
+        self.lbl_now_title.setText(song.title)
+        self.lbl_now_artists.setText(song.artists or "—")
+        self.lbl_now_album.setText(song.album or "")
+        self.btn_play.setText("⏸")
+        self.lbl_status.setText("Играет ✅")
+        self._remember_played(song)
+        self._cover_loader = CoverLoader(song, COVER_SIZE, self.service)
+        self._cover_loader.finished.connect(self._on_cover_loaded)
+        self._cover_loader.start()
+        if self._lyrics_screen is not None:
+            self._lyrics_screen.show_song(song)
+            self._load_screen_cover(song)
+            self._load_lyrics(song.video_id)
+            if path:
+                self._start_envelope(song.video_id, path)
+        if self._radio_enabled and len(self._radio_queue) < 5:
+            self._refill_radio_queue_async()
+
     def _on_stream_metadata(self, title: str) -> None:
         """Название текущего трека из потока радио (icy-title)."""
         if not self.current_song or self.current_song.source != "radio":
@@ -6854,6 +6997,7 @@ class MusicWidget(QMainWindow):
         if self._video_active:
             self._was_playing = False
             return
+        self._maybe_prefetch_next()
         playing = self.player.is_playing
         if self._was_playing and not playing and not self.player.paused:
             is_radio = bool(self.current_song and self.current_song.source == "radio")
@@ -7125,6 +7269,7 @@ class MusicWidget(QMainWindow):
             log_video(f"stream resolve failed: {error}")
             self._start_video_download(self.current_song, allow_stream=False)
             return
+        self._clear_prefetch()
         self.player.stop()
         self._video_active = True
         self._radio_waiting = False
@@ -7156,6 +7301,7 @@ class MusicWidget(QMainWindow):
                 self._lyrics_screen.btn_video.blockSignals(False)
             self._start_audio(self.current_song)
             return
+        self._clear_prefetch()
         self.player.stop()
         self._video_active = True
         self._current_video_file = path

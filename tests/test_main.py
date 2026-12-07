@@ -1486,6 +1486,28 @@ def test_mpv_end_file_reasons(qapp):
     assert events == ["finished", "failed:mpv: ошибка воспроизведения"]
 
 
+def test_mpv_load_append_keeps_channels(qapp):
+    """Предзагрузка (append) не сбрасывает каналы текущего файла."""
+    engine = main.MpvEngine(None)
+    engine._source_channels = 4
+    engine.load("http://a", append=True)
+    assert engine._source_channels == 4
+    assert ["loadfile", "http://a", "append"] in engine._queue
+    engine.load("http://b")
+    assert engine._source_channels == 0
+    assert ["loadfile", "http://b", "replace"] in engine._queue
+
+
+def test_mpv_playlist_pos_event(qapp):
+    """playlist-pos из mpv - источник истины о текущем треке."""
+    engine = main.MpvEngine(None)
+    positions = []
+    engine.playlist_pos_changed.connect(positions.append)
+    engine._handle({"event": "property-change", "name": "playlist-pos", "data": 1})
+    engine._handle({"event": "property-change", "name": "playlist-pos", "data": 2})
+    assert positions == [1, 2]
+
+
 def test_mpv_metadata_signal(qapp):
     """icy-title из метаданных потока доходит до UI."""
     engine = main.MpvEngine(None)
