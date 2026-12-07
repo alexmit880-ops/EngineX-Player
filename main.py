@@ -666,6 +666,18 @@ def draw_icon(
     elif kind == "mix":
         p.drawEllipse(QPointF(0.38 * u, 0.5 * u), 0.2 * u, 0.2 * u)
         p.drawEllipse(QPointF(0.62 * u, 0.5 * u), 0.2 * u, 0.2 * u)
+    elif kind == "note":
+        p.setBrush(QBrush(col))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QPointF(0.34 * u, 0.72 * u), 0.12 * u, 0.09 * u)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawLine(pt(0.45, 0.71), pt(0.45, 0.24))
+        p.drawLine(pt(0.45, 0.24), pt(0.72, 0.32))
+        p.drawLine(pt(0.72, 0.32), pt(0.72, 0.52))
+        p.setBrush(QBrush(col))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QPointF(0.61 * u, 0.55 * u), 0.11 * u, 0.08 * u)
     elif kind == "home":
         p.drawLine(pt(0.18, 0.5), pt(0.5, 0.2))
         p.drawLine(pt(0.5, 0.2), pt(0.82, 0.5))
@@ -3575,6 +3587,13 @@ class SongListWidget(QListWidget):
         self.addItem(item)
         self.setItemWidget(item, w)
 
+    def set_playing(self, video_id: Optional[str]) -> None:
+        """Подсвечивает строку текущего трека."""
+        for i in range(self.count()):
+            row = self.itemWidget(self.item(i))
+            if isinstance(row, SongRow):
+                row.set_playing(video_id is not None and row.song.video_id == video_id)
+
 
 class SongRow(QFrame):
     clicked = pyqtSignal(Song)
@@ -3582,12 +3601,30 @@ class SongRow(QFrame):
     def __init__(self, song: Song) -> None:
         super().__init__()
         self.song = song
+        self._playing = False
         self.setFixedHeight(44)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._set_style(hover=False)
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(10, 4, 10, 4)
+        lay.setContentsMargins(8, 4, 10, 4)
         lay.setSpacing(10)
+
+        # обложка-заглушка: градиент по названию + первая буква
+        import colorsys
+
+        hue = (sum(ord(c) for c in song.title) * 37) % 360
+        r1, g1, b1 = colorsys.hls_to_rgb(hue / 360.0, 0.34, 0.5)
+        r2, g2, b2 = colorsys.hls_to_rgb(((hue + 40) % 360) / 360.0, 0.22, 0.55)
+        self.tile = QLabel((song.title or "?")[:1].upper())
+        self.tile.setFixedSize(36, 36)
+        self.tile.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.tile.setStyleSheet(
+            "border-radius:8px; color:#fff; font-weight:700; font-size:14px;"
+            "background: qlineargradient(x1:0,y1:0,x2:1,y2:1,"
+            f"stop:0 rgb({int(r1 * 255)},{int(g1 * 255)},{int(b1 * 255)}),"
+            f"stop:1 rgb({int(r2 * 255)},{int(g2 * 255)},{int(b2 * 255)}));"
+        )
+        lay.addWidget(self.tile)
 
         self.title = QLabel(song.title)
         self.title.setStyleSheet("color: #fff; font-weight: 600; font-size: 13px;")
@@ -3613,11 +3650,26 @@ class SongRow(QFrame):
         lay.addWidget(dur)
 
     def _set_style(self, hover: bool = False) -> None:
-        bg = "rgba(255,255,255,0.10)" if hover else "transparent"
+        if self._playing:
+            bg = "rgba(244,63,94,0.18)"
+        else:
+            bg = "rgba(255,255,255,0.10)" if hover else "transparent"
         self.setStyleSheet(
             f"""
             SongRow {{ background: {bg}; border-radius: 8px; }}
         """
+        )
+
+    def set_playing(self, playing: bool) -> None:
+        """Подсветка текущего трека в списке."""
+        if playing == self._playing:
+            return
+        self._playing = playing
+        self._set_style(hover=False)
+        self.title.setStyleSheet(
+            "color: #f43f5e; font-weight: 700; font-size: 13px;"
+            if playing
+            else "color: #fff; font-weight: 600; font-size: 13px;"
         )
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
@@ -4913,7 +4965,7 @@ class LyricsScreen(QWidget):
             self.lbl_cover.setText("")
         else:
             self.lbl_cover.setPixmap(QPixmap())
-            self.lbl_cover.setText("🎵")
+            self.lbl_cover.setPixmap(draw_icon("note", 64, "#666"))
 
     def set_lyrics(
         self, plain: str, timed: list[tuple[float, str]], message: str = ""
@@ -6217,7 +6269,7 @@ class MusicWidget(QMainWindow):
 
         # заголовок
         head = QHBoxLayout()
-        self.lbl_title = QLabel("🎵 YouTube Music")
+        self.lbl_title = QLabel(APP_TITLE)
         self.lbl_title.setStyleSheet("color:#fff; font-size:16px; font-weight:700;")
         self.btn_settings = QPushButton("⚙")
         self.btn_settings.setFixedSize(28, 28)
@@ -7090,7 +7142,7 @@ class MusicWidget(QMainWindow):
         self.lbl_results.setText("Понравившиеся")
         self.list_results.clear()
         if not self._liked_songs:
-            self.lbl_status.setText("Пока пусто - жми ♡ у трека")
+            self.lbl_status.setText("Пока пусто — отметьте трек «Нравится»")
             return
         self.lbl_status.setText("")
         for song in self._liked_songs:
@@ -7308,6 +7360,8 @@ class MusicWidget(QMainWindow):
         song.liked = song.video_id in self._liked_ids()
         song.disliked = song.video_id in self._disliked_ids()
         self.current_song = song
+        for _song_list in (self.list_results, self.list_similar):
+            _song_list.set_playing(song.video_id)
         # видео включено, но окно видео/текста скрыто - открываем его
         if (
             self._video_enabled
@@ -7370,7 +7424,7 @@ class MusicWidget(QMainWindow):
             if self.player.play_stream(song.source_url):
                 self._current_file = song.source_url
                 self._set_play_icon(True)
-                self.lbl_status.setText("Радио играет ✅")
+                self.lbl_status.setText("Радио играет")
             else:
                 self.lbl_status.setText("Не удалось включить радио")
             return
@@ -7403,7 +7457,7 @@ class MusicWidget(QMainWindow):
             return
         if self.player.play_file(path):
             self._set_play_icon(True)
-            self.lbl_status.setText("Играет ✅")
+            self.lbl_status.setText("Играет")
         else:
             self.lbl_status.setText("Ошибка воспроизведения")
             self._set_play_icon(False)
@@ -7424,10 +7478,8 @@ class MusicWidget(QMainWindow):
             self.lbl_cover.setPixmap(pixmap)
             self.lbl_cover.setText("")
         else:
-            self.lbl_cover.setText("🎵")
-            self.lbl_cover.setStyleSheet(
-                "border-radius:8px; background:#222; color:#666; font-size:24px;"
-            )
+            self.lbl_cover.setPixmap(draw_icon("note", 32, "#666"))
+            self.lbl_cover.setStyleSheet("border-radius:8px; background:#222;")
             self.lbl_cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
     def _load_related(self, video_id: str) -> None:
@@ -7502,7 +7554,7 @@ class MusicWidget(QMainWindow):
             and self.player.play_file(self._current_file)
         ):
             self._set_play_icon(True)
-            self.lbl_status.setText("Играет ✅")
+            self.lbl_status.setText("Играет")
             return
         # иначе качаем трек заново
         self.lbl_status.setText("Загружаю трек…")
@@ -7687,13 +7739,15 @@ class MusicWidget(QMainWindow):
         if self._radio_queue and self._radio_queue[0].video_id == song.video_id:
             self._radio_queue.pop(0)
         self.current_song = song
+        for _song_list in (self.list_results, self.list_similar):
+            _song_list.set_playing(song.video_id)
         song.liked = song.video_id in self._liked_ids()
         self._set_like_icon(song.liked)
         self.lbl_now_title.setText(song.title)
         self.lbl_now_artists.setText(song.artists or "—")
         self.lbl_now_album.setText(song.album or "")
         self._set_play_icon(True)
-        self.lbl_status.setText("Играет ✅")
+        self.lbl_status.setText("Играет")
         self._remember_played(song)
         self._cover_loader = CoverLoader(song, COVER_SIZE, self.service)
         self._cover_loader.finished.connect(self._on_cover_loaded)
@@ -7758,7 +7812,7 @@ class MusicWidget(QMainWindow):
         self._liked_songs = set_liked_in_list(self._liked_songs, song, song.liked)
         self._save_liked_songs()
         self._set_like_icon(song.liked)
-        self.lbl_status.setText("В понравившихся ❤" if song.liked else "")
+        self.lbl_status.setText("В понравившихся" if song.liked else "")
         if getattr(self, "_showing_liked", False):
             self._show_liked()
         if self._view == "library":
@@ -7783,7 +7837,7 @@ class MusicWidget(QMainWindow):
             self._disliked_songs.insert(0, song)
         self._save_disliked_songs()
         self.btn_dislike.setChecked(song.disliked)
-        self.lbl_status.setText("Больше не рекомендую 👎" if song.disliked else "")
+        self.lbl_status.setText("Больше не рекомендую" if song.disliked else "")
         if self._view == "library":
             self._show_library(self._library_category)
 
@@ -7999,7 +8053,7 @@ class MusicWidget(QMainWindow):
             if self._resume_position_ms:
                 self._lyrics_screen._pending_seek_ms = self._resume_position_ms
                 self._resume_position_ms = 0
-        self.lbl_status.setText("Видео-поток 🎬")
+        self.lbl_status.setText("Видео-поток")
 
     def _on_video_downloaded(self, result) -> None:
         video_id, path, error, height, clip_id = result
@@ -8033,11 +8087,11 @@ class MusicWidget(QMainWindow):
             self._lyrics_screen.activateWindow()
         quality = f"{height}p" if height else "авто"
         if clip_id:
-            self.lbl_status.setText(f"Клип YouTube {quality} 🎬")
+            self.lbl_status.setText(f"Клип YouTube {quality}")
         elif getattr(self._video_worker, "art_track", False):
             self.lbl_status.setText("Обложка YouTube (клип не найден)")
         else:
-            self.lbl_status.setText(f"Видео {quality} 🎬")
+            self.lbl_status.setText(f"Видео {quality}")
 
     def _open_local_video_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -8076,7 +8130,7 @@ class MusicWidget(QMainWindow):
             return
         if self._lyrics_screen is not None:
             self._lyrics_screen.play_video(prepared)
-        self.lbl_status.setText("Видео H.264/AAC 🎬")
+        self.lbl_status.setText("Видео H.264/AAC")
 
     def _request_video(self) -> None:
         if not self.current_song:
