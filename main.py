@@ -6880,11 +6880,14 @@ class MusicWidget(QMainWindow):
             QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
                 background: transparent; }
 
-            QMenu { background:#1a1a20; border:1px solid #2e2e39;
+            QMenu { background:#23232b; color:#f4f4f7; border:1px solid #3a3a47;
                     border-radius:10px; padding:6px; }
             QMenu::item { padding:7px 18px; border-radius:6px; }
-            QMenu::item:selected { background: rgba(244,63,94,0.16); }
-            QMenu::separator { height:1px; background:#2e2e39; margin:6px 8px; }
+            QMenu::item:selected { background: rgba(244,63,94,0.24); color:#ffffff; }
+            QMenu::item:disabled { color:#70707d; }
+            QMenu::separator { height:1px; background:#3a3a47; margin:6px 8px; }
+            QComboBox QAbstractItemView { color:#f4f4f7; background:#23232b;
+                    border:1px solid #3a3a47; outline:0; }
             QToolTip { background:#2d2d38; color:#f4f4f7; border:1px solid #2e2e39;
                        padding:4px 8px; }
         """
