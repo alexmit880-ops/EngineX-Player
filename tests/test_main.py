@@ -1434,6 +1434,69 @@ def test_download_video_returns_mp4(tmp_path, monkeypatch):
     assert path is not None and path.endswith("vid123.mp4")
     assert calls["urls"][0].endswith("watch?v=vid123")
     assert calls["opts"]["merge_output_format"] == "mp4"
+    assert calls["opts"]["concurrent_fragment_downloads"] == 8
+
+
+def test_ensure_playable_skips_already_compatible(tmp_path, monkeypatch):
+    """Совместимый h264/aac mp4 не перепаковывается (экономия времени)."""
+    source = tmp_path / "clip.mp4"
+    source.write_bytes(b"x")
+    monkeypatch.setattr(main, "probe_media_codecs", lambda path: ("h264", "aac"))
+    monkeypatch.setattr(
+        main.subprocess, "run", lambda *a, **k: pytest.fail("remux не нужен")
+    )
+    assert main.ensure_playable_video(str(source), str(tmp_path)) == str(source)
+    assert not (tmp_path / "clip.playable.mp4").exists()
+
+
+def test_prune_video_cache_keeps_newest(tmp_path):
+    """Кэш видео ограничен: удаляются самые старые файлы."""
+    import os
+    import time
+
+    files = []
+    for index in range(3):
+        item = tmp_path / f"v{index}.mp4"
+        item.write_bytes(b"x" * 1000)
+        stamp = time.time() - (3 - index) * 100
+        os.utime(item, (stamp, stamp))
+        files.append(item)
+    removed = main.prune_video_cache(tmp_path, max_bytes=1500)
+    assert removed == 2
+    assert files[2].exists()
+    assert not files[0].exists() and not files[1].exists()
+
+
+def test_auto_video_height_caches_speed(monkeypatch):
+    """Скорость сети меряется один раз, а не перед каждым треком."""
+    calls = {"extract": 0, "measure": 0}
+
+    class FakeYDL:
+        def __init__(self, opts):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=False):
+            calls["extract"] += 1
+            return {"formats": [{"url": "http://stream", "height": 360}]}
+
+    def fake_measure(url, headers=None):
+        calls["measure"] += 1
+        return 2_000_000
+
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", FakeYDL)
+    monkeypatch.setattr(main, "measure_speed_bps", fake_measure)
+    monkeypatch.setattr(main, "_SPEED_CACHE", {"ts": 0.0, "bps": 0.0})
+    first = main._auto_video_height("a")
+    second = main._auto_video_height("b")
+    assert first == second == 1080
+    assert calls["extract"] == 1
+    assert calls["measure"] == 1
 
 
 def test_download_video_uses_cache(tmp_path, monkeypatch):

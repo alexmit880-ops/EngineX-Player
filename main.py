@@ -1657,6 +1657,13 @@ def ensure_playable_video(path: str, out_dir: str) -> Optional[str]:
     log_video(f"codecs video={video_codec} audio={audio_codec}")
     if video_codec is None:
         return path  # не смогли определить - играем как есть
+    if (
+        video_codec == "h264"
+        and audio_codec in ("aac", "mp3")
+        and Path(path).suffix.lower() in (".mp4", ".m4v", ".mov")
+    ):
+        log_video("already playable - no remux")
+        return path
     target = Path(out_dir) / (Path(path).stem + ".playable.mp4")
     if target.exists():
         return str(target)
@@ -1685,8 +1692,17 @@ def _find_video_file(out_dir_p: Path, name: str) -> Optional[Path]:
     return None
 
 
+_SPEED_CACHE = {"ts": 0.0, "bps": 0.0}
+_SPEED_TTL = 300.0  # 5 минут: скорость сети не меняется от трека к треку
+
+
 def _auto_video_height(video_id: str) -> int:
-    """Оценивает скорость сети и выбирает высоту видео 360..1080."""
+    """Оценивает скорость сети и выбирает высоту видео 360..1080 (с кэшем)."""
+    import time
+
+    now = time.monotonic()
+    if _SPEED_CACHE["bps"] and now - _SPEED_CACHE["ts"] < _SPEED_TTL:
+        return pick_auto_height(_SPEED_CACHE["bps"])
     opts = {"quiet": True, "no_warnings": True, "noplaylist": True}
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -1700,6 +1716,8 @@ def _auto_video_height(video_id: str) -> int:
             return 720
         probe = min(formats, key=lambda f: f.get("height") or 9999)
         speed = measure_speed_bps(probe["url"], probe.get("http_headers"))
+        _SPEED_CACHE["ts"] = now
+        _SPEED_CACHE["bps"] = speed
         return pick_auto_height(speed)
     except Exception:
         return 720
@@ -1954,6 +1972,8 @@ def download_video(
         "no_warnings": True,
         "noprogress": True,
         "noplaylist": True,
+        # качаем несколько фрагментов одновременно - быстрее на любом канале
+        "concurrent_fragment_downloads": 8,
     }
     ffmpeg = _find_ffmpeg()
     if ffmpeg:
@@ -4515,7 +4535,7 @@ class MusicWidget(QMainWindow):
         self._local_video_worker: Optional[VideoPrepareWorker] = None
         self._video_pending_id: Optional[str] = None
         self._audio_dir = str(Path(self._temp_dir) / "audio")
-        self._video_dir = str(Path(self._temp_dir) / "video")
+        self._video_dir = str(_video_cache_dir())
 
         self._build_ui()
         self._apply_style()
@@ -6535,6 +6555,34 @@ def _focus_existing_window() -> bool:
     return True
 
 
+def _video_cache_dir() -> Path:
+    """Постоянный кэш скачанных видео (переживает перезапуск)."""
+    folder = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / (
+        "SubQ/YouTubeMusicWidget/video_cache"
+    )
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def prune_video_cache(folder: Path, max_bytes: int = 2_000_000_000) -> int:
+    """Удаляет самые старые видео, пока кэш не влезет в лимит."""
+    files = sorted(
+        (f for f in folder.glob("*") if f.is_file()),
+        key=lambda f: f.stat().st_mtime,
+    )
+    total = sum(f.stat().st_size for f in files)
+    removed = 0
+    for f in files:
+        if total <= max_bytes:
+            break
+        size = f.stat().st_size
+        with contextlib.suppress(OSError):
+            f.unlink()
+            total -= size
+            removed += 1
+    return removed
+
+
 def _clean_old_temp_dirs(max_age_hours: int = 24) -> None:
     """Удаляет временные папки прошлых запусков (после падений они остаются)."""
     import time
@@ -6567,6 +6615,7 @@ def main() -> None:
         return
 
     _clean_old_temp_dirs()
+    prune_video_cache(_video_cache_dir())
 
     server = QLocalServer()
     if not server.listen(SINGLE_INSTANCE_KEY):
