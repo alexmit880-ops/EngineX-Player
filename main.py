@@ -1415,9 +1415,28 @@ def mpv_audio_chain(
     return "lavfi=[" + ",".join(parts) + "]"
 
 
+def apply_mpv_audio(engine, settings, source_channels: int) -> None:
+    """Применяет профиль/5.1/калибровку/DRC к mpv-движку (видео или музыке)."""
+    profile = str(settings.value("audio_profile", "stereo") or "stereo")
+    surround = str(settings.value("mpv_51", "false")).lower() == "true"
+    drc = str(settings.value("ac3_drc", "movie") or "movie")
+    drc_scale = {"off": 0.0, "movie": 0.5, "night": 1.0}.get(drc, 0.5)
+    engine.set_property("ad-lavc-o", f"drc_scale={drc_scale}")
+    if surround:
+        dist, trim, center = load_calibration(settings)
+        engine.set_audio_filter(
+            mpv_audio_chain(True, source_channels, profile, dist, trim, center)
+        )
+        engine.set_audio_channels("5.1")
+    else:
+        # stereowiden/crossfeed - только для стерео/наушников
+        engine.set_audio_filter(mpv_audio_filter(profile))
+        engine.set_audio_channels("auto")
+
+
 def mpv_launch_args(
     exe: str,
-    hwnd: int,
+    hwnd: Optional[int],
     pipe: str,
     volume: int = 80,
     audio_filter: str = "",
@@ -1436,7 +1455,6 @@ def mpv_launch_args(
         "--osd-level=0",
         "--no-border",
         "--no-window-dragging",
-        f"--wid={int(hwnd)}",
         f"--input-ipc-server={pipe}",
         f"--volume={int(volume)}",
         f"--audio-channels={audio_channels}",
@@ -1455,6 +1473,11 @@ def mpv_launch_args(
         "--hdr-compute-peak=yes",
         "--icc-profile-auto=yes",
     ]
+    if hwnd is not None:
+        args.insert(1, f"--wid={int(hwnd)}")
+    else:
+        # только звук: ни окна, ни видео-выхода
+        args.extend(["--no-video", "--audio-display=no", "--vid=no"])
     if audio_filter:
         args.append(f"--af={audio_filter}")
     return args
@@ -2868,6 +2891,123 @@ class AudioPlayer:
 # --------------------------------------------------------------------------- #
 # Список песен с кастомными строками
 # --------------------------------------------------------------------------- #
+class MpvAudioPlayer(QObject):
+    """Аудио-движок на mpv (музыка и радио) с API как у AudioPlayer."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.audio_profile = "cinema"
+        self._engine: Optional[MpvEngine] = None
+        self._paused = False
+        self._playing = False
+        self._current_file: Optional[str] = None
+        self._volume = 80
+
+    def available(self) -> bool:
+        return _find_mpv() is not None
+
+    def _ensure_engine(self) -> Optional[MpvEngine]:
+        if self._engine is None:
+            self._engine = MpvEngine(None, self)
+            self._engine.position_changed.connect(self._on_position)
+            self._engine.loaded.connect(self._on_loaded)
+            self._engine.finished.connect(self._on_finished)
+            self._engine.audio_params_changed.connect(self._on_channels)
+            self._engine.failed.connect(self._on_failed)
+        if not self._engine.start():
+            return None
+        return self._engine
+
+    def _on_position(self, _ms: int) -> None:
+        pass
+
+    def _on_loaded(self) -> None:
+        self._playing = True
+        self._paused = False
+
+    def _on_finished(self) -> None:
+        self._playing = False
+
+    def _on_failed(self, message: str) -> None:
+        log_video(f"mpv audio failed: {message}")
+        self._playing = False
+
+    def _on_channels(self, _channels: int) -> None:
+        self.apply_audio_settings()
+
+    def apply_audio_settings(self) -> None:
+        if self._engine is None or not self._engine.is_running():
+            return
+        apply_mpv_audio(
+            self._engine,
+            QSettings("SubQ", "YouTubeMusicWidget"),
+            self._engine.audio_source_channels(),
+        )
+
+    # ----- API как у AudioPlayer -----
+    def position_ms(self) -> int:
+        return self._engine.position_ms() if self._engine else -1
+
+    def play_file(self, path: str) -> bool:
+        engine = self._ensure_engine()
+        if engine is None:
+            return False
+        engine.set_volume(self._volume)
+        self.apply_audio_settings()
+        engine.load(path)
+        self._current_file = path
+        self._paused = False
+        return True
+
+    def play_stream(self, url: str) -> bool:
+        engine = self._ensure_engine()
+        if engine is None:
+            return False
+        # обрывы сети не должны убивать радио-поток
+        engine.set_property(
+            "stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5"
+        )
+        engine.set_property("cache-secs", 10)
+        engine.set_volume(self._volume)
+        self.apply_audio_settings()
+        engine.load(url)
+        self._current_file = url
+        self._paused = False
+        return True
+
+    def toggle_pause(self) -> None:
+        if self._engine is None:
+            return
+        playing = self._engine.toggle_pause()
+        self._paused = not playing
+
+    def stop(self) -> None:
+        if self._engine is not None:
+            self._engine.stop_media()
+        self._playing = False
+        self._current_file = None
+        self._paused = False
+
+    def close(self) -> None:
+        """Завершает процесс mpv при выходе из приложения."""
+        if self._engine is not None:
+            self._engine.stop()
+            self._engine = None
+
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
+    @property
+    def is_playing(self) -> bool:
+        return bool(
+            self._playing
+            and not self._paused
+            and self._engine is not None
+            and self._engine.is_running()
+        )
+
+
 class SongListWidget(QListWidget):
     song_clicked = pyqtSignal(Song)
 
@@ -3498,7 +3638,7 @@ class MpvEngine(QObject):
             return False
         MpvEngine._PIPE_COUNTER += 1
         self._pipe = f"ytmw_mpv_{os.getpid()}_{MpvEngine._PIPE_COUNTER}"
-        hwnd = int(self._target.winId())
+        hwnd = int(self._target.winId()) if self._target is not None else None
         args = mpv_launch_args(exe, hwnd, "\\\\.\\pipe\\" + self._pipe, self._volume)
         try:
             self._process = subprocess.Popen(
@@ -3568,6 +3708,12 @@ class MpvEngine(QObject):
         self._buffer = b""
         self._duration_ms = 0
         self._position_ms = 0
+
+    def stop_media(self) -> None:
+        """Останавливает текущий файл, не завершая процесс mpv."""
+        self._send(["stop"])
+        self._position_ms = 0
+        self._duration_ms = 0
 
     # ----- команды -----
     def _send(self, command: list, request_id: Optional[int] = None) -> None:
@@ -4390,29 +4536,11 @@ class LyricsScreen(QWidget):
     def _apply_mpv_audio(self) -> None:
         if self._mpv is None:
             return
-        settings = QSettings("SubQ", "YouTubeMusicWidget")
-        profile = str(settings.value("audio_profile", "stereo") or "stereo")
-        surround = str(settings.value("mpv_51", "false")).lower() == "true"
-        drc = str(settings.value("ac3_drc", "movie") or "movie")
-        drc_scale = {"off": 0.0, "movie": 0.5, "night": 1.0}.get(drc, 0.5)
-        self._mpv.set_property("ad-lavc-o", f"drc_scale={drc_scale}")
-        if surround:
-            dist, trim, center = load_calibration(settings)
-            self._mpv.set_audio_filter(
-                mpv_audio_chain(
-                    True,
-                    self._mpv.audio_source_channels(),
-                    profile,
-                    dist,
-                    trim,
-                    center,
-                )
-            )
-            self._mpv.set_audio_channels("5.1")
-        else:
-            # stereowiden/crossfeed - только для стерео/наушников
-            self._mpv.set_audio_filter(mpv_audio_filter(profile))
-            self._mpv.set_audio_channels("auto")
+        apply_mpv_audio(
+            self._mpv,
+            QSettings("SubQ", "YouTubeMusicWidget"),
+            self._mpv.audio_source_channels(),
+        )
 
     def _on_audio_params(self, _channels: int) -> None:
         settings = QSettings("SubQ", "YouTubeMusicWidget")
@@ -5207,7 +5335,12 @@ class MusicWidget(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.service = YTMusicService()
-        self.player = AudioPlayer()
+        _prefs = QSettings("SubQ", "YouTubeMusicWidget")
+        self._mpv_audio = (
+            str(_prefs.value("mpv_audio", "false")).lower() == "true"
+            and _find_mpv() is not None
+        )
+        self.player = MpvAudioPlayer(self) if self._mpv_audio else AudioPlayer()
         self.current_song: Optional[Song] = None
         self._drag_pos: Optional[QPoint] = None
         self._search_worker: Optional[SearchWorker] = None
@@ -7178,6 +7311,12 @@ class MusicWidget(QMainWindow):
         surround.triggered.connect(self._toggle_mpv_51)
         calibration = audio.addAction("Калибровка 5.1…")
         calibration.triggered.connect(self._show_calibration)
+        mpv_audio = audio.addAction("Музыка через mpv (без pygame)")
+        mpv_audio.setCheckable(True)
+        mpv_audio.setChecked(
+            str(self.settings.value("mpv_audio", "false")).lower() == "true"
+        )
+        mpv_audio.triggered.connect(self._toggle_mpv_audio)
         video_menu = menu.addMenu("Видео")
         stream = video_menu.addAction("Смотреть сразу (поток)")
         stream.setCheckable(True)
@@ -7194,8 +7333,7 @@ class MusicWidget(QMainWindow):
         self._audio_profile = profile
         self.settings.setValue("audio_profile", profile)
         self.player.audio_profile = profile
-        if self._lyrics_screen is not None:
-            self._lyrics_screen._apply_mpv_audio()
+        self._refresh_mpv_audio()
         labels = {"stereo": "Стерео", "cinema": "Кино", "headphones": "Наушники"}
         self.lbl_status.setText(f"Звук: {labels[profile]}")
 
@@ -7206,18 +7344,26 @@ class MusicWidget(QMainWindow):
             "Видео: поток" if enabled else "Видео: с загрузкой и кэшем"
         )
 
+    def _toggle_mpv_audio(self, checked: bool) -> None:
+        self.settings.setValue("mpv_audio", "true" if checked else "false")
+        self.lbl_status.setText("Музыка через mpv: применится после перезапуска")
+
+    def _refresh_mpv_audio(self) -> None:
+        if self._lyrics_screen is not None:
+            self._lyrics_screen._apply_mpv_audio()
+        if hasattr(self.player, "apply_audio_settings"):
+            self.player.apply_audio_settings()
+
     def _show_calibration(self) -> None:
         dialog = MpvCalibrationDialog(self.settings, self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             dialog.save()
-            if self._lyrics_screen is not None:
-                self._lyrics_screen._apply_mpv_audio()
+            self._refresh_mpv_audio()
             self.lbl_status.setText("Звук: калибровка 5.1 применена")
 
     def _toggle_mpv_51(self, checked: bool) -> None:
         self.settings.setValue("mpv_51", "true" if checked else "false")
-        if self._lyrics_screen is not None:
-            self._lyrics_screen._apply_mpv_audio()
+        self._refresh_mpv_audio()
         self.lbl_status.setText(
             "Звук видео: 5.1" if checked else "Звук видео: как в системе"
         )
@@ -7302,6 +7448,8 @@ class MusicWidget(QMainWindow):
             self._lyrics_screen.stop_video()
         with contextlib.suppress(Exception):
             self.player.stop()
+        if hasattr(self.player, "close"):
+            self.player.close()
         for worker in getattr(self, "_bg_workers", []):
             if worker.isRunning():
                 worker.wait(1000)

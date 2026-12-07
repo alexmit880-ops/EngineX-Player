@@ -1451,6 +1451,60 @@ def test_mpv_launch_args_embedding():
     assert "--audio-channels=auto" in no_filter
 
 
+def test_mpv_launch_args_audio_only():
+    """Без окна mpv запускается в аудио-режиме: без --wid и без видео."""
+    args = main.mpv_launch_args("mpv.exe", None, r"\\.\pipe\a")
+    assert not any(a.startswith("--wid=") for a in args)
+    assert "--no-video" in args
+    assert "--vid=no" in args
+    assert "--audio-display=no" in args
+    with_window = main.mpv_launch_args("mpv.exe", 42, r"\\.\pipe\b")
+    assert "--wid=42" in with_window
+    assert "--no-video" not in with_window
+
+
+def test_apply_mpv_audio_surround_chain():
+    """Общая настройка звука: 5.1 собирает цепочку, стерео - только профиль."""
+
+    class FakeEngine:
+        def __init__(self):
+            self.props = {}
+            self.af = None
+            self.channels = None
+
+        def set_property(self, name, value):
+            self.props[name] = value
+
+        def set_audio_filter(self, name):
+            self.af = name
+
+        def set_audio_channels(self, channels):
+            self.channels = channels
+
+    class FakeSettings:
+        def __init__(self, data):
+            self.data = data
+
+        def value(self, key, default=None):
+            return self.data.get(key, default)
+
+    engine = FakeEngine()
+    main.apply_mpv_audio(
+        engine, FakeSettings({"mpv_51": "true", "audio_profile": "cinema"}), 2
+    )
+    assert engine.channels == "5.1"
+    assert "surround" in engine.af
+    assert "stereowiden" not in engine.af
+    assert engine.props["ad-lavc-o"] == "drc_scale=0.5"
+
+    engine = FakeEngine()
+    main.apply_mpv_audio(
+        engine, FakeSettings({"mpv_51": "false", "audio_profile": "cinema"}), 2
+    )
+    assert engine.channels == "auto"
+    assert engine.af == "stereowiden"
+
+
 def test_find_mpv_from_path(monkeypatch):
     """mpv находится через PATH."""
     monkeypatch.setattr(main.shutil, "which", lambda name: r"C:\mpv\mpv.exe")
