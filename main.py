@@ -3614,6 +3614,7 @@ class MpvEngine(QObject):
     finished = pyqtSignal()
     failed = pyqtSignal(str)
     metadata_changed = pyqtSignal(str)  # icy-title интернет-радио
+    surround_unavailable = pyqtSignal(int)  # устройство не дало 6 каналов
 
     _PIPE_COUNTER = 0
 
@@ -3627,6 +3628,7 @@ class MpvEngine(QObject):
         self._duration_ms = 0
         self._position_ms = 0
         self._source_channels = 0
+        self._requested_channels = ""
         self._paused = False
         self._muted = False
         self._volume = 80
@@ -3798,7 +3800,10 @@ class MpvEngine(QObject):
         self._send(["get_property", "af"], request_id=10)
 
     def set_audio_channels(self, channels: str) -> None:
+        self._requested_channels = channels
         self._send(["set_property", "audio-channels", channels])
+        # проверяем реальный выход устройства, а не только запрос
+        self._send(["get_property", "audio-out-params"], request_id=11)
 
     def position_ms(self) -> int:
         return self._position_ms
@@ -3856,6 +3861,17 @@ class MpvEngine(QObject):
                 f"channels={params.get('channel-count')} "
                 f"rate={params.get('sample-rate')}"
             )
+        elif request == 11 and isinstance(payload.get("data"), dict):
+            params = payload["data"]
+            count = int(params.get("channel-count") or 0)
+            log_video(
+                "mpv audio-out-params "
+                f"channels={count} format={params.get('format')} "
+                f"rate={params.get('sample-rate')}"
+            )
+            if self._requested_channels == "5.1" and count not in (0, 6):
+                log_video(f"mpv 5.1 недоступно: устройство выдаёт {count} каналов")
+                self.surround_unavailable.emit(count)
         elif request == 10:
             log_video(f"mpv af accepted={payload.get('data')!r} error={payload.get('error')}")
         elif request == 8 and isinstance(payload.get("data"), list):
@@ -4534,6 +4550,7 @@ class LyricsScreen(QWidget):
         self._mpv.finished.connect(self.video_finished.emit)
         self._mpv.failed.connect(self._on_mpv_failed)
         self._mpv.audio_params_changed.connect(self._on_audio_params)
+        self._mpv.surround_unavailable.connect(self._on_surround_unavailable)
 
     def play_stream(self, video_url: str, audio_url: str, headers: list) -> None:
         """Мгновенный старт: mpv играет прямые потоки, пока ничего не скачано."""
@@ -4577,6 +4594,11 @@ class LyricsScreen(QWidget):
             self._mpv,
             QSettings("SubQ", "YouTubeMusicWidget"),
             self._mpv.audio_source_channels(),
+        )
+
+    def _on_surround_unavailable(self, channels: int) -> None:
+        self.set_video_status(
+            f"5.1 недоступно: колонки в режиме {channels} каналов"
         )
 
     def _on_audio_params(self, _channels: int) -> None:
@@ -7384,7 +7406,7 @@ class MusicWidget(QMainWindow):
                 lambda _checked=False, k=key: self._set_audio_profile(k)
             )
         audio.addSeparator()
-        surround = audio.addAction("5.1 объёмный звук (если колонки поддерживают)")
+        surround = audio.addAction("5.1 объёмный звук")
         surround.setCheckable(True)
         surround.setChecked(
             str(self.settings.value("mpv_51", "false")).lower() == "true"
@@ -7393,9 +7415,9 @@ class MusicWidget(QMainWindow):
         upmix_menu = audio.addMenu("Апмикс стерео в 5.1")
         current_upmix = str(self.settings.value("upmix_mode", "auto") or "auto")
         for key, label in (
-            ("auto", "Авто (только стерео-источники)"),
-            ("always", "Всегда (даже если каналы неизвестны)"),
-            ("off", "Выключено"),
+            ("auto", "авто (стерео → 5.1)"),
+            ("always", "всегда"),
+            ("off", "выкл (только FL/FR)"),
         ):
             action = upmix_menu.addAction(label)
             action.setCheckable(True)
@@ -7405,7 +7427,7 @@ class MusicWidget(QMainWindow):
             )
         calibration = audio.addAction("Калибровка 5.1…")
         calibration.triggered.connect(self._show_calibration)
-        mpv_audio = audio.addAction("Музыка через mpv (без pygame)")
+        mpv_audio = audio.addAction("Музыка через mpv (без pygame) — после перезапуска")
         mpv_audio.setCheckable(True)
         mpv_audio.setChecked(
             str(self.settings.value("mpv_audio", "false")).lower() == "true"
@@ -7464,6 +7486,13 @@ class MusicWidget(QMainWindow):
     def _toggle_mpv_51(self, checked: bool) -> None:
         self.settings.setValue("mpv_51", "true" if checked else "false")
         self._refresh_mpv_audio()
+        if checked and not self._mpv_audio:
+            # pygame про 5.1 не знает: без mpv-режима настройка была бы вхолостую
+            self.settings.setValue("mpv_audio", "true")
+            self.lbl_status.setText(
+                "5.1: включил «Музыка через mpv» — перезапустите приложение"
+            )
+            return
         self.lbl_status.setText(
             "Звук видео: 5.1" if checked else "Звук видео: как в системе"
         )
