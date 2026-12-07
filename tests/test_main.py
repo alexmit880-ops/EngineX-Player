@@ -1412,6 +1412,49 @@ def test_prune_audio_cache_alias(tmp_path):
     assert new.exists() and not old.exists()
 
 
+def test_archive_best_audio():
+    """Из файлов Internet Archive выбирается самый крупный аудиофайл."""
+    files = [
+        {"name": "small.mp3", "size": "100"},
+        {"name": "big.flac", "size": "900"},
+        {"name": "cover.jpg", "size": "5000"},
+        {"name": "mid.opus", "size": "500"},
+    ]
+    assert main.archive_best_audio(files) == "big.flac"
+    assert main.archive_best_audio([{"name": "x.txt", "size": "1"}]) is None
+    assert main.archive_best_audio([{"name": "a.mp3"}]) == "a.mp3"
+
+
+def test_archive_search_parses(monkeypatch):
+    """Ответ API Internet Archive превращается в список элементов."""
+
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "response": {
+                    "docs": [
+                        {
+                            "identifier": "item1",
+                            "title": "T1",
+                            "creator": ["A", "B"],
+                        },
+                        {"identifier": "item2", "title": "T2"},
+                        {"title": "no id"},
+                    ]
+                }
+            }
+
+    monkeypatch.setattr(main.requests, "get", lambda *a, **k: Response())
+    results = main.archive_search("jazz")
+    assert results == [
+        {"identifier": "item1", "title": "T1", "creator": "A, B"},
+        {"identifier": "item2", "title": "T2", "creator": ""},
+    ]
+
+
 def test_pick_url_media_video_and_audio():
     """Ссылка: выбираются H.264-видео и лучшее аудио, метаданные для UI."""
     info = {

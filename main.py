@@ -2603,6 +2603,93 @@ def pick_url_media(info: dict) -> Optional[dict]:
     }
 
 
+SERVICES = (
+    ("Bandcamp", "https://bandcamp.com/discover", "музыка независимых артистов"),
+    ("Mixcloud", "https://www.mixcloud.com/discover/", "DJ-сеты и радиошоу"),
+    ("Audius", "https://audius.co/", "децентрализованная музыка"),
+    (
+        "Internet Archive",
+        "https://archive.org/details/audio",
+        "концерты и старые записи",
+    ),
+    ("Jamendo", "https://www.jamendo.com/", "музыка под свободными лицензиями"),
+    ("Free Music Archive", "https://freemusicarchive.org/", "свободная музыка"),
+    ("NTS Radio", "https://www.nts.live/", "радио с архивом шоу"),
+    ("SomaFM", "https://somafm.com/", "радио без рекламы"),
+    ("Radio Paradise", "https://radioparadise.com/", "радио, есть FLAC"),
+    ("Vimeo", "https://vimeo.com/watch", "видео"),
+    ("Dailymotion", "https://www.dailymotion.com/", "видео"),
+    ("PeerTube", "https://joinpeertube.org/", "независимые видео-серверы"),
+    ("Odysee", "https://odysee.com/", "альтернативная видеоплатформа"),
+)
+
+ARCHIVE_AUDIO_EXTS = (".mp3", ".flac", ".ogg", ".m4a", ".opus", ".wav")
+
+
+def archive_search(query: str, limit: int = 15) -> list[dict]:
+    """Ищет аудио на Internet Archive: [{identifier, title, creator}]."""
+    params = {
+        "q": f"{query} AND mediatype:(audio)",
+        "fl[]": ["identifier", "title", "creator"],
+        "rows": int(limit),
+        "page": 1,
+        "output": "json",
+    }
+    response = requests.get(
+        "https://archive.org/advancedsearch.php", params=params, timeout=(10, 20)
+    )
+    response.raise_for_status()
+    docs = ((response.json() or {}).get("response") or {}).get("docs") or []
+    results: list[dict] = []
+    for doc in docs:
+        if not isinstance(doc, dict) or not doc.get("identifier"):
+            continue
+        creator = doc.get("creator")
+        if isinstance(creator, list):
+            creator = ", ".join(str(x) for x in creator)
+        results.append(
+            {
+                "identifier": str(doc["identifier"]),
+                "title": str(doc.get("title") or doc["identifier"]),
+                "creator": str(creator or ""),
+            }
+        )
+    return results
+
+
+def archive_best_audio(files: list[dict]) -> Optional[str]:
+    """Имя самого крупного аудиофайла элемента (mp3/flac/opus...)."""
+    best: tuple[int, str] = (0, "")
+    for entry in files:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "")
+        if not name.lower().endswith(ARCHIVE_AUDIO_EXTS):
+            continue
+        try:
+            size = int(entry.get("size") or 0)
+        except (TypeError, ValueError):
+            size = 0
+        if size >= best[0]:
+            best = (size, name)
+    return best[1] or None
+
+
+def archive_item_audio_url(identifier: str) -> Optional[str]:
+    """Прямая ссылка на аудиофайл элемента Internet Archive."""
+    from urllib.parse import quote
+
+    response = requests.get(
+        f"https://archive.org/metadata/{identifier}", timeout=(10, 30)
+    )
+    response.raise_for_status()
+    data = response.json() or {}
+    name = archive_best_audio(list(data.get("files") or []))
+    if not name:
+        return None
+    return f"https://archive.org/download/{identifier}/{quote(name)}"
+
+
 def download_video(
     video_id: str,
     out_dir: str,
@@ -3078,6 +3165,45 @@ class PlaylistTracksWorker(QThread):
             )
         except Exception as exc:
             self.finished.emit((self.playlist_id, exc))
+
+
+class ArchiveSearchWorker(QThread):
+    """Поиск аудио на Internet Archive."""
+
+    finished = pyqtSignal(object)  # (query, list[dict] | Exception)
+
+    def __init__(self, query: str) -> None:
+        super().__init__()
+        self.query = query
+
+    def run(self) -> None:
+        try:
+            self.finished.emit((self.query, archive_search(self.query)))
+        except Exception as exc:  # сеть, API
+            self.finished.emit((self.query, exc))
+
+
+class ArchiveItemWorker(QThread):
+    """Прямая аудио-ссылка для элемента Internet Archive."""
+
+    finished = pyqtSignal(object)  # (identifier, title, url | None, error | None)
+
+    def __init__(self, identifier: str, title: str) -> None:
+        super().__init__()
+        self.identifier = identifier
+        self.title = title
+
+    def run(self) -> None:
+        try:
+            url = archive_item_audio_url(self.identifier)
+            if url:
+                self.finished.emit((self.identifier, self.title, url, None))
+            else:
+                self.finished.emit(
+                    (self.identifier, self.title, None, "нет аудиофайлов")
+                )
+        except Exception as exc:
+            self.finished.emit((self.identifier, self.title, None, str(exc)))
 
 
 class UrlResolveWorker(QThread):
@@ -6286,6 +6412,8 @@ class MusicWidget(QMainWindow):
         self._video_worker: Optional[VideoDownloadWorker] = None
         self._stream_worker: Optional[StreamResolveWorker] = None
         self._url_worker: Optional[UrlResolveWorker] = None
+        self._archive_worker: Optional[ArchiveSearchWorker] = None
+        self._archive_item_worker: Optional[ArchiveItemWorker] = None
         self._resume_position_ms = 0
         self._prefetched_song: Optional[Song] = None
         self._prefetched_file: Optional[str] = None
@@ -6763,6 +6891,47 @@ class MusicWidget(QMainWindow):
         self.lib_list.song_clicked.connect(self._play_song)
         self.lib_list.setMaximumHeight(240)
         lib_lay.addWidget(self.lib_list)
+
+        # сервисы по названиям: откуда взять ссылку
+        services_head = QLabel("Сервисы и ссылки")
+        services_head.setStyleSheet(
+            "color:#cfcfd8; font-size:12px; font-weight:600; letter-spacing:1px;"
+        )
+        lib_lay.addWidget(services_head)
+        list_style = """
+            QListWidget { background:rgba(255,255,255,0.04); border:none;
+                          border-radius:10px; color:#ddd; font-size:12px; }
+            QListWidget::item { padding:5px 10px; }
+            QListWidget::item:hover { background:rgba(255,255,255,0.10); }
+        """
+        self.services_list = QListWidget()
+        self.services_list.setMaximumHeight(110)
+        self.services_list.setStyleSheet(list_style)
+        for name, url, hint in SERVICES:
+            item = QListWidgetItem(f"{name}  ·  {hint}")
+            item.setData(Qt.ItemDataRole.UserRole, url)
+            self.services_list.addItem(item)
+        self.services_list.itemClicked.connect(self._on_service_clicked)
+        lib_lay.addWidget(self.services_list)
+
+        # встроенный поиск Internet Archive
+        archive_row = QHBoxLayout()
+        self.ed_archive = QLineEdit()
+        self.ed_archive.setPlaceholderText("Поиск на Internet Archive…")
+        self.ed_archive.setFixedHeight(32)
+        self.ed_archive.returnPressed.connect(self._search_archive)
+        self.btn_archive = QPushButton("Искать")
+        self.btn_archive.setFixedHeight(32)
+        self.btn_archive.setFixedWidth(90)
+        self.btn_archive.clicked.connect(self._search_archive)
+        archive_row.addWidget(self.ed_archive, 1)
+        archive_row.addWidget(self.btn_archive)
+        lib_lay.addLayout(archive_row)
+        self.archive_list = QListWidget()
+        self.archive_list.setMaximumHeight(110)
+        self.archive_list.setStyleSheet(list_style)
+        self.archive_list.itemClicked.connect(self._on_archive_item)
+        lib_lay.addWidget(self.archive_list)
         self.library_panel.hide()
         lay.addWidget(self.library_panel)
 
@@ -7330,6 +7499,71 @@ class MusicWidget(QMainWindow):
         for song in songs:
             self.home_list.add_song(song)
 
+    def _on_service_clicked(self, item) -> None:
+        """Открывает сайт сервиса: оттуда копируется ссылка на трек."""
+        url = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if not url:
+            return
+        webbrowser.open(url)
+        self.lbl_status.setText(
+            "Открыл в браузере: скопируйте ссылку на трек и вставьте в поиск"
+        )
+
+    def _search_archive(self) -> None:
+        query = self.ed_archive.text().strip()
+        if not query:
+            return
+        self.lbl_status.setText("Ищу на Internet Archive…")
+        self._archive_worker = ArchiveSearchWorker(query)
+        self._archive_worker.finished.connect(self._on_archive_results)
+        self._track_worker(self._archive_worker)
+        self._archive_worker.start()
+
+    def _on_archive_results(self, result) -> None:
+        query, payload = result
+        self.archive_list.clear()
+        if isinstance(payload, Exception):
+            self.lbl_status.setText(f"Internet Archive: {payload}")
+            return
+        if not payload:
+            self.lbl_status.setText(f"Internet Archive: ничего не найдено по «{query}»")
+            return
+        self.lbl_status.setText(f"Internet Archive: {len(payload)} результатов")
+        for entry in payload:
+            text = entry["title"]
+            if entry["creator"]:
+                text += f"  ·  {entry['creator']}"
+            item = QListWidgetItem(text)
+            item.setData(Qt.ItemDataRole.UserRole, entry)
+            self.archive_list.addItem(item)
+
+    def _on_archive_item(self, item) -> None:
+        entry = item.data(Qt.ItemDataRole.UserRole) or {}
+        identifier = str(entry.get("identifier") or "")
+        if not identifier:
+            return
+        self.lbl_status.setText(f"Открываю {identifier}…")
+        self._archive_item_worker = ArchiveItemWorker(
+            identifier, str(entry.get("title") or identifier)
+        )
+        self._archive_item_worker.finished.connect(self._on_archive_item_ready)
+        self._track_worker(self._archive_item_worker)
+        self._archive_item_worker.start()
+
+    def _on_archive_item_ready(self, result) -> None:
+        identifier, title, url, error = result
+        if error or not url:
+            self.lbl_status.setText(f"Internet Archive: {error or 'нет аудио'}")
+            return
+        song = Song(
+            video_id=f"url:{url}",
+            title=title,
+            artists="Internet Archive",
+            source="url",
+            source_url=url,
+        )
+        self._play_url_media(song, None, url, [])
+
     def _show_library(self, category: str) -> None:
         self._library_category = category
         self.lib_list.clear()
@@ -7411,30 +7645,43 @@ class MusicWidget(QMainWindow):
         )
         if media.get("duration"):
             song.duration = format_duration(media["duration"])
+        self._play_url_media(
+            song,
+            media.get("video_url"),
+            media.get("audio_url"),
+            media.get("headers") or [],
+        )
+
+    def _play_url_media(
+        self,
+        song: Song,
+        video_url: Optional[str],
+        audio_url: Optional[str],
+        headers: list,
+    ) -> bool:
+        """Играет прямой поток (видео через mpv-панель, иначе аудио)."""
         self._clear_prefetch()
         self.current_song = song
         self.lbl_now_title.setText(song.title)
-        self.lbl_now_artists.setText(song.artists or url)
+        self.lbl_now_artists.setText(song.artists or song.source_url or "")
         self.lbl_now_album.setText("")
         self.lbl_cover.setPixmap(draw_icon("note", 32, "#666"))
         self._set_play_icon(True)
         self._remember_played(song)
-        headers = media.get("headers") or []
-        video_url = media.get("video_url")
-        audio_url = media.get("audio_url")
         if video_url and self._lyrics_screen is not None and _find_mpv():
             self.player.stop()
             self._video_active = True
             self._radio_waiting = False
             self._lyrics_screen.play_stream(video_url, audio_url or "", headers)
             self.lbl_status.setText("Видео-поток")
-            return
+            return True
         source = audio_url or video_url
         if source and self.player.play_stream(source, headers):
             self._current_file = source
             self.lbl_status.setText("Поток играет")
-        else:
-            self.lbl_status.setText("Не удалось включить поток")
+            return True
+        self.lbl_status.setText("Не удалось включить поток")
+        return False
 
     def _do_search(self) -> None:
         q = self.ed_search.text().strip()
@@ -7564,7 +7811,7 @@ class MusicWidget(QMainWindow):
         self._start_audio(song)
 
     def _start_audio(self, song: Song) -> None:
-        if song.source == "radio" and song.source_url:
+        if song.source in ("radio", "url") and song.source_url:
             if self.player.play_stream(song.source_url):
                 self._current_file = song.source_url
                 self._set_play_icon(True)
