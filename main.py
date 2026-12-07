@@ -73,6 +73,7 @@ from PyQt6.QtWidgets import (
     QSplitter,
     QGridLayout,
     QDoubleSpinBox,
+    QScrollArea,
 )
 
 try:
@@ -2622,6 +2623,34 @@ SERVICES = (
     ("PeerTube", "https://joinpeertube.org/", "независимые видео-серверы"),
     ("Odysee", "https://odysee.com/", "альтернативная видеоплатформа"),
 )
+
+# проверенные прямые потоки: играют сразу, без поиска
+QUICK_STATIONS = (
+    ("SomaFM Groove Salad", "https://ice1.somafm.com/groovesalad-128-mp3"),
+    ("SomaFM Lush", "https://ice1.somafm.com/lush-128-mp3"),
+    ("SomaFM Drone Zone", "https://ice1.somafm.com/dronezone-128-mp3"),
+    ("SomaFM Deep Space One", "https://ice1.somafm.com/deepspaceone-128-mp3"),
+    ("SomaFM Secret Agent", "https://ice1.somafm.com/secretagent-128-mp3"),
+    ("SomaFM Indie Pop", "https://ice1.somafm.com/indiepop-128-mp3"),
+    ("NTS Radio 1", "https://stream-relay-geo.ntslive.net/stream"),
+    ("NTS Radio 2", "https://stream-relay-geo.ntslive.net/stream2"),
+)
+
+SERVICE_ICONS = {
+    "Bandcamp": "note",
+    "Mixcloud": "mic",
+    "Audius": "note",
+    "Internet Archive": "folder",
+    "Jamendo": "note",
+    "Free Music Archive": "note",
+    "NTS Radio": "radio",
+    "SomaFM": "radio",
+    "Radio Paradise": "radio",
+    "Vimeo": "film",
+    "Dailymotion": "film",
+    "PeerTube": "film",
+    "Odysee": "film",
+}
 
 ARCHIVE_AUDIO_EXTS = (".mp3", ".flac", ".ogg", ".m4a", ".opus", ".wav")
 
@@ -6870,12 +6899,12 @@ class MusicWidget(QMainWindow):
         )
         for index, (text, bg, fg, category) in enumerate(tile_defs):
             button = QPushButton(text)
-            button.setFixedHeight(44)
+            button.setFixedHeight(52)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.setStyleSheet(
                 f"QPushButton {{ background:{bg}; color:{fg}; border:none;"
-                f" border-radius:10px; font-weight:700; font-size:12px;"
-                f" text-align:left; padding-left:12px; }}"
+                f" border-radius:12px; font-weight:700; font-size:13px;"
+                f" text-align:left; padding-left:14px; }}"
             )
             button.clicked.connect(
                 lambda _checked=False, cat=category: self._show_library(cat)
@@ -6892,27 +6921,51 @@ class MusicWidget(QMainWindow):
         self.lib_list.setMaximumHeight(240)
         lib_lay.addWidget(self.lib_list)
 
-        # сервисы по названиям: откуда взять ссылку
-        services_head = QLabel("Сервисы и ссылки")
-        services_head.setStyleSheet(
+        # радио и сервисы: крупные плитки, удобно нажимать
+        section_style = (
             "color:#cfcfd8; font-size:12px; font-weight:600; letter-spacing:1px;"
         )
-        lib_lay.addWidget(services_head)
+        self.quick_scroll = QScrollArea()
+        self.quick_scroll.setWidgetResizable(True)
+        self.quick_scroll.setFixedHeight(220)
+        self.quick_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.quick_scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+        )
+        quick_inner = QWidget()
+        quick_inner.setStyleSheet("background: transparent;")
+        quick_grid = QGridLayout(quick_inner)
+        quick_grid.setContentsMargins(0, 0, 6, 0)
+        quick_grid.setSpacing(6)
+        quick_row = 0
+        stations_head = QLabel("Радио одним кликом")
+        stations_head.setStyleSheet(section_style)
+        quick_grid.addWidget(stations_head, quick_row, 0, 1, 2)
+        quick_row += 1
+        for index, (name, url) in enumerate(QUICK_STATIONS):
+            button = self._make_tile(name, "radio", url)
+            button.clicked.connect(
+                lambda _=False, n=name, u=url: self._play_quick_station(n, u)
+            )
+            quick_grid.addWidget(button, quick_row + index // 2, index % 2)
+        quick_row += (len(QUICK_STATIONS) + 1) // 2
+        services_head = QLabel("Сервисы: откройте и скопируйте ссылку")
+        services_head.setStyleSheet(section_style)
+        quick_grid.addWidget(services_head, quick_row, 0, 1, 2)
+        quick_row += 1
+        for index, (name, url, hint) in enumerate(SERVICES):
+            button = self._make_tile(name, SERVICE_ICONS.get(name, "note"), hint)
+            button.clicked.connect(lambda _=False, u=url: self._open_service(u))
+            quick_grid.addWidget(button, quick_row + index // 2, index % 2)
+        quick_grid.setRowStretch(quick_row + (len(SERVICES) + 1) // 2, 1)
+        self.quick_scroll.setWidget(quick_inner)
+        lib_lay.addWidget(self.quick_scroll)
         list_style = """
             QListWidget { background:rgba(255,255,255,0.04); border:none;
-                          border-radius:10px; color:#ddd; font-size:12px; }
-            QListWidget::item { padding:5px 10px; }
+                          border-radius:10px; color:#ddd; font-size:13px; }
+            QListWidget::item { padding:7px 10px; }
             QListWidget::item:hover { background:rgba(255,255,255,0.10); }
         """
-        self.services_list = QListWidget()
-        self.services_list.setMaximumHeight(110)
-        self.services_list.setStyleSheet(list_style)
-        for name, url, hint in SERVICES:
-            item = QListWidgetItem(f"{name}  ·  {hint}")
-            item.setData(Qt.ItemDataRole.UserRole, url)
-            self.services_list.addItem(item)
-        self.services_list.itemClicked.connect(self._on_service_clicked)
-        lib_lay.addWidget(self.services_list)
 
         # встроенный поиск Internet Archive
         archive_row = QHBoxLayout()
@@ -7499,15 +7552,46 @@ class MusicWidget(QMainWindow):
         for song in songs:
             self.home_list.add_song(song)
 
-    def _on_service_clicked(self, item) -> None:
+    def _open_service(self, url: str) -> None:
         """Открывает сайт сервиса: оттуда копируется ссылка на трек."""
-        url = str(item.data(Qt.ItemDataRole.UserRole) or "")
         if not url:
             return
         webbrowser.open(url)
         self.lbl_status.setText(
             "Открыл в браузере: скопируйте ссылку на трек и вставьте в поиск"
         )
+
+    def _make_tile(self, text: str, kind: str, tooltip: str = "") -> QPushButton:
+        """Крупная плитка с иконкой: удобно нажимать."""
+        button = QPushButton(" " + text)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.setMinimumHeight(46)
+        set_button_icon(button, kind, 20)
+        button.setStyleSheet(
+            """
+            QPushButton { background: rgba(255,255,255,0.06);
+                          border: 1px solid rgba(255,255,255,0.08);
+                          border-radius: 12px; color:#e8e8ef;
+                          font-size:12px; font-weight:600;
+                          text-align:left; padding: 0 10px; }
+            QPushButton:hover { background: rgba(244,63,94,0.16);
+                                border-color: #f43f5e; }
+            """
+        )
+        if tooltip:
+            button.setToolTip(tooltip)
+        return button
+
+    def _play_quick_station(self, name: str, url: str) -> None:
+        """Быстрый запуск станции из библиотеки."""
+        song = Song(
+            video_id=f"radio:{name}",
+            title=name,
+            artists="Интернет-радио",
+            source="radio",
+            source_url=url,
+        )
+        self._play_song(song)
 
     def _search_archive(self) -> None:
         query = self.ed_archive.text().strip()
