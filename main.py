@@ -2894,6 +2894,8 @@ class AudioPlayer:
 class MpvAudioPlayer(QObject):
     """Аудио-движок на mpv (музыка и радио) с API как у AudioPlayer."""
 
+    metadata_changed = pyqtSignal(str)
+
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.audio_profile = "cinema"
@@ -2901,7 +2903,8 @@ class MpvAudioPlayer(QObject):
         self._paused = False
         self._playing = False
         self._current_file: Optional[str] = None
-        self._volume = 80
+        # 100 = полная шкала, как у pygame (1.0), чтобы громкость не прыгала
+        self._volume = 100
 
     def available(self) -> bool:
         return _find_mpv() is not None
@@ -2914,6 +2917,7 @@ class MpvAudioPlayer(QObject):
             self._engine.finished.connect(self._on_finished)
             self._engine.audio_params_changed.connect(self._on_channels)
             self._engine.failed.connect(self._on_failed)
+            self._engine.metadata_changed.connect(self.metadata_changed.emit)
         if not self._engine.start():
             return None
         return self._engine
@@ -3602,6 +3606,7 @@ class MpvEngine(QObject):
     loaded = pyqtSignal()
     finished = pyqtSignal()
     failed = pyqtSignal(str)
+    metadata_changed = pyqtSignal(str)  # icy-title интернет-радио
 
     _PIPE_COUNTER = 0
 
@@ -3736,6 +3741,10 @@ class MpvEngine(QObject):
     ) -> None:
         if headers:
             self._send(["set_property", "http-header-fields", list(headers)])
+        # новый файл: каналы ещё неизвестны, апмикс решаем заново
+        self._source_channels = 0
+        # следим за метаданными потока (название трека в радио)
+        self._send(["observe_property", 9, "metadata"])
         command = ["loadfile", source, "replace"]
         self._send(command)
         if audio_source:
@@ -3869,8 +3878,18 @@ class MpvEngine(QObject):
         elif event == "end-file":
             reason = payload.get("reason") or ""
             log_video(f"mpv end-file reason={reason}")
+            # автопереход только на реальный конец файла, не на ручной stop
             if reason in ("eof", ""):
                 self.finished.emit()
+            elif reason == "error":
+                self.failed.emit("mpv: ошибка воспроизведения")
+        elif event == "property-change" and payload.get("name") == "metadata":
+            data = payload.get("data") or {}
+            title = str(data.get("icy-title") or data.get("StreamTitle") or "").strip()
+            if title and title != getattr(self, "_last_metadata", ""):
+                self._last_metadata = title
+                log_video(f"mpv radio metadata={title}")
+                self.metadata_changed.emit(title)
         elif event == "idle" and self._duration_ms:
             self.finished.emit()
         elif event == "log-message":
@@ -5457,6 +5476,8 @@ class MusicWidget(QMainWindow):
         self._video_dir = str(_video_cache_dir())
 
         self._build_ui()
+        if hasattr(self.player, "metadata_changed"):
+            self.player.metadata_changed.connect(self._on_stream_metadata)
         self._apply_style()
         self._build_tray()
         self._check_dependencies()
@@ -6705,6 +6726,13 @@ class MusicWidget(QMainWindow):
         if self._radio_waiting and not self._video_active:
             self._radio_waiting = False
             self._play_next_radio(refetch=False)
+
+    def _on_stream_metadata(self, title: str) -> None:
+        """Название текущего трека из потока радио (icy-title)."""
+        if not self.current_song or self.current_song.source != "radio":
+            return
+        self.lbl_now_title.setText(title)
+        self.lbl_now_artists.setText(self.current_song.artists or "Интернет-радио")
 
     def _check_track_end(self) -> None:
         if self._video_active:

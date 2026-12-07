@@ -1463,6 +1463,36 @@ def test_mpv_launch_args_audio_only():
     assert "--no-video" not in with_window
 
 
+def test_mpv_end_file_reasons(qapp):
+    """Автопереход только на eof; ручной stop его не вызывает; error сообщается."""
+    engine = main.MpvEngine(None)
+    events = []
+    engine.finished.connect(lambda: events.append("finished"))
+    engine.failed.connect(lambda msg: events.append(f"failed:{msg}"))
+    engine._handle({"event": "end-file", "reason": "stop"})
+    assert events == []
+    engine._handle({"event": "end-file", "reason": "eof"})
+    assert events == ["finished"]
+    engine._handle({"event": "end-file", "reason": "error"})
+    assert events == ["finished", "failed:mpv: ошибка воспроизведения"]
+
+
+def test_mpv_metadata_signal(qapp):
+    """icy-title из метаданных потока доходит до UI."""
+    engine = main.MpvEngine(None)
+    titles = []
+    engine.metadata_changed.connect(titles.append)
+    engine._handle(
+        {
+            "event": "property-change",
+            "name": "metadata",
+            "data": {"icy-title": "Artist - Song"},
+        }
+    )
+    engine._handle({"event": "property-change", "name": "metadata", "data": {}})
+    assert titles == ["Artist - Song"]
+
+
 def test_apply_mpv_audio_surround_chain():
     """Общая настройка звука: 5.1 собирает цепочку, стерео - только профиль."""
 
