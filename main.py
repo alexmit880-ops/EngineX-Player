@@ -3957,7 +3957,8 @@ class LyricsScreen(QWidget):
         lay.setSpacing(10)
 
         head = QHBoxLayout()
-        head.addWidget(QLabel(""))
+        self.lbl_head_spacer = QLabel("")
+        head.addWidget(self.lbl_head_spacer)
         self.lbl_head = QLabel("СЕЙЧАС ИГРАЕТ")
         self.lbl_head.setStyleSheet(
             "color:#aaa; font-size:10px; font-weight:600; letter-spacing:2px;"
@@ -4527,7 +4528,9 @@ class LyricsScreen(QWidget):
         self.video.show()
         self.video.raise_()
         if hasattr(self.video, "mpv_target"):
-            self.video.mpv_target()  # снова показываем окно вывода после stop
+            target = self.video.mpv_target()  # окно вывода после stop
+            target.setMouseTracking(True)
+            target.installEventFilter(self)
         self._layout_video_overlays()
         self.lbl_cover.hide()
         self.video_controls.show()
@@ -4764,6 +4767,7 @@ class LyricsScreen(QWidget):
                 self.lbl_video_status.raise_()
                 self._status_timer.start()
             self._controls_timer.start()
+        self.window().unsetCursor()
 
     def _auto_hide_status(self) -> None:
         """Прячет строку статуса во время видео, если мышь не на ней."""
@@ -4799,6 +4803,8 @@ class LyricsScreen(QWidget):
             return
         self.video_controls.hide()
         self.lbl_video_status.hide()
+        if self.window().isFullScreen():
+            self.window().setCursor(Qt.CursorShape.BlankCursor)
 
     def _toggle_fullscreen(self) -> None:
         if self.window().isFullScreen():
@@ -4852,9 +4858,24 @@ class LyricsScreen(QWidget):
         if not self._video_active:
             return
         self._saved_geometry = self.window().geometry()
+        # без ручек растягивания и перетаскивания окна
+        self._fullscreen_grips = []
+        for grip in getattr(self.window(), "_grips", []):
+            if grip.isVisible():
+                grip.hide()
+                self._fullscreen_grips.append(grip)
+        self._saved_split_handle = self.split_video.handleWidth()
+        self._saved_split_sizes = self.split_video.sizes()
+        self.split_video.setHandleWidth(0)
         # убираем ВСЁ, кроме видео: ни полей, ни статуса, ни списков
         self._fullscreen_hidden_main: list[QWidget] = []
         central = self.window().centralWidget()
+        self._saved_root_style = central.styleSheet() if central is not None else None
+        if central is not None:
+            # убираем серую рамку/скругление корня
+            central.setStyleSheet(
+                "#root { background:#000; border:none; border-radius:0; }"
+            )
         root_layout = central.layout() if central is not None else None
         self._saved_root_margins = (
             root_layout.contentsMargins() if root_layout is not None else None
@@ -4890,6 +4911,7 @@ class LyricsScreen(QWidget):
             self.list_lyrics,
             self.lbl_empty,
             self.lbl_video_status,
+            self.lbl_head_spacer,
         ):
             if widget.isVisible():
                 self._fullscreen_hidden.append(widget)
@@ -4914,6 +4936,7 @@ class LyricsScreen(QWidget):
         )
         self.video.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatioByExpanding)
         self.window().showFullScreen()
+        self.split_video.setSizes([1, 0])
         self._layout_video_overlays()
         self._controls_timer.start()
 
@@ -4968,6 +4991,18 @@ class LyricsScreen(QWidget):
         self._fullscreen_hidden_main = []
         self.video_controls.show()
         self._controls_timer.stop()
+        self.window().unsetCursor()
+        self.split_video.setHandleWidth(getattr(self, "_saved_split_handle", 8))
+        if getattr(self, "_saved_split_sizes", None):
+            self.split_video.setSizes(self._saved_split_sizes)
+        for grip in getattr(self, "_fullscreen_grips", []):
+            grip.show()
+            grip.raise_()
+        self._fullscreen_grips = []
+        if getattr(self, "_saved_root_style", None) is not None:
+            central = window.centralWidget()
+            if central is not None:
+                central.setStyleSheet(self._saved_root_style)
         if lay is not None:
             lay.invalidate()
             lay.activate()
@@ -4993,10 +5028,11 @@ class LyricsScreen(QWidget):
                 sl.setValue(value)
                 self._seek_video(value)
             return False  # слайдер сам продолжит drag с этой позиции
-        if obj is self.video and event.type() == QEvent.Type.MouseButtonDblClick:
+        surface = obj is self.video or getattr(self.video, "_mpv_target", None) is obj
+        if surface and event.type() == QEvent.Type.MouseButtonDblClick:
             self._toggle_fullscreen()
             return True
-        if obj is self.video and event.type() == QEvent.Type.MouseMove:
+        if surface and event.type() == QEvent.Type.MouseMove:
             self._show_controls_temp()
         if obj is self.video and event.type() == QEvent.Type.Resize:
             self._layout_video_overlays()
@@ -7421,6 +7457,8 @@ class MusicWidget(QMainWindow):
 
     # ----- перетаскивание окна -----
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
+        if self.isFullScreen():
+            return
         if event.button() == Qt.MouseButton.LeftButton:
             self._drag_pos = (
                 event.globalPosition().toPoint() - self.frameGeometry().topLeft()
@@ -7428,6 +7466,8 @@ class MusicWidget(QMainWindow):
             event.accept()
 
     def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
+        if self.isFullScreen():
+            return
         if self._drag_pos and event.buttons() & Qt.MouseButton.LeftButton:
             self.move(event.globalPosition().toPoint() - self._drag_pos)
             event.accept()
