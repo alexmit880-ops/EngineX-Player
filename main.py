@@ -37,6 +37,7 @@ from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtGui import (
     QCursor,
+    QPalette,
     QPixmap,
     QImage,
     QFont,
@@ -2062,6 +2063,26 @@ def _find_mpv() -> Optional[str]:
         if candidate.exists():
             return str(candidate)
     return None
+
+
+def apply_dark_palette(app) -> None:
+    """Тёмная палитра для всего приложения.
+
+    Без неё контейнеры без собственного стиля (QScrollArea, диалоги и т.п.)
+    рисуются светлыми из системной темы Windows.
+    """
+    palette = app.palette()
+    palette.setColor(QPalette.ColorRole.Window, QColor("#0f0f11"))
+    palette.setColor(QPalette.ColorRole.WindowText, QColor("#f4f4f7"))
+    palette.setColor(QPalette.ColorRole.Base, QColor("#1a1a20"))
+    palette.setColor(QPalette.ColorRole.AlternateBase, QColor("#23232b"))
+    palette.setColor(QPalette.ColorRole.Text, QColor("#f4f4f7"))
+    palette.setColor(QPalette.ColorRole.Button, QColor("#23232b"))
+    palette.setColor(QPalette.ColorRole.ButtonText, QColor("#f4f4f7"))
+    palette.setColor(QPalette.ColorRole.ToolTipBase, QColor("#2d2d38"))
+    palette.setColor(QPalette.ColorRole.ToolTipText, QColor("#f4f4f7"))
+    palette.setColor(QPalette.ColorRole.PlaceholderText, QColor("#70707d"))
+    app.setPalette(palette)
 
 
 def has_network(timeout: float = 1.5) -> bool:
@@ -5913,9 +5934,15 @@ class LyricsScreen(QWidget):
         if pixmap is not None and not pixmap.isNull():
             self.lbl_cover.setPixmap(pixmap)
             self.lbl_cover.setText("")
+            # обложка - полноценный контент экрана
+            if self._embedded and not self._video_active:
+                self.lbl_cover.show()
         else:
             self.lbl_cover.setPixmap(QPixmap())
             self.lbl_cover.setPixmap(draw_icon("note", 64, "#666"))
+            if self._embedded:
+                self.lbl_cover.hide()
+        self._sync_presence()
 
     def set_lyrics(
         self, plain: str, timed: list[tuple[float, str]], message: str = ""
@@ -6457,8 +6484,15 @@ class LyricsScreen(QWidget):
         self.set_video_status(f"Громкость {value}%")
 
     def has_content(self) -> bool:
-        """Есть ли что показывать: видео, текст или субтитры."""
-        return self._video_active or bool(self._timed) or self.list_lyrics.count() > 0
+        """Есть ли что показывать: видео, обложка, текст или субтитры."""
+        cover = self.lbl_cover.pixmap()
+        has_cover = cover is not None and not cover.isNull()
+        return (
+            self._video_active
+            or has_cover
+            or bool(self._timed)
+            or self.list_lyrics.count() > 0
+        )
 
     def _sync_presence(self) -> None:
         """Панель скрывается совсем, когда показывать нечего (нет видео и текста)."""
@@ -8099,6 +8133,31 @@ class MusicWidget(QMainWindow):
             self._library_tiles[category] = button
             tiles.addWidget(button, 0, index)
         lib_lay.addLayout(tiles)
+
+        # «Недавно играли»: карусель с крупными обложками
+        recent_head = QLabel("Недавно играли")
+        recent_head.setStyleSheet(
+            "color:#cfcfd8; font-size:12px; font-weight:600; letter-spacing:1px;"
+        )
+        lib_lay.addWidget(recent_head)
+        self.recent_scroll = QScrollArea()
+        self.recent_scroll.setWidgetResizable(True)
+        self.recent_scroll.setFixedHeight(180)
+        self.recent_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.recent_scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.recent_scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+        )
+        recent_inner = QWidget()
+        recent_inner.setStyleSheet("background: transparent;")
+        self.recent_row = QHBoxLayout(recent_inner)
+        self.recent_row.setContentsMargins(0, 0, 6, 0)
+        self.recent_row.setSpacing(8)
+        self.recent_scroll.setWidget(recent_inner)
+        lib_lay.addWidget(self.recent_scroll)
+
         self.lbl_lib_title = QLabel("")
         self.lbl_lib_title.setStyleSheet(
             "color:#aaa; font-size:11px; font-weight:600; letter-spacing:1px;"
@@ -8191,8 +8250,18 @@ class MusicWidget(QMainWindow):
         )
         lib_lay.addWidget(self.lbl_archive_hint)
         self.archive_list.hide()
-        self.library_panel.hide()
-        lay.addWidget(self.library_panel)
+        self.library_scroll = QScrollArea()
+        self.library_scroll.setWidgetResizable(True)
+        self.library_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.library_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.library_scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+        )
+        self.library_scroll.setWidget(self.library_panel)
+        self.library_scroll.hide()
+        lay.addWidget(self.library_scroll)
 
         # === главная: рекомендации и чарты YouTube Music ===
         self.home_panel = QWidget()
@@ -8216,31 +8285,7 @@ class MusicWidget(QMainWindow):
         self.hero.play_clicked.connect(self._hero_play)
         home_lay.addWidget(self.hero)
 
-        # «Моя волна»: бесконечный поток по вкусу
-        wave_row = QHBoxLayout()
-        self.btn_wave = QPushButton("▶  Моя волна")
-        self.btn_wave.setFixedHeight(38)
-        self.btn_wave.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_wave.setToolTip("Бесконечный поток по вашим вкусам")
-        self.btn_wave.setStyleSheet(
-            "QPushButton { background: qlineargradient(x1:0,y1:0,x2:1,y2:0,"
-            " stop:0 #f43f5e, stop:1 #7c3aed); color:#fff; border:none;"
-            " border-radius:19px; font-weight:700; font-size:13px; }"
-            "QPushButton:hover { background:#fb5873; }"
-        )
-        self.btn_wave.clicked.connect(self._start_wave)
-        wave_row.addWidget(self.btn_wave, 1)
-        self.lbl_novelty = QLabel("Знакомое")
-        self.lbl_novelty.setStyleSheet("color:#a6a6b3; font-size:11px;")
-        self.slider_novelty = QSlider(Qt.Orientation.Horizontal)
-        self.slider_novelty.setRange(0, 100)
-        self.slider_novelty.setValue(int(self._wave_novelty * 100))
-        self.slider_novelty.setFixedWidth(90)
-        self.slider_novelty.setToolTip("Больше вправо — больше новых треков")
-        self.slider_novelty.valueChanged.connect(self._on_novelty_changed)
-        wave_row.addWidget(self.lbl_novelty)
-        wave_row.addWidget(self.slider_novelty)
-        home_lay.addLayout(wave_row)
+        # настроение и новизна волны (без отдельной средней строки)
         mood_row = QHBoxLayout()
         mood_row.setSpacing(6)
         self._mood_buttons: dict = {}
@@ -8260,33 +8305,16 @@ class MusicWidget(QMainWindow):
             self._mood_buttons[tag] = chip
             mood_row.addWidget(chip)
         mood_row.addStretch()
+        self.slider_novelty = QSlider(Qt.Orientation.Horizontal)
+        self.slider_novelty.setRange(0, 100)
+        self.slider_novelty.setValue(int(self._wave_novelty * 100))
+        self.slider_novelty.setFixedWidth(80)
+        self.slider_novelty.setToolTip("Новизна: правее — больше новых треков")
+        self.slider_novelty.valueChanged.connect(self._on_novelty_changed)
+        mood_row.addWidget(self.slider_novelty)
         home_lay.addLayout(mood_row)
 
         # «Недавно играли»: горизонтальная карусель с крупными обложками
-        home_lay.addWidget(self._section_line())
-        recent_head = QLabel("Недавно играли")
-        recent_head.setStyleSheet(
-            "color:#cfcfd8; font-size:12px; font-weight:600; letter-spacing:1px;"
-        )
-        home_lay.addWidget(recent_head)
-        self.recent_scroll = QScrollArea()
-        self.recent_scroll.setWidgetResizable(True)
-        self.recent_scroll.setFixedHeight(180)
-        self.recent_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.recent_scroll.setVerticalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        self.recent_scroll.setStyleSheet(
-            "QScrollArea { background: transparent; border: none; }"
-        )
-        recent_inner = QWidget()
-        recent_inner.setStyleSheet("background: transparent;")
-        self.recent_row = QHBoxLayout(recent_inner)
-        self.recent_row.setContentsMargins(0, 0, 6, 0)
-        self.recent_row.setSpacing(8)
-        self.recent_scroll.setWidget(recent_inner)
-        home_lay.addWidget(self.recent_scroll)
-
         home_lay.addWidget(self._section_line())
         self.lbl_home_top = QLabel("Топ треки")
         self.lbl_home_top.setStyleSheet(
@@ -8818,7 +8846,7 @@ class MusicWidget(QMainWindow):
         home = name == "home"
         library = name == "library"
         self.home_scroll.setVisible(home)
-        self.library_panel.setVisible(library)
+        self.library_scroll.setVisible(library)
         self.lbl_results.setVisible(not home and not library)
         self.list_results.setVisible(not home and not library)
         self.lbl_similar.setVisible(name == "search")
@@ -9409,7 +9437,8 @@ class MusicWidget(QMainWindow):
         else:
             QTimer.singleShot(0, self.list_similar.clear)
 
-        if self._lyrics_screen is not None and self._lyrics_screen.isVisible():
+        if self._lyrics_screen is not None:
+            # обложку и текст грузим всегда: панель сама покажется, когда есть что
             self._lyrics_screen.show_song(song)
             self._lyrics_screen.clear_envelope()
             self._load_screen_cover(song)
@@ -10911,7 +10940,7 @@ class MusicWidget(QMainWindow):
             w.setVisible(not self._compact)
         # в компакте остаются только экран и транспорт
         self.home_scroll.setVisible(not self._compact and self._view == "home")
-        self.library_panel.setVisible(not self._compact and self._view == "library")
+        self.library_scroll.setVisible(not self._compact and self._view == "library")
         self.nav_bar.setVisible(not self._compact)
         if self._compact:
             # видео забирает всё, снизу - только «сейчас играет» с кнопками
@@ -11150,6 +11179,7 @@ def main() -> None:
     )
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    apply_dark_palette(app)
     font = QFont("Segoe UI", 10)
     app.setFont(font)
 
