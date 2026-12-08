@@ -7659,9 +7659,7 @@ class IptvDialog(QDialog):
         return [item for item in data if isinstance(item, dict) and item.get("source")]
 
     def _store_playlists(self, items: list[dict]) -> None:
-        self.settings.setValue(
-            "iptv_playlists", json.dumps(items, ensure_ascii=False)
-        )
+        self.settings.setValue("iptv_playlists", json.dumps(items, ensure_ascii=False))
         self._refresh_saved()
 
     def _refresh_saved(self) -> None:
@@ -7675,9 +7673,7 @@ class IptvDialog(QDialog):
             return
         source = self._source
         name = (
-            Path(source).stem
-            if not source.startswith("http")
-            else source.split("/")[2]
+            Path(source).stem if not source.startswith("http") else source.split("/")[2]
         )
         items = [i for i in self._saved_playlists() if i.get("source") != source]
         items.insert(0, {"name": name, "source": source})
@@ -8925,7 +8921,21 @@ class MusicWidget(QMainWindow):
         )
         set_button_icon(self.btn_compact, "compress", 13)
         self.btn_compact.clicked.connect(self._toggle_compact)
-        head.insertWidget(2, self.btn_compact)  # перед настройками
+        # театральный режим: видео на весь экран, управление по наведению
+        self.btn_theater = QPushButton()
+        self.btn_theater.setFixedSize(28, 28)
+        self.btn_theater.setToolTip("Театральный режим: видео на весь экран")
+        self.btn_theater.setStyleSheet(
+            """
+            QPushButton { color:#ccc; background:rgba(255,255,255,0.08);
+                          border-radius:14px; border:none; }
+            QPushButton:hover { background:rgba(255,255,255,0.18); color:#fff; }
+        """
+        )
+        set_button_icon(self.btn_theater, "expand", 13)
+        self.btn_theater.clicked.connect(self._enter_theater)
+        head.insertWidget(2, self.btn_theater)
+        head.insertWidget(3, self.btn_compact)  # перед настройками
 
         self._compact = False
         self._wide_layout = False
@@ -10333,6 +10343,11 @@ class MusicWidget(QMainWindow):
         index %= len(self._local_video_queue)
         self._local_video_index = index
         path = self._local_video_queue[index]
+        # не оставляем играть музыку/поток под видео
+        self._finish_play_log()
+        self._clear_prefetch()
+        with contextlib.suppress(Exception):
+            self.player.stop()
         song = Song(
             video_id=f"localvideo:{path}",
             title=Path(path).stem,
@@ -11739,6 +11754,15 @@ class MusicWidget(QMainWindow):
                 QTimer.singleShot(120, self._fit_compact_width)
 
         QTimer.singleShot(0, apply)
+
+    def _enter_theater(self) -> None:
+        """Театральный режим: полноэкранное видео, управление по наведению."""
+        if self._lyrics_screen is None or not self._lyrics_screen._video_active:
+            self.lbl_status.setText("Театральный режим: сначала включите видео")
+            return
+        if self._compact:
+            self._toggle_compact()
+        self._lyrics_screen._enter_fullscreen()
 
     def _toggle_compact(self) -> None:
         self._compact = not self._compact
