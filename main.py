@@ -6256,7 +6256,8 @@ class LyricsScreen(QWidget):
             target.installEventFilter(self)
         self._layout_video_overlays()
         self.lbl_cover.hide()
-        self.video_controls.show()
+        if not getattr(self.window(), "_compact", False):
+            self.video_controls.show()
         return True
 
     def _apply_mpv_audio(self) -> None:
@@ -6294,6 +6295,9 @@ class LyricsScreen(QWidget):
         self.set_video_status("")
         self._fit_video_pane()
         self._sync_presence()
+        update_size = getattr(self.window(), "_update_compact_size", None)
+        if update_size is not None:
+            update_size()
         self._controls_timer.start()
 
     def _on_mpv_playing(self, playing: bool) -> None:
@@ -6396,6 +6400,11 @@ class LyricsScreen(QWidget):
         self.split_video.setSizes([0, 1] if self._embedded else [300, 160])
         self.set_video_status("")
         self._sync_presence()
+        if getattr(self.window(), "_compact", False):
+            self._fit_video_pane()
+            update_size = getattr(self.window(), "_update_compact_size", None)
+            if update_size is not None:
+                update_size()
 
     def toggle_video_pause(self) -> bool:
         """Пауза/продолжение видео. True, если теперь играет."""
@@ -6536,6 +6545,10 @@ class LyricsScreen(QWidget):
 
     def _sync_presence(self) -> None:
         """Панель скрывается совсем, когда показывать нечего (нет видео и текста)."""
+        if getattr(self.window(), "_compact", False) and not self._video_active:
+            # в мини-плеере хватает нижней панели с обложкой
+            self.setVisible(False)
+            return
         has_content = self.has_content()
         update_split = getattr(self.window(), "_update_main_split_visibility", None)
         if update_split is not None:
@@ -6566,6 +6579,11 @@ class LyricsScreen(QWidget):
 
     def _fit_video_pane(self) -> None:
         """Видео занимает 16:9, а не всю пустую область под ним."""
+        if getattr(self.window(), "_compact", False):
+            # мини-плеер: только видео, без панели текста
+            self.list_lyrics.hide()
+            self.split_video.setSizes([1, 0] if self._video_active else [0, 1])
+            return
         total = self.split_video.height()
         width = self.split_video.width()
         if total <= 0 or width <= 0:
@@ -6579,6 +6597,8 @@ class LyricsScreen(QWidget):
 
     def _show_controls_temp(self) -> None:
         """Показывает управление и перезапускает таймер автоскрытия."""
+        if getattr(self.window(), "_compact", False):
+            return
         if self._video_active:
             self.video_controls.show()
             self.video_controls.raise_()
@@ -11125,12 +11145,30 @@ class MusicWidget(QMainWindow):
             "Установка:\nuv add PyQt6 ytmusicapi yt-dlp Pillow pygame",
         )
 
+    def _compact_target_height(self) -> int:
+        """Мини-плеер: с видео выше, без видео - только транспорт."""
+        has_video = bool(
+            self._lyrics_screen is not None and self._lyrics_screen._video_active
+        )
+        return 360 if has_video else 150
+
+    def _update_compact_size(self) -> None:
+        if not self._compact:
+            return
+
+        def apply() -> None:
+            target = self._compact_target_height()
+            self.setMaximumHeight(target)
+            self.resize(self.width(), target)
+
+        QTimer.singleShot(0, apply)
+
     def _toggle_compact(self) -> None:
         self._compact = not self._compact
         if self._compact:
             self._full_height = self.height()
             self._compact_split_sizes = self.main_split.sizes()
-        target = self._compact_height if self._compact else self._full_height
+        target = self._compact_target_height() if self._compact else self._full_height
         set_button_icon(self.btn_compact, "expand" if self._compact else "compress", 13)
         for w in (
             self.ed_search,
@@ -11154,11 +11192,27 @@ class MusicWidget(QMainWindow):
         self.nav_bar.setVisible(not self._compact)
         # в компакте - только экран и транспорт, без нижней панели
         self.lower_panel.setVisible(not self._compact)
-        self._lyrics_screen.setMaximumHeight(180 if self._compact else 16777215)
         if self._compact:
+            # мини-плеер: только экран, без панели текста
+            self._compact_video_split = self._lyrics_screen.split_video.sizes()
+            self._lyrics_screen.setMinimumHeight(120)
+            self._lyrics_screen.setMaximumHeight(180)
+            self._lyrics_screen.split_video.setHandleWidth(0)
             self.main_split.setHandleWidth(0)
             self.main_split.setSizes([1, 0])
+            # в мини-плеере хватает транспорта внизу окна
+            self._lyrics_screen.video_controls.hide()
+            self._lyrics_screen._fit_video_pane()
         else:
+            self._lyrics_screen.setMinimumHeight(200)
+            self._lyrics_screen.setMaximumHeight(16777215)
+            self._lyrics_screen.set_text_enabled(self._text_enabled)
+            self._lyrics_screen.video_controls.show()
+            self._lyrics_screen._fit_video_pane()
+            self._lyrics_screen._sync_presence()
+            self._lyrics_screen.split_video.setHandleWidth(8)
+            if getattr(self, "_compact_video_split", None):
+                self._lyrics_screen.split_video.setSizes(self._compact_video_split)
             self.main_split.setHandleWidth(8)
             if getattr(self, "_compact_split_sizes", None):
                 self.main_split.setSizes(self._compact_split_sizes)
