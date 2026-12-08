@@ -7587,6 +7587,7 @@ class IptvDialog(QDialog):
         super().__init__(parent)
         self.settings = settings
         self._channels: list[dict] = []
+        self._source = ""
         self._workers: list[IptvLoadWorker] = []
         self.setWindowTitle("IPTV каналы")
         self.resize(560, 540)
@@ -7603,6 +7604,23 @@ class IptvDialog(QDialog):
         source_row.addWidget(self.ed_url, 1)
         source_row.addWidget(self.btn_load)
         lay.addLayout(source_row)
+
+        saved_row = QHBoxLayout()
+        saved_label = QLabel("Мои плейлисты:")
+        saved_label.setStyleSheet("color:#a6a6b3; font-size:11px;")
+        self.cmb_saved = QComboBox()
+        self.btn_saved_open = QPushButton("Открыть")
+        self.btn_saved_open.clicked.connect(self._load_saved)
+        self.btn_saved_save = QPushButton("Сохранить текущий")
+        self.btn_saved_save.clicked.connect(self._save_current)
+        self.btn_saved_del = QPushButton("Удалить")
+        self.btn_saved_del.clicked.connect(self._delete_saved)
+        saved_row.addWidget(saved_label)
+        saved_row.addWidget(self.cmb_saved, 1)
+        saved_row.addWidget(self.btn_saved_open)
+        saved_row.addWidget(self.btn_saved_save)
+        saved_row.addWidget(self.btn_saved_del)
+        lay.addLayout(saved_row)
 
         self.ed_search = QLineEdit()
         self.ed_search.setPlaceholderText("Фильтр по названию или группе…")
@@ -7624,7 +7642,61 @@ class IptvDialog(QDialog):
         bottom.addWidget(play)
         bottom.addWidget(close)
         lay.addLayout(bottom)
+        self._refresh_saved()
         self._load_cache()
+
+    def channels(self) -> list[dict]:
+        return list(self._channels)
+
+    def _saved_playlists(self) -> list[dict]:
+        raw = str(self.settings.value("iptv_playlists", "") or "")
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return []
+        if not isinstance(data, list):
+            return []
+        return [item for item in data if isinstance(item, dict) and item.get("source")]
+
+    def _store_playlists(self, items: list[dict]) -> None:
+        self.settings.setValue(
+            "iptv_playlists", json.dumps(items, ensure_ascii=False)
+        )
+        self._refresh_saved()
+
+    def _refresh_saved(self) -> None:
+        self.cmb_saved.clear()
+        for item in self._saved_playlists():
+            self.cmb_saved.addItem(item.get("name") or item["source"], item["source"])
+
+    def _save_current(self) -> None:
+        if not self._source:
+            self.lbl_info.setText("Сначала загрузите плейлист")
+            return
+        source = self._source
+        name = (
+            Path(source).stem
+            if not source.startswith("http")
+            else source.split("/")[2]
+        )
+        items = [i for i in self._saved_playlists() if i.get("source") != source]
+        items.insert(0, {"name": name, "source": source})
+        self._store_playlists(items)
+        self.lbl_info.setText(f"Сохранено: {name}")
+
+    def _load_saved(self) -> None:
+        source = self.cmb_saved.currentData()
+        if source:
+            self.ed_url.setText(source)
+            self._load_source(source)
+
+    def _delete_saved(self) -> None:
+        source = self.cmb_saved.currentData()
+        if not source:
+            return
+        self._store_playlists(
+            [i for i in self._saved_playlists() if i.get("source") != source]
+        )
 
     def _cache_path(self) -> Path:
         folder = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / (
@@ -7674,6 +7746,7 @@ class IptvDialog(QDialog):
             self._load_source(url)
 
     def _load_source(self, source: str) -> None:
+        self._source = source
         self.lbl_info.setText("Загружаю плейлист…")
         worker = IptvLoadWorker(source)
         worker.finished.connect(self._on_loaded)
