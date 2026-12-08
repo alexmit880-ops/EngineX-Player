@@ -1741,6 +1741,11 @@ def test_song_track_model():
     tv = main.Song("tv:http://x", "Канал", source="radio", source_url="http://x")
     assert tv.kind == "tv"
     assert main.Song("url1", "Клип", source="url").kind == "video"
+    assert main.Song("localvideo:C:/v/a.mp4", "A", source="local").kind == "video"
+    hinted = main.Song("abc", "Клип")
+    hinted.kind_hint = "video"
+    assert hinted.kind == "video"
+    assert Song.from_dict(hinted.to_dict()).kind == "video"
     assert main.normalize_artist("A, B") == "a"
     assert main.duration_to_ms("3:45") == 225000
     assert main.duration_to_ms("1:02:03") == 3723000

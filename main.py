@@ -249,6 +249,7 @@ class Song:
     thumbnail: Optional[str] = None
     liked: bool = False
     disliked: bool = False
+    kind_hint: str = ""  # video, если реально играло видео
     stream_url: Optional[str] = None
     source: str = "youtube"  # youtube | soundcloud | local | radio
     source_url: Optional[str] = None
@@ -264,6 +265,7 @@ class Song:
             "thumbnail": self.thumbnail,
             "liked": self.liked,
             "disliked": self.disliked,
+            "kind_hint": self.kind_hint,
             "source": self.source,
             "source_url": self.source_url,
         }
@@ -279,6 +281,7 @@ class Song:
             thumbnail=data.get("thumbnail"),
             liked=bool(data.get("liked", False)),
             disliked=bool(data.get("disliked", False)),
+            kind_hint=str(data.get("kind_hint", "")),
             source=str(data.get("source", "youtube") or "youtube"),
             source_url=data.get("source_url"),
         )
@@ -291,10 +294,14 @@ class Song:
     @property
     def kind(self) -> str:
         """Тип содержимого: music | video | radio | tv."""
+        if self.kind_hint:
+            return self.kind_hint
         if self.source == "radio":
             return "tv" if self.video_id.startswith("tv:") else "radio"
         if self.video_id.startswith("tv:"):
             return "tv"
+        if self.video_id.startswith("localvideo:"):
+            return "video"
         if self.source == "url":
             return "video"  # внешняя ссылка: обычно видео
         return "music"
@@ -8951,6 +8958,17 @@ class MusicWidget(QMainWindow):
             json.dumps([s.to_dict() for s in self._radio_seeds], ensure_ascii=False),
         )
 
+    def _mark_playing_kind(self, kind: str) -> None:
+        """Помечает трек как видео/музыку по факту воспроизведения."""
+        song = self.current_song
+        if song is None or song.kind == kind:
+            return
+        song.kind_hint = kind
+        self._save_play_history()
+        for _song_list in (self.list_results, self.list_similar):
+            _song_list.set_playing(song.video_id)
+        log_video(f"kind hint {kind} for {song.video_id}")
+
     def _remember_played(self, song: Song) -> None:
         self._play_history = push_played(self._play_history, song)
         self._save_play_history()
@@ -9466,6 +9484,7 @@ class MusicWidget(QMainWindow):
                 headers,
                 live=song.source == "radio",
             )
+            self._mark_playing_kind("video")
             self.lbl_status.setText("")
             return True
         source = audio_url or video_url
@@ -10688,6 +10707,7 @@ class MusicWidget(QMainWindow):
             self._lyrics_screen.play_video(path)
             self._lyrics_screen.raise_()
             self._lyrics_screen.activateWindow()
+        self._mark_playing_kind("video")
         quality = f"{height}p" if height else "авто"
         if clip_id:
             self.lbl_status.setText(f"Клип YouTube {quality}")
