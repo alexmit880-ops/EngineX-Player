@@ -2394,8 +2394,9 @@ def lookup_track_info(title: str, artist: str, kind: str) -> Optional[dict]:
     if info is not None and info.get("description"):
         return info
     # запасной источник: Википедия (знает и русские названия)
+    wiki_query = title if kind in ("video", "tv") else f"{title} {artist}".strip()
     try:
-        wiki = lookup_wikipedia(f"{title} {artist}".strip())
+        wiki = lookup_wikipedia(wiki_query)
     except Exception:
         wiki = None
     if info is None:
@@ -7579,12 +7580,31 @@ class HeroBanner(QFrame):
             return
         self.lbl_title.setText(song.title or "Без названия")
         self.lbl_sub.setText(song.artists or "")
+        metrics = self.lbl_sub.fontMetrics()
+        self.lbl_sub.setText(
+            metrics.elidedText(
+                song.artists or "",
+                Qt.TextElideMode.ElideRight,
+                max(80, self.width() - 170),
+            )
+        )
         url = thumbnail_url(song)
         if url and url != self._thumb_url:
             self._thumb_url = url
             loader = thumbnail_loader()
             loader.loaded.connect(self._on_image)
             loader.request(url)
+
+    def set_description(self, text: str) -> None:
+        """Короткое описание из инфо-поиска вместо строки исполнителя."""
+        text = (text or "").strip()
+        if not text or self.song is None:
+            return
+        metrics = self.lbl_sub.fontMetrics()
+        width = max(80, self.width() - 170)
+        self.lbl_sub.setText(
+            metrics.elidedText(text, Qt.TextElideMode.ElideRight, width)
+        )
 
     def _on_image(self, url: str, image) -> None:
         if url != self._thumb_url or image is None:
@@ -10185,6 +10205,9 @@ class MusicWidget(QMainWindow):
         self.lbl_cover.setPixmap(draw_icon("note", 32, "#666"))
         self._set_play_icon(True)
         self._remember_played(song)
+        if hasattr(self, "hero"):
+            self.hero.set_track(song)
+            self._show_inline_info(song)
         if video_url and self._lyrics_screen is not None and _find_mpv():
             self.player.stop()
             self._video_active = True
@@ -10605,6 +10628,9 @@ class MusicWidget(QMainWindow):
         self._set_play_icon(True)
         self._remember_played(song)
         self.list_results.set_playing(song.video_id)
+        if hasattr(self, "hero"):
+            self.hero.set_track(song)
+            self._show_inline_info(song)
         self._prepare_local_video(path)
 
     def _replay_current(self) -> None:
@@ -11333,6 +11359,14 @@ class MusicWidget(QMainWindow):
         self._inline_desc[key] = text
         if self.current_song is not None and self._inline_key(self.current_song) == key:
             self.lbl_now_album.setText(text)
+            found_title = str(result.get("title") or "").strip()
+            if found_title:
+                # настоящее название вместо имени файла
+                self.lbl_now_title.setText(found_title)
+                if hasattr(self, "hero"):
+                    self.hero.lbl_title.setText(found_title)
+            if hasattr(self, "hero"):
+                self.hero.set_description(text)
 
     def _show_info(self, song: Optional[Song] = None) -> None:
         target = song or self.current_song
@@ -11543,7 +11577,7 @@ class MusicWidget(QMainWindow):
         """Открывает локальный файл: mpv играет как есть, Qt - после подготовки."""
         if _find_mpv():
             # mpv сам декодирует HEVC/VP9/AV1/DTS/AC-3 и т.п. - без перекодирования
-            self.lbl_status.setText("Открываю видео…")
+            self.lbl_status.setText("")
             if self._lyrics_screen is not None:
                 self._lyrics_screen.play_video(path)
             return
