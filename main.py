@@ -8160,6 +8160,11 @@ class MusicWidget(QMainWindow):
         self._play_event_id = 0
         self._play_log_song: Optional[Song] = None
         self._user_switched = False
+        # короткое описание текущего трека прямо в нижней панели
+        self._inline_info = InfoLookup(self)
+        self._inline_info.finished.connect(self._on_inline_info)
+        self._inline_desc: dict[str, str] = {}
+        self._inline_pending = ""
         self._undo_action = None
         self._undo_timer = QTimer(self)
         self._undo_timer.setSingleShot(True)
@@ -8570,11 +8575,6 @@ class MusicWidget(QMainWindow):
             else:
                 style_round_button(_button, _diameter)
         set_button_icon(self.btn_play, "play", 26, "#111111")
-        self.btn_info = QPushButton()
-        self.btn_info.setToolTip("Инфо о треке")
-        set_button_icon(self.btn_info, "info", 16)
-        style_round_button(self.btn_info, 34)
-        self.btn_info.clicked.connect(lambda: self._show_info())
         self.btn_shuffle = QPushButton()
         self.btn_shuffle.setCheckable(True)
         self.btn_shuffle.setToolTip("Перемешать")
@@ -8663,7 +8663,6 @@ class MusicWidget(QMainWindow):
             set_button_icon(_button, _kind, 16)
             style_round_button(_button, 34)
         ctrl_lay.addWidget(self.btn_save)
-        ctrl_lay.addWidget(self.btn_info)
         ctrl_lay.addWidget(self.btn_shuffle)
         ctrl_lay.addWidget(self.btn_prev)
         ctrl_lay.addWidget(self.btn_play)
@@ -10294,6 +10293,7 @@ class MusicWidget(QMainWindow):
         self.lbl_now_artists.setText(song.artists or "—")
         self.lbl_now_album.setText(song.album or "")
         self._show_wave_reason(song)
+        self._show_inline_info(song)
         self._set_like_icon(song.liked)
         self.btn_dislike.blockSignals(True)
         self.btn_dislike.setChecked(song.disliked)
@@ -10965,6 +10965,7 @@ class MusicWidget(QMainWindow):
         self.lbl_now_album.setText(song.album or "")
         self._set_play_icon(True)
         self._show_wave_reason(song)
+        self._show_inline_info(song)
         self.lbl_status.setText("Играет")
         self._remember_played(song)
         self._cover_loader = CoverLoader(song, COVER_SIZE, self.service)
@@ -11279,6 +11280,37 @@ class MusicWidget(QMainWindow):
     def _on_autoplay_toggled(self, enabled: bool) -> None:
         self._autoplay = enabled
         self.settings.setValue("autoplay", "true" if enabled else "false")
+
+    def _inline_key(self, song: Song) -> str:
+        return f"{clean_media_title(song.title)}|{normalize_artist(song.artists)}"
+
+    def _show_inline_info(self, song: Song) -> None:
+        """Короткое описание трека под названием (без открытия окна)."""
+        if song.source == "radio":
+            return  # у радио - строка «В эфире»
+        key = self._inline_key(song)
+        cached = self._inline_desc.get(key)
+        if cached:
+            self.lbl_now_album.setText(cached)
+            return
+        self._inline_pending = key
+        self._inline_info.lookup(
+            clean_media_title(song.title), song.artists or "", song.kind
+        )
+
+    def _on_inline_info(self, result) -> None:
+        key = self._inline_pending
+        self._inline_pending = ""
+        if not key or not isinstance(result, dict):
+            return
+        text = str(result.get("description") or "").strip()
+        if not text:
+            return
+        if len(text) > 120:
+            text = text[:120].rsplit(" ", 1)[0] + "…"
+        self._inline_desc[key] = text
+        if self.current_song is not None and self._inline_key(self.current_song) == key:
+            self.lbl_now_album.setText(text)
 
     def _show_info(self, song: Optional[Song] = None) -> None:
         target = song or self.current_song
