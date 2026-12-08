@@ -1455,6 +1455,28 @@ def test_prune_audio_cache_alias(tmp_path):
     assert new.exists() and not old.exists()
 
 
+def test_parse_cropdetect():
+    """Из вывода cropdetect берётся медиана, нулевые строки игнорируются."""
+    text = (
+        "[Parsed_cropdetect_0 @ 0x1] x1:0 x2:1279 y1:88 y2:631 "
+        "w:1280 h:544 x:0 y:88 pts:100 crop=1280:544:0:88\n"
+        "[Parsed_cropdetect_0 @ 0x1] ... crop=1280:544:0:88\n"
+        "[Parsed_cropdetect_0 @ 0x1] ... crop=0:0:0:0\n"
+        "[Parsed_cropdetect_0 @ 0x1] ... crop=1278:542:2:90\n"
+    )
+    assert main.parse_cropdetect(text) == (1280, 544, 0, 88)
+    assert main.parse_cropdetect("") is None
+
+
+def test_normalize_crop():
+    """Слишком маленькая или слишком большая обрезка отбрасывается."""
+    assert main.normalize_crop((1280, 544, 0, 88), 1280, 720) == (1280, 544, 0, 88)
+    assert main.normalize_crop((1280, 718, 0, 1), 1280, 720) is None
+    assert main.normalize_crop((100, 100, 0, 0), 1280, 720) is None
+    assert main.normalize_crop(None, 1280, 720) is None
+    assert main.normalize_crop((1281, 545, 0, 88), 1280, 720) == (1280, 544, 0, 88)
+
+
 def test_clean_media_title():
     """Из имени файла убираются год, разрешение и кодеки."""
     assert main.clean_media_title("Хроники Риддика (2004) BDRip") == "Хроники Риддика"

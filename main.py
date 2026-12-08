@@ -2874,6 +2874,135 @@ def log_wave(message: str) -> None:
         pass
 
 
+def parse_cropdetect(text: str) -> Optional[tuple[int, int, int, int]]:
+    """Медиана значений cropdetect из вывода ffmpeg (тёмные кадры игнорируются)."""
+    import re
+
+    values: list[tuple[int, int, int, int]] = []
+    for match in re.finditer(r"crop=(\d+):(\d+):(\d+):(\d+)", text or ""):
+        w, h, x, y = (int(group) for group in match.groups())
+        if w >= 64 and h >= 64:
+            values.append((w, h, x, y))
+    if not values:
+        return None
+
+    def median(index: int) -> int:
+        data = sorted(value[index] for value in values)
+        return data[len(data) // 2]
+
+    return median(0), median(1), median(2), median(3)
+
+
+def normalize_crop(
+    crop: Optional[tuple[int, int, int, int]], frame_w: int, frame_h: int
+) -> Optional[tuple[int, int, int, int]]:
+    """Проверяет обрезку: меньше 2% не нужна, больше 25% с каждой стороны - нет."""
+    if not crop or frame_w <= 0 or frame_h <= 0:
+        return None
+    w, h, x, y = crop
+    w = max(16, min(w, frame_w))
+    h = max(16, min(h, frame_h))
+    x = max(0, min(x, frame_w - w))
+    y = max(0, min(y, frame_h - h))
+    if w > frame_w * 0.98 and h > frame_h * 0.98:
+        return None  # полос практически нет
+    if w < frame_w * 0.5 or h < frame_h * 0.5:
+        return None  # обрезали бы слишком много - скорее ошибка детектора
+    return w - (w % 2), h - (h % 2), x, y
+
+
+def probe_video_size(path: str) -> tuple[int, int]:
+    """Размер кадра видео через ffprobe (0, 0 если не удалось)."""
+    ffprobe = _ffprobe_bin()
+    if not ffprobe:
+        return 0, 0
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "csv=p=0",
+                path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            creationflags=_hidden_process_flags(),
+        )
+        parts = (proc.stdout or "").strip().split(",")
+        if len(parts) >= 2:
+            return int(parts[0]), int(parts[1])
+    except Exception:
+        pass
+    return 0, 0
+
+
+def detect_crop(
+    path: str, frame_w: int, frame_h: int
+) -> Optional[tuple[int, int, int, int]]:
+    """Ищет запечённые чёрные полосы по нескольким сценам (медиана)."""
+    exe = _ffmpeg_exe()
+    if not exe:
+        return None
+    chunks: list[str] = []
+    for position in (5, 30, 60):
+        try:
+            proc = subprocess.run(
+                [
+                    exe,
+                    "-hide_banner",
+                    "-v",
+                    "info",
+                    "-ss",
+                    str(position),
+                    "-i",
+                    path,
+                    "-t",
+                    "6",
+                    "-an",
+                    "-vf",
+                    "cropdetect=limit=24:round=2:reset=0",
+                    "-f",
+                    "null",
+                    "-",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                creationflags=_hidden_process_flags(),
+            )
+            chunks.append(proc.stderr or "")
+        except Exception:
+            continue
+    return normalize_crop(parse_cropdetect("\n".join(chunks)), frame_w, frame_h)
+
+
+class CropDetectWorker(QThread):
+    """Фоновая автообрезка чёрных полей для файла."""
+
+    finished = pyqtSignal(object)  # (path, crop | None)
+
+    def __init__(self, path: str) -> None:
+        super().__init__()
+        self.path = path
+
+    def run(self) -> None:
+        crop = None
+        try:
+            width, height = probe_video_size(self.path)
+            crop = detect_crop(self.path, width, height)
+        except Exception:
+            crop = None
+        log_video(f"autocrop {self.path}: {crop}")
+        self.finished.emit((self.path, crop))
+
+
 def has_video_stream(path: str) -> bool:
     """Проверяет, что в файле есть видео-дорожка, а не только звук."""
     ffprobe = shutil.which("ffprobe")
@@ -6253,14 +6382,14 @@ class LyricsScreen(QWidget):
         # высоту видео и текста можно тянуть мышкой, как в MPC
         self.split_video = QSplitter(Qt.Orientation.Vertical)
         self.split_video.setChildrenCollapsible(False)
-        self.split_video.setHandleWidth(8)
+        self.split_video.setHandleWidth(4)
         self.split_video.addWidget(self.video)
         self.split_video.addWidget(self.list_lyrics)
         self.split_video.setStretchFactor(0, 3)
         self.split_video.setStretchFactor(1, 1)
         self.split_video.setStyleSheet(
-            "QSplitter::handle { background: rgba(255,255,255,0.14); }"
-            "QSplitter::handle:hover { background: #ff2d55; }"
+            "QSplitter::handle { background: rgba(255,255,255,0.06); }"
+            "QSplitter::handle:hover { background: rgba(244,63,94,0.55); }"
         )
         lay.addWidget(self.split_video, 1)
         self.split_video.setSizes([0, 1] if self._embedded else [300, 160])
@@ -6479,6 +6608,21 @@ class LyricsScreen(QWidget):
         autoplay.setChecked(self.btn_autoplay.isChecked())
         autoplay.toggled.connect(self.btn_autoplay.setChecked)
         menu.addSeparator()
+        autocrop = menu.addAction("Автообрезка чёрных полос")
+        autocrop.setCheckable(True)
+        crop_settings = QSettings("SubQ", "YouTubeMusicWidget")
+        autocrop.setChecked(
+            str(crop_settings.value("autocrop", "true")).lower() == "true"
+        )
+
+        def _toggle_autocrop(checked: bool) -> None:
+            QSettings("SubQ", "YouTubeMusicWidget").setValue(
+                "autocrop", "true" if checked else "false"
+            )
+            if not checked:
+                self.apply_autocrop(None)
+
+        autocrop.toggled.connect(_toggle_autocrop)
         local = menu.addAction("Открыть локальное видео…")
         local.triggered.connect(self._open_local_video)
         menu.exec(self.btn_settings.mapToGlobal(self.btn_settings.rect().topLeft()))
@@ -6623,6 +6767,7 @@ class LyricsScreen(QWidget):
             self._mpv.set_property("demuxer-readahead-secs", 10)
         self._apply_mpv_audio()
         self._mpv.set_property("pause", False)
+        self._mpv.set_property("video-crop", "")  # новая загрузка - без старой обрезки
         self._mpv.set_volume(self.slider_vol.value())
         if self._speed != 1.0:
             self._mpv.set_speed(self._speed)
@@ -6647,6 +6792,17 @@ class LyricsScreen(QWidget):
             QSettings("SubQ", "YouTubeMusicWidget"),
             self._mpv.audio_source_channels(),
         )
+
+    def apply_autocrop(self, crop) -> None:
+        """Обрезка запечённых чёрных полос (значения от CropDetectWorker)."""
+        if self._mpv is None:
+            return
+        if not crop:
+            self._mpv.set_property("video-crop", "")
+            return
+        w, h, x, y = crop
+        self._mpv.set_property("video-crop", f"{w}x{h}+{x}+{y}")
+        log_video(f"autocrop applied {w}x{h}+{x}+{y}")
 
     def _on_surround_unavailable(self, channels: int) -> None:
         self.set_video_status(f"5.1 недоступно: колонки в режиме {channels} каналов")
@@ -8834,10 +8990,10 @@ class MusicWidget(QMainWindow):
 
         self.main_split = QSplitter(Qt.Orientation.Vertical)
         self.main_split.setChildrenCollapsible(False)
-        self.main_split.setHandleWidth(8)
+        self.main_split.setHandleWidth(4)
         self.main_split.setStyleSheet(
-            "QSplitter::handle { background: rgba(255,255,255,0.14); }"
-            "QSplitter::handle:hover { background: #ff2d55; }"
+            "QSplitter::handle { background: rgba(255,255,255,0.06); }"
+            "QSplitter::handle:hover { background: rgba(244,63,94,0.55); }"
         )
         self.main_split.addWidget(self._lyrics_screen)
         self.main_split.addWidget(self.lower_panel)
@@ -8880,6 +9036,10 @@ class MusicWidget(QMainWindow):
                 lambda _checked=False, cat=category: self._show_library(cat)
             )
             self._library_tiles[category] = button
+            button.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+            )
+            tiles.setColumnStretch(index, 1)
             tiles.addWidget(button, 0, index)
         lib_lay.addLayout(tiles)
 
@@ -10651,6 +10811,7 @@ class MusicWidget(QMainWindow):
             self.hero.set_track(song)
             self._show_inline_info(song)
         self._prepare_local_video(path)
+        self._maybe_autocrop(path)
 
     def _replay_current(self) -> None:
         """Повтор текущего трека (режим «один»)."""
@@ -11532,6 +11693,7 @@ class MusicWidget(QMainWindow):
             self._lyrics_screen.raise_()
             self._lyrics_screen.activateWindow()
         self._mark_playing_kind("video")
+        self._maybe_autocrop(path)
         quality = f"{height}p" if height else "авто"
         if clip_id:
             self.lbl_status.setText(f"Клип YouTube {quality}")
@@ -11591,6 +11753,25 @@ class MusicWidget(QMainWindow):
             )
         self._set_results_filter("")
         self._play_local_video_at(self._local_video_index)
+
+    def _maybe_autocrop(self, path: str) -> None:
+        """Фоновая автообрезка полос, если включена в настройках."""
+        if str(self.settings.value("autocrop", "true")).lower() != "true":
+            return
+        self._crop_worker = CropDetectWorker(path)
+        self._crop_worker.finished.connect(self._on_autocrop_ready)
+        self._track_worker(self._crop_worker)
+        self._crop_worker.start()
+
+    def _on_autocrop_ready(self, result) -> None:
+        path, crop = result
+        if not self._video_active or self._lyrics_screen is None:
+            return
+        current = self._current_video_file
+        local = self.current_song.source_url if self.current_song else None
+        if path not in (current, local):
+            return  # уже играет другой файл
+        self._lyrics_screen.apply_autocrop(crop)
 
     def _prepare_local_video(self, path: str) -> None:
         """Открывает локальный файл: mpv играет как есть, Qt - после подготовки."""
@@ -12226,10 +12407,10 @@ class MusicWidget(QMainWindow):
             self._lyrics_screen.video_controls.show()
             self._lyrics_screen._fit_video_pane()
             self._lyrics_screen._sync_presence()
-            self._lyrics_screen.split_video.setHandleWidth(8)
+            self._lyrics_screen.split_video.setHandleWidth(4)
             if getattr(self, "_compact_video_split", None):
                 self._lyrics_screen.split_video.setSizes(self._compact_video_split)
-            self.main_split.setHandleWidth(8)
+            self.main_split.setHandleWidth(4)
             if getattr(self, "_compact_split_sizes", None):
                 self.main_split.setSizes(self._compact_split_sizes)
         self._update_main_split_visibility()
