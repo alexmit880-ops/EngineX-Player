@@ -563,6 +563,34 @@ def test_song_list_widget_add_song(qapp):
     assert w.song is song
 
 
+def test_song_list_widget_kind_filter(qapp):
+    """Фильтр по типам показывает нужные строки, не теряя данные."""
+    widget = SongListWidget()
+    music = Song("m1", "Музыка")
+    radio = Song("r1", "Радио", source="radio")
+    tv = Song("tv:1", "ТВ", source="radio")
+    video = Song("url1", "Видео", source="url")
+    for song in (music, radio, tv, video):
+        widget.add_song(song)
+    assert widget.count() == 4
+
+    widget.set_kind_filter("radio")
+    assert widget.count() == 1
+    assert widget._songs == [music, radio, tv, video]  # данные не потеряны
+    widget.set_kind_filter("tv")
+    assert widget.count() == 1
+    widget.set_kind_filter("video")
+    assert widget.count() == 1
+    widget.set_kind_filter("")
+    assert widget.count() == 4
+
+    widget.set_kind_filter("music")
+    widget.add_song(Song("r2", "Ещё радио", source="radio"))
+    assert widget.count() == 1  # новое не прошло фильтр
+    widget.clear()
+    assert widget.count() == 0 and widget._songs == []
+
+
 def test_song_list_widget_song_clicked(qapp, qtbot):
     """song_clicked испускается при клике на строку."""
     widget = SongListWidget()
@@ -1687,6 +1715,7 @@ def test_song_track_model():
     assert main.Song("radio:X", "Станция", source="radio").kind == "radio"
     tv = main.Song("tv:http://x", "Канал", source="radio", source_url="http://x")
     assert tv.kind == "tv"
+    assert main.Song("url1", "Клип", source="url").kind == "video"
     assert main.normalize_artist("A, B") == "a"
     assert main.duration_to_ms("3:45") == 225000
     assert main.duration_to_ms("1:02:03") == 3723000

@@ -285,11 +285,13 @@ class Song:
 
     @property
     def kind(self) -> str:
-        """Тип содержимого: music | radio | tv."""
+        """Тип содержимого: music | video | radio | tv."""
         if self.source == "radio":
             return "tv" if self.video_id.startswith("tv:") else "radio"
         if self.video_id.startswith("tv:"):
             return "tv"
+        if self.source == "url":
+            return "video"  # внешняя ссылка: обычно видео
         return "music"
 
     @property
@@ -4206,6 +4208,9 @@ class SongListWidget(NoChainList):
 
     def __init__(self) -> None:
         super().__init__()
+        self._songs: list[Song] = []
+        self._kind_filter = ""
+        self._playing_id: Optional[str] = None
         self.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setFrameShape(QFrame.Shape.NoFrame)
@@ -4216,16 +4221,37 @@ class SongListWidget(NoChainList):
         """
         )
 
+    def clear(self) -> None:  # type: ignore[override]
+        self._songs = []
+        super().clear()
+
     def add_song(self, song: Song) -> None:
+        self._songs.append(song)
+        if self._kind_filter and song.kind != self._kind_filter:
+            return
+        self._add_row(song)
+
+    def _add_row(self, song: Song) -> None:
         item = QListWidgetItem(self)
         w = SongRow(song)
+        if self._playing_id:
+            w.set_playing(w.song.video_id == self._playing_id)
         w.clicked.connect(lambda s=song: self.song_clicked.emit(s))
         item.setSizeHint(w.sizeHint())
         self.addItem(item)
         self.setItemWidget(item, w)
 
+    def set_kind_filter(self, kind: str) -> None:
+        """Показывает только Музыку / Видео / Радио / ТВ (пусто - все)."""
+        self._kind_filter = kind or ""
+        super().clear()
+        for song in self._songs:
+            if not self._kind_filter or song.kind == self._kind_filter:
+                self._add_row(song)
+
     def set_playing(self, video_id: Optional[str]) -> None:
         """Подсвечивает строку текущего трека."""
+        self._playing_id = video_id
         for i in range(self.count()):
             row = self.itemWidget(self.item(i))
             if isinstance(row, SongRow):
@@ -7497,6 +7523,36 @@ class MusicWidget(QMainWindow):
         lower_lay.setContentsMargins(0, 0, 0, 0)
         lower_lay.setSpacing(8)
         lower_lay.addWidget(self.lbl_results)
+        # фильтр результатов по типам: Музыка / Видео / Радио / ТВ
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(6)
+        self._filter_buttons: dict[str, QPushButton] = {}
+        self._results_filter = ""
+        for label, kind in (
+            ("Все", ""),
+            ("Музыка", "music"),
+            ("Видео", "video"),
+            ("Радио", "radio"),
+            ("ТВ", "tv"),
+        ):
+            chip = QPushButton(label)
+            chip.setCheckable(True)
+            chip.setChecked(kind == "")
+            chip.setFixedHeight(22)
+            chip.setStyleSheet(
+                "QPushButton { color:#a6a6b3; background:rgba(255,255,255,0.06);"
+                " border:1px solid rgba(255,255,255,0.10); border-radius:11px;"
+                " font-size:11px; padding: 0 10px; }"
+                "QPushButton:checked { color:#fff; background:rgba(244,63,94,0.25);"
+                " border-color:#f43f5e; }"
+            )
+            chip.clicked.connect(
+                lambda _checked=False, k=kind: self._set_results_filter(k)
+            )
+            self._filter_buttons[kind] = chip
+            filter_row.addWidget(chip)
+        filter_row.addStretch()
+        lower_lay.addLayout(filter_row)
         lower_lay.addWidget(self.list_results, 3)
         lower_lay.addWidget(self.frame_now, 0)
         lower_lay.addWidget(self.lbl_similar)
@@ -8416,6 +8472,15 @@ class MusicWidget(QMainWindow):
             return
         for song in songs:
             self.lib_list.add_song(song)
+
+    def _set_results_filter(self, kind: str) -> None:
+        """Фильтр списка результатов: все, музыка, видео, радио или ТВ."""
+        self._results_filter = kind
+        for key, button in self._filter_buttons.items():
+            button.blockSignals(True)
+            button.setChecked(key == kind)
+            button.blockSignals(False)
+        self.list_results.set_kind_filter(kind)
 
     def _show_history(self) -> None:
         if self._view != "search":
