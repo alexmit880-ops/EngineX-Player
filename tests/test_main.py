@@ -1455,6 +1455,13 @@ def test_prune_audio_cache_alias(tmp_path):
     assert new.exists() and not old.exists()
 
 
+def test_clean_media_title():
+    """Из имени файла убираются год, разрешение и кодеки."""
+    assert main.clean_media_title("Хроники Риддика (2004) BDRip") == "Хроники Риддика"
+    assert main.clean_media_title("Dune.2021.2160p.WEB-DL.mkv") == "Dune"
+    assert main.clean_media_title("In the End") == "In the End"
+
+
 def test_strip_html():
     """Описания из API приходят с HTML - теги убираются."""
     assert main.strip_html("<p>Hello <b>world</b></p>") == "Hello world"
@@ -1511,6 +1518,38 @@ def test_parse_itunes_result():
     assert info["url"] == "http://itunes"
     assert info["description"] == "Desert."
     assert main.parse_itunes_result({}) is None
+
+
+def test_parse_similar_items():
+    """Другие совпадения TVmaze/iTunes идут в «Похожие», без дубля главного."""
+    tv = [
+        {"show": {"name": "Dark", "image": {"medium": "http://a"}, "url": "http://d"}},
+        {
+            "show": {
+                "name": "Darker",
+                "image": {"medium": "http://b"},
+                "url": "http://e",
+            }
+        },
+    ]
+    items = main.parse_tvmaze_similar(tv, exclude="Dark")
+    assert [item["title"] for item in items] == ["Darker"]
+    assert items[0]["image"] == "http://b"
+    assert main.parse_tvmaze_similar([], "") == []
+
+    itunes = {
+        "results": [
+            {
+                "trackName": "Dune",
+                "artworkUrl100": "http://a/100x100.jpg",
+                "trackViewUrl": "http://u",
+            },
+            {"trackName": "Dune 2", "artworkUrl100": "http://b/100x100.jpg"},
+        ]
+    }
+    items = main.parse_itunes_similar(itunes, exclude="Dune")
+    assert [item["title"] for item in items] == ["Dune 2"]
+    assert items[0]["image"] == "http://b/300x300.jpg"
 
 
 def test_parse_musicbrainz():

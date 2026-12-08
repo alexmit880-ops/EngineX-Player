@@ -949,13 +949,16 @@ def draw_icon(
         p.setPen(Qt.PenStyle.NoPen)
         p.drawEllipse(QPointF(0.61 * u, 0.55 * u), 0.11 * u, 0.08 * u)
     elif kind == "info":
-        p.drawEllipse(QPointF(0.5 * u, 0.5 * u), 0.32 * u, 0.32 * u)
+        # заливной значок: буква «i» вырезана из круга (виден фон кнопки)
         p.setBrush(QBrush(col))
         p.setPen(Qt.PenStyle.NoPen)
-        p.drawEllipse(QPointF(0.5 * u, 0.3 * u), 0.045 * u, 0.045 * u)
-        p.setPen(pen)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawLine(pt(0.5, 0.44), pt(0.5, 0.68))
+        p.drawEllipse(QPointF(0.5 * u, 0.5 * u), 0.34 * u, 0.34 * u)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+        p.drawEllipse(QPointF(0.5 * u, 0.28 * u), 0.055 * u, 0.055 * u)
+        p.drawRoundedRect(
+            QRectF(0.462 * u, 0.41 * u, 0.076 * u, 0.3 * u), 0.03 * u, 0.03 * u
+        )
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
     elif kind == "dots":
         p.setBrush(QBrush(col))
         p.setPen(Qt.PenStyle.NoPen)
@@ -2114,6 +2117,30 @@ def apply_dark_palette(app) -> None:
 INFO_USER_AGENT = "EngineXPlayer/1.0 (alexmit880@gmail.com)"
 
 
+_MEDIA_NOISE = None
+
+
+def clean_media_title(name: str) -> str:
+    """'Хроники Риддика (2004) BDRip' -> 'Хроники Риддика' для поиска инфо."""
+    import re
+
+    global _MEDIA_NOISE
+    if _MEDIA_NOISE is None:
+        _MEDIA_NOISE = re.compile(
+            r"\b(1080p|720p|480p|2160p|4k|uhd|hdr|bluray|blu-ray|bdrip|brrip"
+            r"|webrip|web-dl|webdl|hdtv|dvdrip|dvd|x264|x265|h264|h265|hevc|avc"
+            r"|aac|ac3|dts|10bit|8bit|proper|repack|remux)\b",
+            re.IGNORECASE,
+        )
+    text = Path(name).stem if Path(name).suffix else name
+    text = re.sub(r"[\._]+", " ", text)
+    text = re.sub(r"[\(\[\{].*?[\)\]\}]", " ", text)
+    text = _MEDIA_NOISE.sub(" ", text)
+    text = re.sub(r"\b(19|20)\d{2}\b", " ", text)
+    text = re.sub(r"\s+", " ", text).strip(" -_.")
+    return text or name
+
+
 def http_get_json(url: str, headers: Optional[dict] = None):
     """GET JSON с таймаутами (сеть - только в воркерах)."""
     response = requests.get(url, headers=headers or {}, timeout=(8, 20))
@@ -2197,6 +2224,50 @@ def parse_itunes_result(data) -> Optional[dict]:
     return None
 
 
+def parse_tvmaze_similar(data, exclude: str = "", limit: int = 6) -> list[dict]:
+    """Другие совпадения TVmaze - как «Похожие»."""
+    if not isinstance(data, list):
+        return []
+    items: list[dict] = []
+    for entry in data:
+        show = entry.get("show") if isinstance(entry, dict) else None
+        if not isinstance(show, dict) or not show.get("name"):
+            continue
+        if show["name"] == exclude:
+            continue
+        image = (show.get("image") or {}).get("medium") or ""
+        items.append(
+            {"title": show["name"], "image": image, "url": show.get("url") or ""}
+        )
+        if len(items) >= limit:
+            break
+    return items
+
+
+def parse_itunes_similar(data, exclude: str = "", limit: int = 6) -> list[dict]:
+    """Другие результаты iTunes - как «Похожие»."""
+    items: list[dict] = []
+    for entry in (data or {}).get("results") or []:
+        if not isinstance(entry, dict):
+            continue
+        title = entry.get("trackName") or entry.get("collectionName")
+        if not title or title == exclude:
+            continue
+        artwork = str(entry.get("artworkUrl100") or "").replace("100x100", "300x300")
+        items.append(
+            {
+                "title": title,
+                "image": artwork,
+                "url": entry.get("trackViewUrl")
+                or entry.get("collectionViewUrl")
+                or "",
+            }
+        )
+        if len(items) >= limit:
+            break
+    return items
+
+
 def parse_musicbrainz(data) -> Optional[dict]:
     """MusicBrainz: исполнитель -> карточка (страна, годы, теги)."""
     artists = (data or {}).get("artists") or []
@@ -2234,7 +2305,10 @@ def lookup_tvmaze(query: str) -> Optional[dict]:
     from urllib.parse import quote
 
     data = http_get_json(f"https://api.tvmaze.com/search/shows?q={quote(query)}")
-    return parse_tvmaze_show(data)
+    info = parse_tvmaze_show(data)
+    if info is not None:
+        info["similar"] = parse_tvmaze_similar(data, info["title"])
+    return info
 
 
 def lookup_itunes(query: str) -> Optional[dict]:
@@ -2242,9 +2316,12 @@ def lookup_itunes(query: str) -> Optional[dict]:
 
     data = http_get_json(
         f"https://itunes.apple.com/search?term={quote(query)}"
-        "&media=movie&entity=movie&limit=3"
+        "&media=movie&entity=movie&limit=6"
     )
-    return parse_itunes_result(data)
+    info = parse_itunes_result(data)
+    if info is not None:
+        info["similar"] = parse_itunes_similar(data, info["title"])
+    return info
 
 
 def lookup_musicbrainz(artist: str, title: str = "") -> Optional[dict]:
@@ -7527,6 +7604,18 @@ class InfoDialog(QDialog):
         self.lbl_desc.setMinimumHeight(130)
         self.lbl_desc.setStyleSheet("color:#cfcfd8; font-size:12px;")
         lay.addWidget(self.lbl_desc, 1)
+        self.lbl_similar = QLabel("Похожие")
+        self.lbl_similar.setStyleSheet(
+            "color:#a6a6b3; font-size:11px; font-weight:600;"
+        )
+        self.lbl_similar.hide()
+        lay.addWidget(self.lbl_similar)
+        self._similar_wrap = QWidget()
+        self.similar_row = QHBoxLayout(self._similar_wrap)
+        self.similar_row.setContentsMargins(0, 0, 0, 0)
+        self.similar_row.setSpacing(6)
+        self._similar_wrap.hide()
+        lay.addWidget(self._similar_wrap)
 
         bottom = QHBoxLayout()
         self.lbl_source = QLabel("")
@@ -7541,8 +7630,12 @@ class InfoDialog(QDialog):
         bottom.addWidget(close)
         lay.addLayout(bottom)
 
-        info_lookup().finished.connect(self._on_info)
-        info_lookup().lookup(song.title, song.artists or "", song.kind)
+        self._lookup = InfoLookup(self)
+        self._lookup.finished.connect(self._on_info)
+        # из имени файла убираем год, разрешение и кодеки
+        self._lookup.lookup(
+            clean_media_title(song.title), song.artists or "", song.kind
+        )
 
     def _on_info(self, result) -> None:
         if isinstance(result, Exception):
@@ -7565,6 +7658,64 @@ class InfoDialog(QDialog):
             loader = thumbnail_loader()
             loader.loaded.connect(self._on_image)
             loader.request(image)
+        self._fill_similar(result.get("similar") or [])
+
+    def _fill_similar(self, items: list[dict]) -> None:
+        """Похожие фильмы/сериалы - плитками, клик ищет заново."""
+        while self.similar_row.count():
+            entry = self.similar_row.takeAt(0)
+            widget = entry.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self.lbl_similar.setVisible(bool(items))
+        self._similar_wrap.setVisible(bool(items))
+        for item in items[:4]:
+            title = str(item.get("title") or "")
+            button = QToolButton()
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            button.setFixedSize(100, 78)
+            button.setText(
+                button.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 92)
+            )
+            button.setToolTip(title)
+            button.setStyleSheet(
+                "QToolButton { background: rgba(255,255,255,0.05); color:#e8e8ef;"
+                " border: 1px solid rgba(255,255,255,0.08); border-radius: 10px;"
+                " font-size: 10px; }"
+                "QToolButton:hover { border-color: #f43f5e; }"
+            )
+            set_button_icon(button, "film", 18)
+            image_url = item.get("image") or ""
+            if image_url:
+                loader = thumbnail_loader()
+                loader.loaded.connect(
+                    lambda url, image, b=button, wanted=image_url: (
+                        self._on_similar_image(b, wanted, url, image)
+                    )
+                )
+                loader.request(image_url)
+            button.clicked.connect(lambda _checked=False, t=title: self._relookup(t))
+            self.similar_row.addWidget(button)
+        self.similar_row.addStretch(1)
+
+    def _on_similar_image(self, button, wanted, url, image) -> None:
+        if url != wanted or image is None:
+            return
+        pixmap = rounded_pixmap(image, 32, 8)
+        if not pixmap.isNull():
+            button.setIcon(QIcon(pixmap))
+
+    def _relookup(self, title: str) -> None:
+        """Ищет заново по названию из «Похожих»."""
+        self.lbl_title.setText(title)
+        self.lbl_sub.setText("")
+        self.lbl_meta.setText("")
+        self.lbl_rating.setText("")
+        self.lbl_desc.setText("Ищу описание…")
+        self.lbl_source.setText("")
+        self._url = ""
+        self.btn_open.hide()
+        self._lookup.lookup(title, "", self.song.kind)
 
     def _on_image(self, url: str, image) -> None:
         if url != self._image_url or image is None:
