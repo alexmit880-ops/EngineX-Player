@@ -5544,6 +5544,7 @@ class LyricsScreen(QWidget):
         self._video_active = False
         self._video_loading = False
         self._text_enabled = True
+        self._art_mode = False
         self._stream_source = False
         self._stream_live = False
         self._stream_retries = 0
@@ -5953,7 +5954,29 @@ class LyricsScreen(QWidget):
             self.lbl_cover.setPixmap(draw_icon("note", 64, "#666"))
             if self._embedded:
                 self.lbl_cover.hide()
+        if getattr(self, "_art_mode", False):
+            self._fill_art_item()
         self._sync_presence()
+
+    def _fill_art_item(self) -> None:
+        """Заполняет панель текста обложкой, когда текста нет."""
+        self.list_lyrics.clear()
+        cover = self.lbl_cover.pixmap()
+        if cover is not None and not cover.isNull():
+            big = cover.scaled(
+                260,
+                260,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            icon = QIcon(big)
+        else:
+            icon = QIcon(draw_icon("note", 200, "#3a3a47"))
+        self.list_lyrics.setIconSize(QSize(260, 260))
+        item = QListWidgetItem(icon, "")
+        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.list_lyrics.addItem(item)
 
     def set_lyrics(
         self, plain: str, timed: list[tuple[float, str]], message: str = ""
@@ -5966,18 +5989,16 @@ class LyricsScreen(QWidget):
             if timed
             else [line for line in plain.splitlines() if line.strip()]
         )
-        for line in lines:
-            QListWidgetItem(line, self.list_lyrics)
+        self._art_mode = not lines
         if lines:
+            self.list_lyrics.setIconSize(QSize(16, 16))
+            for line in lines:
+                QListWidgetItem(line, self.list_lyrics)
             self.lbl_empty.hide()
         else:
-            # подсказка внутри панели текста: низ под видео не выглядит пустым
-            hint = message or "Текст не найден"
-            item = QListWidgetItem(hint)
-            item.setForeground(QBrush(QColor("#70707d")))
-            item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
-            self.list_lyrics.addItem(item)
-            self.lbl_empty.setText(hint)
+            # нет текста - показываем крупную обложку, а не надпись
+            self._fill_art_item()
+            self.lbl_empty.setText(message or "")
             self.lbl_empty.hide()
         self.list_lyrics.scrollToTop()
         if not self._text_enabled:
@@ -8191,6 +8212,7 @@ class MusicWidget(QMainWindow):
         recent_head.setStyleSheet(
             "color:#cfcfd8; font-size:12px; font-weight:600; letter-spacing:1px;"
         )
+        recent_head.setContentsMargins(0, 0, 0, 4)
         lib_lay.addWidget(recent_head)
         self.recent_scroll = QScrollArea()
         self.recent_scroll.setWidgetResizable(True)
@@ -8342,7 +8364,7 @@ class MusicWidget(QMainWindow):
         )
         wave_lay = QVBoxLayout(self.wave_box)
         wave_lay.setContentsMargins(10, 10, 10, 10)
-        wave_lay.setSpacing(8)
+        wave_lay.setSpacing(10)
         # hero-баннер: заполняет место и «продаёт» контент
         self.hero = HeroBanner()
         self.hero.play_clicked.connect(self._hero_play)
@@ -8492,8 +8514,8 @@ class MusicWidget(QMainWindow):
         self._compact = False
         self._wide_layout = False
         self._full_height = 700
-        # хватает на шапку, экран видео и панель управления
-        self._compact_height = 400
+        # мини-плеер: шапка, экран 180 и транспорт
+        self._compact_height = 340
 
         for _song_list in (self.list_results, self.list_similar, self.lib_list):
             _song_list.action_requested.connect(self._on_row_action)
@@ -11130,10 +11152,12 @@ class MusicWidget(QMainWindow):
         self.home_scroll.setVisible(not self._compact and self._view == "home")
         self.library_scroll.setVisible(not self._compact and self._view == "library")
         self.nav_bar.setVisible(not self._compact)
+        # в компакте - только экран и транспорт, без нижней панели
+        self.lower_panel.setVisible(not self._compact)
+        self._lyrics_screen.setMaximumHeight(180 if self._compact else 16777215)
         if self._compact:
-            # видео забирает всё, снизу - только «сейчас играет» с кнопками
             self.main_split.setHandleWidth(0)
-            self.main_split.setSizes([max(140, self.height() - 230), 120])
+            self.main_split.setSizes([1, 0])
         else:
             self.main_split.setHandleWidth(8)
             if getattr(self, "_compact_split_sizes", None):
