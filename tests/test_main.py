@@ -1700,6 +1700,16 @@ def test_draw_icon_hidpi(qapp):
     assert main.draw_icon("play", 24, dpr=1.0) is not pixmap
 
 
+def test_thumbnail_url_prefers_saved():
+    """Превью берётся из данных трека, у YouTube - по шаблону, у радио - нет."""
+    assert (
+        main.thumbnail_url(Song("abc", "T"))
+        == "https://img.youtube.com/vi/abc/mqdefault.jpg"
+    )
+    assert main.thumbnail_url(Song("abc", "T", thumbnail="http://t")) == "http://t"
+    assert main.thumbnail_url(Song("tv:x", "T", source="radio")) == ""
+
+
 def test_song_from_wave_candidate():
     """Кандидат волны превращается в Song с тем же track_id."""
     from wave_engine import Candidate

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import sys
 import os
+import threading
+import time
 import contextlib
 import json
 import shutil
@@ -1010,6 +1012,125 @@ def style_round_button(
         QPushButton:checked {{ background: {checked}; }}
         """
     )
+
+
+_THUMB_CACHE_DIR: Optional[Path] = None
+
+
+def _thumb_cache_dir() -> Path:
+    global _THUMB_CACHE_DIR
+    if _THUMB_CACHE_DIR is None:
+        folder = _app_data_dir() / "thumb_cache"
+        folder.mkdir(parents=True, exist_ok=True)
+        _THUMB_CACHE_DIR = folder
+    return _THUMB_CACHE_DIR
+
+
+def thumbnail_url(song: Song) -> str:
+    """Ссылка на превью: сохранённая у трека или стандартная у YouTube."""
+    if song.thumbnail:
+        return song.thumbnail
+    vid = song.video_id
+    if (
+        song.source == "youtube"
+        and vid
+        and not vid.startswith(("url:", "tv:", "radio:"))
+    ):
+        return f"https://img.youtube.com/vi/{vid}/mqdefault.jpg"
+    return ""
+
+
+def rounded_pixmap(image, size: int, radius: int = 8) -> QPixmap:
+    """Квадратная обложка со скруглёнными углами."""
+    if image is None or image.isNull():
+        return QPixmap()
+    scaled = QPixmap.fromImage(image).scaled(
+        size,
+        size,
+        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+    out = QPixmap(size, size)
+    out.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(out)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    clip = QPainterPath()
+    clip.addRoundedRect(QRectF(0, 0, size, size), radius, radius)
+    painter.setClipPath(clip)
+    painter.drawPixmap(
+        (size - scaled.width()) // 2, (size - scaled.height()) // 2, scaled
+    )
+    painter.end()
+    return out
+
+
+class ThumbnailLoader(QObject):
+    """Фоновая загрузка обложек с дисковым кэшем (одна на приложение)."""
+
+    loaded = pyqtSignal(str, object)  # url, QImage | None
+
+    def __init__(self, enabled: bool = True) -> None:
+        super().__init__()
+        self._queue: list[str] = []
+        self._queued: set[str] = set()
+        self._lock = threading.Lock()
+        self.enabled = enabled
+        if enabled:
+            threading.Thread(target=self._run, daemon=True).start()
+
+    def request(self, url: str) -> None:
+        if not url or not self.enabled:
+            return
+        with self._lock:
+            if url in self._queued:
+                return
+            self._queued.add(url)
+            self._queue.append(url)
+
+    def _run(self) -> None:
+        import hashlib
+
+        while True:
+            with self._lock:
+                url = self._queue.pop(0) if self._queue else ""
+            if not url:
+                time.sleep(0.05)
+                continue
+            image = None
+            try:
+                name = hashlib.sha1(url.encode("utf-8")).hexdigest() + ".img"
+                cached = _thumb_cache_dir() / name
+                if cached.exists():
+                    image = QImage(str(cached))
+                else:
+                    response = requests.get(url, timeout=(5, 10))
+                    response.raise_for_status()
+                    image = QImage.fromData(response.content)
+                    if not image.isNull():
+                        image.save(str(cached))
+            except Exception:
+                image = None
+            with self._lock:
+                self._queued.discard(url)
+            try:
+                self.loaded.emit(
+                    url, image if image is not None and not image.isNull() else None
+                )
+            except RuntimeError:
+                return  # приложение закрывается, Qt-объект уже удалён
+
+
+_THUMB_LOADER: Optional[ThumbnailLoader] = None
+
+
+def thumbnail_loader() -> ThumbnailLoader:
+    global _THUMB_LOADER
+    if _THUMB_LOADER is None:
+        # в headless-режиме (тесты) картинки не качаем
+        app = QApplication.instance()
+        offline = app is not None and app.platformName() == "offscreen"
+        _THUMB_LOADER = ThumbnailLoader(enabled=not offline)
+    return _THUMB_LOADER
 
 
 def format_duration(seconds) -> str:
@@ -4361,6 +4482,11 @@ class SongRow(QFrame):
             f"stop:1 rgb({int(r2 * 255)},{int(g2 * 255)},{int(b2 * 255)}));"
         )
         lay.addWidget(self.tile)
+        self._thumb_url = thumbnail_url(song)
+        if self._thumb_url:
+            loader = thumbnail_loader()
+            loader.loaded.connect(self._on_thumb_loaded)
+            loader.request(self._thumb_url)
 
         self.title = QLabel(song.title)
         self.title.setStyleSheet("color: #fff; font-weight: 600; font-size: 13px;")
@@ -4395,6 +4521,14 @@ class SongRow(QFrame):
             SongRow {{ background: {bg}; border-radius: 8px; }}
         """
         )
+
+    def _on_thumb_loaded(self, url: str, image) -> None:
+        if url != self._thumb_url or image is None:
+            return
+        pixmap = rounded_pixmap(image, self.tile.width())
+        if not pixmap.isNull():
+            self.tile.setPixmap(pixmap)
+            self.tile.setText("")
 
     def set_playing(self, playing: bool) -> None:
         """Подсветка текущего трека в списке."""
@@ -5340,7 +5474,7 @@ class LyricsScreen(QWidget):
             self.lbl_cover.hide()
             self.lbl_title.hide()
             self.lbl_artist.hide()
-            self.video.setMinimumHeight(self._normal_video_height())
+            self.video.setMinimumHeight(0)
             self.video.setMaximumHeight(16777215)
             self.video.setSizePolicy(
                 QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
@@ -5644,7 +5778,7 @@ class LyricsScreen(QWidget):
             "QSplitter::handle:hover { background: #ff2d55; }"
         )
         lay.addWidget(self.split_video, 1)
-        self.split_video.setSizes([300, 160])
+        self.split_video.setSizes([0, 1] if self._embedded else [300, 160])
 
         self.lbl_empty = QLabel("Загружаю текст…")
         self.lbl_empty.setStyleSheet("color:#777; font-size:12px;")
@@ -6016,6 +6150,7 @@ class LyricsScreen(QWidget):
         self._layout_video_overlays()
         self.lbl_cover.hide()
         self.set_video_status("")
+        self._fit_video_pane()
         self._controls_timer.start()
 
     def _on_mpv_playing(self, playing: bool) -> None:
@@ -6112,6 +6247,7 @@ class LyricsScreen(QWidget):
         self.video_controls.hide()
         self.lbl_subtitle.hide()
         self.lbl_cover.show()
+        self.split_video.setSizes([0, 1] if self._embedded else [300, 160])
         self.set_video_status("")
 
     def toggle_video_pause(self) -> bool:
@@ -6239,6 +6375,16 @@ class LyricsScreen(QWidget):
         value = max(0, min(100, self.slider_vol.value() + delta))
         self.slider_vol.setValue(value)  # valueChanged -> _set_video_volume
         self.set_video_status(f"Громкость {value}%")
+
+    def _fit_video_pane(self) -> None:
+        """Видео занимает 16:9, а не всю пустую область под ним."""
+        total = self.split_video.height()
+        width = self.split_video.width()
+        if total <= 0 or width <= 0:
+            return
+        ideal = int(width * 9 / 16)
+        ideal = max(140, min(ideal, int(total * 0.75)))
+        self.split_video.setSizes([ideal, max(0, total - ideal)])
 
     def _normal_video_height(self) -> int:
         return 120 if self._embedded else 220
@@ -6500,7 +6646,7 @@ class LyricsScreen(QWidget):
                 root_layout.setContentsMargins(self._saved_root_margins)
             root_layout.setSpacing(getattr(self, "_saved_root_spacing", 10))
         if self._embedded:
-            self.video.setMinimumHeight(self._normal_video_height())
+            self.video.setMinimumHeight(0)
             self.video.setMaximumHeight(16777215)
             self.video.setSizePolicy(
                 QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
@@ -7617,7 +7763,13 @@ class MusicWidget(QMainWindow):
         lower_lay.setSpacing(8)
         lower_lay.addWidget(self.lbl_results)
         # фильтр результатов по типам: Музыка / Видео / Радио / ТВ
-        filter_row = QHBoxLayout()
+        self.filter_bar = QWidget()
+        self.filter_bar.setObjectName("filterBar")
+        self.filter_bar.setStyleSheet(
+            "#filterBar { border-bottom: 1px solid rgba(255,255,255,0.08); }"
+        )
+        filter_row = QHBoxLayout(self.filter_bar)
+        filter_row.setContentsMargins(0, 0, 0, 4)
         filter_row.setSpacing(6)
         self._filter_buttons: dict[str, QPushButton] = {}
         self._filter_labels = {"": "Все", **KIND_LABELS}
@@ -7668,14 +7820,14 @@ class MusicWidget(QMainWindow):
             lambda _index: self.list_results.set_sort(self.cmb_sort.currentData())
         )
         filter_row.addWidget(self.cmb_sort)
-        lower_lay.addLayout(filter_row)
+        lower_lay.addWidget(self.filter_bar)
         lower_lay.addWidget(self.list_results, 3)
         self.list_results.show_all_requested.connect(
             lambda: self._set_results_filter("")
         )
         self.list_results.content_changed.connect(self._update_filter_counts)
         self._update_filter_counts()
-        lower_lay.addWidget(self.frame_now, 0)
+        # панель плеера добавим внизу окна (над навигацией), см. ниже
         lower_lay.addWidget(self.lbl_similar)
         lower_lay.addWidget(self.list_similar, 2)
 
@@ -7942,6 +8094,7 @@ class MusicWidget(QMainWindow):
         self.btn_nav_search.clicked.connect(lambda: self._set_view("search"))
         self.btn_nav_library.clicked.connect(lambda: self._set_view("library"))
         self.btn_nav_search.setChecked(True)
+        lay.addWidget(self.frame_now)  # плеер закреплён над навигацией
         lay.addWidget(self.nav_bar)
 
         # компактный режим - иконка в шапке, а не внизу
@@ -8640,6 +8793,9 @@ class MusicWidget(QMainWindow):
         for song in songs:
             counts[song.kind] = counts.get(song.kind, 0) + 1
         total = len(songs)
+        # пока результатов нет, панель фильтров не должна «парить» в пустоте
+        if hasattr(self, "filter_bar"):
+            self.filter_bar.setVisible(bool(songs))
         for kind, button in self._filter_buttons.items():
             label = self._filter_labels[kind]
             number = total if kind == "" else counts.get(kind, 0)
