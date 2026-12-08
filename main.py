@@ -845,22 +845,24 @@ def draw_icon(
         ):
             p.drawLine(pt(cx, cy), pt(cx + sign * dx * 0.18, cy))
             p.drawLine(pt(cx, cy), pt(cx, cy + sign * dy * 0.18))
-    elif kind == "repeat":
-        p.drawArc(QRectF(0.22 * u, 0.28 * u, 0.56 * u, 0.44 * u), 30 * 16, 300 * 16)
-        poly([(0.66, 0.24), (0.82, 0.3), (0.7, 0.44)])
-    elif kind == "repeat_one":
-        p.drawArc(QRectF(0.22 * u, 0.28 * u, 0.56 * u, 0.44 * u), 30 * 16, 300 * 16)
-        poly([(0.66, 0.24), (0.82, 0.3), (0.7, 0.44)])
-        font = QFont()
-        font.setPixelSize(max(6, int(0.3 * u)))
-        font.setBold(True)
-        p.setFont(font)
-        p.drawText(QRectF(0, 0, u, u), Qt.AlignmentFlag.AlignCenter, "1")
+    elif kind in ("repeat", "repeat_one"):
+        # две стрелки по кругу: читается как повтор, а не «C»
+        p.drawLine(pt(0.26, 0.34), pt(0.62, 0.34))
+        poly([(0.56, 0.26), (0.72, 0.34), (0.56, 0.42)])
+        p.drawLine(pt(0.74, 0.66), pt(0.38, 0.66))
+        poly([(0.44, 0.58), (0.28, 0.66), (0.44, 0.74)])
+        if kind == "repeat_one":
+            font = QFont()
+            font.setPixelSize(max(6, int(0.28 * u)))
+            font.setBold(True)
+            p.setFont(font)
+            p.drawText(QRectF(0, 0, u, u), Qt.AlignmentFlag.AlignCenter, "1")
     elif kind == "shuffle":
-        p.drawLine(pt(0.2, 0.3), pt(0.78, 0.7))
-        p.drawLine(pt(0.2, 0.7), pt(0.78, 0.3))
-        poly([(0.7, 0.22), (0.84, 0.3), (0.74, 0.42)])
-        poly([(0.7, 0.78), (0.84, 0.7), (0.74, 0.58)])
+        # пересекающиеся линии с наконечниками на концах
+        p.drawLine(pt(0.2, 0.3), pt(0.56, 0.68))
+        poly([(0.48, 0.7), (0.64, 0.72), (0.6, 0.56)])
+        p.drawLine(pt(0.2, 0.7), pt(0.56, 0.32))
+        poly([(0.48, 0.3), (0.64, 0.28), (0.6, 0.44)])
     elif kind == "mic":
         p.drawRoundedRect(
             QRectF(0.38 * u, 0.16 * u, 0.24 * u, 0.36 * u), 0.12 * u, 0.12 * u
@@ -5969,8 +5971,14 @@ class LyricsScreen(QWidget):
         if lines:
             self.lbl_empty.hide()
         else:
-            self.lbl_empty.setText(message or "Текст не найден")
-            self.lbl_empty.show()
+            # подсказка внутри панели текста: низ под видео не выглядит пустым
+            hint = message or "Текст не найден"
+            item = QListWidgetItem(hint)
+            item.setForeground(QBrush(QColor("#70707d")))
+            item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+            self.list_lyrics.addItem(item)
+            self.lbl_empty.setText(hint)
+            self.lbl_empty.hide()
         self.list_lyrics.scrollToTop()
         if not self._text_enabled:
             self.list_lyrics.hide()
@@ -6511,21 +6519,27 @@ class LyricsScreen(QWidget):
         update_split = getattr(self.window(), "_update_main_split_visibility", None)
         if update_split is not None:
             update_split()
-        if has_content == self.isVisible():
-            return
-        self.setVisible(has_content)
         main_split = getattr(self.window(), "main_split", None)
-        if main_split is None:
-            return
-        sizes = main_split.sizes()
+        sizes = main_split.sizes() if main_split is not None else []
         total = sum(sizes)
-        if total <= 0:
-            return
         if has_content:
-            if sizes[0] < 60:
+            self.setVisible(True)
+            # панель могла быть показана заранее (для окна mpv): при переходе
+            # из «пусто» в «есть контент» выравниваем размер сами
+            if (
+                not getattr(self, "_was_present", False)
+                and main_split is not None
+                and total > 0
+                and sizes[0] < total * 0.3
+            ):
                 share = int(total * 0.55)
                 main_split.setSizes([share, max(1, total - share)])
-        else:
+            self._was_present = True
+            return
+        self._was_present = False
+        if self.isVisible():
+            self.setVisible(False)
+        if main_split is not None and total > 0:
             # контент поднимается вверх, серой зоны не остаётся
             main_split.setSizes([0, total])
 
@@ -8116,6 +8130,8 @@ class MusicWidget(QMainWindow):
         self.list_results.content_changed.connect(self._update_filter_counts)
         self._update_filter_counts()
         # панель плеера добавим внизу окна (над навигацией), см. ниже
+        lower_lay.addSpacing(10)
+        lower_lay.addWidget(self._section_line())
         lower_lay.addWidget(self.lbl_similar)
         lower_lay.addWidget(self.list_similar, 2)
 
@@ -8194,9 +8210,10 @@ class MusicWidget(QMainWindow):
         self.recent_scroll.setWidget(recent_inner)
         lib_lay.addWidget(self.recent_scroll)
 
+        lib_lay.addSpacing(12)
         self.lbl_lib_title = QLabel("")
         self.lbl_lib_title.setStyleSheet(
-            "color:#aaa; font-size:11px; font-weight:600; letter-spacing:1px;"
+            "color:#cfcfd8; font-size:12px; font-weight:600; letter-spacing:1px;"
         )
         lib_lay.addWidget(self.lbl_lib_title)
         self.lib_list = SongListWidget()
@@ -8227,8 +8244,8 @@ class MusicWidget(QMainWindow):
         quick_row += 1
         for index, (name, url) in enumerate(QUICK_STATIONS):
             button = self._make_tile(name, "radio", url)
-            button.setMinimumHeight(52)
-            set_button_icon(button, "radio", 24)
+            button.setMinimumHeight(56)
+            set_button_icon(button, "radio", 34)
             button.clicked.connect(
                 lambda _=False, n=name, u=url: self._play_quick_station(n, u)
             )
@@ -8316,10 +8333,20 @@ class MusicWidget(QMainWindow):
         home_head.addStretch()
         home_head.addWidget(self.btn_home_refresh)
         home_lay.addLayout(home_head)
+        # hero + волна + настроение в одной карточке
+        self.wave_box = QFrame()
+        self.wave_box.setObjectName("waveBox")
+        self.wave_box.setStyleSheet(
+            "#waveBox { background: rgba(255,255,255,0.04);"
+            " border: 1px solid rgba(255,255,255,0.07); border-radius: 14px; }"
+        )
+        wave_lay = QVBoxLayout(self.wave_box)
+        wave_lay.setContentsMargins(10, 10, 10, 10)
+        wave_lay.setSpacing(8)
         # hero-баннер: заполняет место и «продаёт» контент
         self.hero = HeroBanner()
         self.hero.play_clicked.connect(self._hero_play)
-        home_lay.addWidget(self.hero)
+        wave_lay.addWidget(self.hero)
         wave_row = QHBoxLayout()
         wave_row.addStretch(1)
         self.btn_wave = QPushButton(" Моя волна")
@@ -8337,7 +8364,7 @@ class MusicWidget(QMainWindow):
         self.btn_wave.clicked.connect(self._start_wave)
         wave_row.addWidget(self.btn_wave)
         wave_row.addStretch(1)
-        home_lay.addLayout(wave_row)
+        wave_lay.addLayout(wave_row)
 
         # настроение и новизна волны
         mood_row = QHBoxLayout()
@@ -8366,13 +8393,15 @@ class MusicWidget(QMainWindow):
         self.slider_novelty.setToolTip("Новизна: правее — больше новых треков")
         self.slider_novelty.valueChanged.connect(self._on_novelty_changed)
         mood_row.addWidget(self.slider_novelty)
-        home_lay.addLayout(mood_row)
+        wave_lay.addLayout(mood_row)
+        home_lay.addWidget(self.wave_box)
 
         # «Недавно играли»: горизонтальная карусель с крупными обложками
         home_lay.addWidget(self._section_line())
         self.lbl_home_top = QLabel("Топ треки")
         self.lbl_home_top.setStyleSheet(
-            "color:#aaa; font-size:11px; font-weight:600; letter-spacing:1px;"
+            "color:#f4f4f7; font-size:13px; font-weight:700;"
+            " border-left: 3px solid #f43f5e; padding-left: 8px;"
         )
         home_lay.addWidget(self.lbl_home_top)
         self.home_list = SongListWidget()
@@ -8382,7 +8411,8 @@ class MusicWidget(QMainWindow):
         home_lay.addWidget(self._section_line())
         self.lbl_home_picks = QLabel("Подборки")
         self.lbl_home_picks.setStyleSheet(
-            "color:#aaa; font-size:11px; font-weight:600; letter-spacing:1px;"
+            "color:#f4f4f7; font-size:13px; font-weight:700;"
+            " border-left: 3px solid #f43f5e; padding-left: 8px;"
         )
         home_lay.addWidget(self.lbl_home_picks)
         self.home_picks = QListWidget()
@@ -8585,10 +8615,10 @@ class MusicWidget(QMainWindow):
                    border: 1px solid rgba(255,255,255,0.08); }
 
             /* тонкие тёмные скроллбары вместо светлых системных */
-            QScrollBar:vertical { background: transparent; width: 8px; margin: 2px; }
-            QScrollBar::handle:vertical { background: rgba(255,255,255,0.11);
+            QScrollBar:vertical { background: transparent; width: 6px; margin: 3px; }
+            QScrollBar::handle:vertical { background: rgba(255,255,255,0.10);
                                          border-radius: 2px; min-height: 36px; }
-            QScrollBar::handle:vertical:hover { background: rgba(255,255,255,0.26); }
+            QScrollBar::handle:vertical:hover { background: rgba(255,255,255,0.24); }
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
             QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
                 background: transparent; }
@@ -9114,7 +9144,7 @@ class MusicWidget(QMainWindow):
     def _apply_station_logo(self, button, logo_url, url, image) -> None:
         if url != logo_url or image is None:
             return
-        pixmap = rounded_pixmap(image, 24, 6)
+        pixmap = rounded_pixmap(image, 34, 8)
         if not pixmap.isNull():
             button.setIcon(QIcon(pixmap))
 
