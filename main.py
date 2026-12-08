@@ -3732,6 +3732,16 @@ class MpvAudioPlayer(QObject):
         self._retries = 0
 
     def _on_finished(self) -> None:
+        url = self._current_file or ""
+        if url.startswith(("http://", "https://")) and self._retries < 5:
+            # живой поток оборвался - переподключаемся
+            self._retries += 1
+            self._retry_url = url
+            delay = min(5000, 1500 * self._retries)
+            log_video(f"audio stream ended, retry {self._retries}/5 in {delay} ms")
+            self._playing = False
+            self._retry_timer.start(delay)
+            return
         # на стыке gapless mpv сразу начинает следующий файл: не считаем
         # трек законченным, пока не убедимся, что продолжения не было
         self._pending_end = True
@@ -4527,6 +4537,7 @@ class MpvEngine(QObject):
         self._muted = False
         self._volume = 80
         self._pending = ""
+        self._ended = False
         self._queue: list[list] = []
         self._retries = 0
         self._poll = QTimer(self)
@@ -4811,6 +4822,7 @@ class MpvEngine(QObject):
         event = payload.get("event")
         if event == "file-loaded":
             log_video("mpv file-loaded")
+            self._ended = False
             self._send(["get_property", "vo-configured"], request_id=4)
             self._send(["get_property", "current-vo"], request_id=5)
             self._send(["get_property", "video-params"], request_id=6)
@@ -4823,8 +4835,10 @@ class MpvEngine(QObject):
             log_video(f"mpv end-file reason={reason}")
             # автопереход только на реальный конец файла, не на ручной stop
             if reason in ("eof", ""):
+                self._ended = True
                 self.finished.emit()
             elif reason == "error":
+                self._ended = True
                 self.failed.emit("mpv: ошибка воспроизведения")
         elif event == "property-change" and payload.get("name") == "playlist-pos":
             value = payload.get("data")
@@ -4837,7 +4851,8 @@ class MpvEngine(QObject):
                 self._last_metadata = title
                 log_video(f"mpv radio metadata={title}")
                 self.metadata_changed.emit(title)
-        elif event == "idle" and self._duration_ms:
+        elif event == "idle" and self._duration_ms and not self._ended:
+            # end-file уже сообщил о конце: не дублируем событие
             self.finished.emit()
         elif event == "log-message":
             text = payload.get("text") or ""
@@ -4872,6 +4887,7 @@ class LyricsScreen(QWidget):
         self._video_loading = False
         self._text_enabled = True
         self._stream_source = False
+        self._stream_live = False
         self._stream_retries = 0
         self._pending_seek_ms = 0
         self._player = None
@@ -5492,14 +5508,25 @@ class LyricsScreen(QWidget):
         self._mpv.audio_params_changed.connect(self._on_audio_params)
         self._mpv.surround_unavailable.connect(self._on_surround_unavailable)
 
-    def play_stream(self, video_url: str, audio_url: str, headers: list) -> None:
-        """Мгновенный старт: mpv играет прямые потоки, пока ничего не скачано."""
-        self._play_mpv(video_url, audio_url, headers)
+    def play_stream(
+        self, video_url: str, audio_url: str, headers: list, live: bool = False
+    ) -> None:
+        """Мгновенный старт: mpv играет прямые потоки, пока ничего не скачано.
+
+        live=True для бесконечных потоков (IPTV, радио): конец потока там
+        означает обрыв, а не завершение файла.
+        """
+        self._play_mpv(video_url, audio_url, headers, live=live)
 
     def _play_mpv(
-        self, path: str, audio_source: str = "", headers: Optional[list] = None
+        self,
+        path: str,
+        audio_source: str = "",
+        headers: Optional[list] = None,
+        live: bool = False,
     ) -> bool:
         log_video(f"play_video(mpv) path={path[:120]}")
+        self._stream_live = live
         self._stream_source = bool(audio_source) or path.startswith(
             ("http://", "https://")
         )
@@ -5582,7 +5609,7 @@ class LyricsScreen(QWidget):
 
     def _on_mpv_finished(self) -> None:
         """Конец файла: у живого потока это обрыв - переподключаемся."""
-        if self._stream_source and self._stream_retries < 5:
+        if self._stream_live and self._stream_retries < 5:
             self._stream_retries += 1
             log_video(f"stream ended, reconnect {self._stream_retries}/5")
             self.set_video_status(f"Переподключаю поток ({self._stream_retries}/5)…")
@@ -8017,7 +8044,12 @@ class MusicWidget(QMainWindow):
             self.player.stop()
             self._video_active = True
             self._radio_waiting = False
-            self._lyrics_screen.play_stream(video_url, audio_url or "", headers)
+            self._lyrics_screen.play_stream(
+                video_url,
+                audio_url or "",
+                headers,
+                live=song.source == "radio",
+            )
             self.lbl_status.setText("Видео-поток")
             return True
         source = audio_url or video_url
@@ -8797,7 +8829,7 @@ class MusicWidget(QMainWindow):
             or self._lyrics_screen is None
         ):
             return
-        self._lyrics_screen.play_stream(self.current_song.source_url, "", [])
+        self._lyrics_screen.play_stream(self.current_song.source_url, "", [], live=True)
 
     def _on_stream_resolved(self, result) -> None:
         video_id, video_url, audio_url, headers, error = result
