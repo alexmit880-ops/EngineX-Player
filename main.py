@@ -2874,8 +2874,8 @@ def log_wave(message: str) -> None:
         pass
 
 
-def parse_cropdetect(text: str) -> Optional[tuple[int, int, int, int]]:
-    """Медиана значений cropdetect из вывода ffmpeg (тёмные кадры игнорируются)."""
+def parse_cropdetect(text: str) -> list[tuple[int, int, int, int]]:
+    """Все значения cropdetect из вывода ffmpeg (без пустых кадров)."""
     import re
 
     values: list[tuple[int, int, int, int]] = []
@@ -2883,14 +2883,48 @@ def parse_cropdetect(text: str) -> Optional[tuple[int, int, int, int]]:
         w, h, x, y = (int(group) for group in match.groups())
         if w >= 64 and h >= 64:
             values.append((w, h, x, y))
-    if not values:
+    return values
+
+
+def union_crop(rects: list[tuple[int, int, int, int]]) -> Optional[tuple]:
+    """Наименее агрессивная обрезка: объединение прямоугольников."""
+    if not rects:
         return None
+    left = min(r[2] for r in rects)
+    top = min(r[3] for r in rects)
+    right = max(r[2] + r[0] for r in rects)
+    bottom = max(r[3] + r[1] for r in rects)
+    return right - left, bottom - top, left, top
 
-    def median(index: int) -> int:
-        data = sorted(value[index] for value in values)
-        return data[len(data) // 2]
 
-    return median(0), median(1), median(2), median(3)
+def filter_crop_outliers(
+    rects: list[tuple[int, int, int, int]],
+) -> list[tuple[int, int, int, int]]:
+    """Отбрасывает тёмные кадры: они дают ложную, слишком сильную обрезку.
+
+    Оставляет прямоугольники, близкие к самому полному из найденных.
+    """
+    if not rects:
+        return []
+    max_w = max(r[0] for r in rects)
+    max_h = max(r[1] for r in rects)
+    kept = [r for r in rects if r[0] >= max_w * 0.97 and r[1] >= max_h * 0.97]
+    return kept or rects
+
+
+def crop_divergence(
+    rects: list[tuple[int, int, int, int]], frame_w: int, frame_h: int
+) -> float:
+    """Максимальное расхождение границ между сценами (доля кадра)."""
+    if len(rects) < 2 or frame_w <= 0 or frame_h <= 0:
+        return 0.0
+    lefts = [r[2] for r in rects]
+    tops = [r[3] for r in rects]
+    rights = [r[2] + r[0] for r in rects]
+    bottoms = [r[3] + r[1] for r in rects]
+    horizontal = max(max(lefts) - min(lefts), max(rights) - min(rights)) / frame_w
+    vertical = max(max(tops) - min(tops), max(bottoms) - min(bottoms)) / frame_h
+    return max(horizontal, vertical)
 
 
 def normalize_crop(
@@ -2950,8 +2984,14 @@ def detect_crop(
     exe = _ffmpeg_exe()
     if not exe:
         return None
+    duration = probe_media_duration(path)
+    if duration > 0:
+        # проценты длительности: работает и для коротких роликов
+        positions = [duration * 0.1, duration * 0.4, duration * 0.7]
+    else:
+        positions = [5.0, 30.0, 60.0]
     chunks: list[str] = []
-    for position in (5, 30, 60):
+    for position in positions:
         try:
             proc = subprocess.run(
                 [
@@ -2980,7 +3020,13 @@ def detect_crop(
             chunks.append(proc.stderr or "")
         except Exception:
             continue
-    return normalize_crop(parse_cropdetect("\n".join(chunks)), frame_w, frame_h)
+    rects = filter_crop_outliers(parse_cropdetect("\n".join(chunks)))
+    if not rects:
+        return None
+    if crop_divergence(rects, frame_w, frame_h) > 0.03:
+        log_video("autocrop skipped: формат меняется по сценам")
+        return None
+    return normalize_crop(union_crop(rects), frame_w, frame_h)
 
 
 class CropDetectWorker(QThread):
@@ -6053,6 +6099,8 @@ class LyricsScreen(QWidget):
         self._stream_source = False
         self._stream_live = False
         self._stream_retries = 0
+        self._last_crop = None
+        self._crop_active = False
         self._pending_seek_ms = 0
         self._player = None
         self._audio_out = None
@@ -6799,9 +6847,12 @@ class LyricsScreen(QWidget):
             return
         if not crop:
             self._mpv.set_property("video-crop", "")
+            self._crop_active = False
             return
         w, h, x, y = crop
         self._mpv.set_property("video-crop", f"{w}x{h}+{x}+{y}")
+        self._last_crop = crop
+        self._crop_active = True
         log_video(f"autocrop applied {w}x{h}+{x}+{y}")
 
     def _on_surround_unavailable(self, channels: int) -> None:
@@ -7053,6 +7104,17 @@ class LyricsScreen(QWidget):
             self._player.stop()
             self._player.setPosition(0)
         self._set_vplay_icon(False)
+
+    def _toggle_autocrop(self) -> None:
+        """A: быстро убрать/вернуть обрезку (вшитые субтитры в полях)."""
+        if self._mpv is None:
+            return
+        if self._crop_active:
+            self.apply_autocrop(None)
+            self.set_video_status("Автообрезка выключена")
+        elif self._last_crop:
+            self.apply_autocrop(self._last_crop)
+            self.set_video_status("Автообрезка включена")
 
     def _toggle_mute(self) -> None:
         if self._engine == "mpv" and self._mpv is not None:
@@ -7481,6 +7543,9 @@ class LyricsScreen(QWidget):
             self._exit_fullscreen()
             return
         if self._video_active and self._player is not None:
+            if key == Qt.Key.Key_A:
+                self._toggle_autocrop()
+                return
             if key == Qt.Key.Key_Space:
                 self._toggle_video_play()
                 return
@@ -8431,6 +8496,9 @@ class MusicWidget(QMainWindow):
         self._wave_worker: Optional[WaveWorker] = None
         self._wave_enabled = False
         self._wave_candidates: dict = {}
+        self._crop_cache: dict = _read_json_file(
+            _app_data_dir() / "crop_cache.json", {}
+        )
         self._fallback_cycle: list[str] = []
         self._wave_novelty = float(self.settings.value("wave_novelty", 0.3) or 0.3)
         self._wave_mood = [
@@ -9036,9 +9104,7 @@ class MusicWidget(QMainWindow):
                 lambda _checked=False, cat=category: self._show_library(cat)
             )
             self._library_tiles[category] = button
-            button.setSizePolicy(
-                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
-            )
+            button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             tiles.setColumnStretch(index, 1)
             tiles.addWidget(button, 0, index)
         lib_lay.addLayout(tiles)
@@ -11754,9 +11820,23 @@ class MusicWidget(QMainWindow):
         self._set_results_filter("")
         self._play_local_video_at(self._local_video_index)
 
+    def _crop_cache_key(self, path: str) -> str:
+        try:
+            stamp = int(Path(path).stat().st_mtime)
+        except OSError:
+            stamp = 0
+        return (
+            f"{path}|{stamp}|{Path(path).stat().st_size if Path(path).exists() else 0}"
+        )
+
     def _maybe_autocrop(self, path: str) -> None:
         """Фоновая автообрезка полос, если включена в настройках."""
         if str(self.settings.value("autocrop", "true")).lower() != "true":
+            return
+        key = self._crop_cache_key(path)
+        if key in self._crop_cache:
+            cached = self._crop_cache[key]
+            self._on_autocrop_ready((path, tuple(cached) if cached else None))
             return
         self._crop_worker = CropDetectWorker(path)
         self._crop_worker.finished.connect(self._on_autocrop_ready)
@@ -11765,6 +11845,12 @@ class MusicWidget(QMainWindow):
 
     def _on_autocrop_ready(self, result) -> None:
         path, crop = result
+        key = self._crop_cache_key(path)
+        # результат кэшируем по файлу: повторно не анализируем
+        self._crop_cache[key] = list(crop) if crop else None
+        if len(self._crop_cache) > 400:
+            self._crop_cache = dict(list(self._crop_cache.items())[-400:])
+        _write_json_file(_app_data_dir() / "crop_cache.json", self._crop_cache)
         if not self._video_active or self._lyrics_screen is None:
             return
         current = self._current_video_file
@@ -12585,6 +12671,20 @@ def _focus_existing_window() -> bool:
     user32.ShowWindow(hwnd, 9)  # SW_RESTORE
     user32.SetForegroundWindow(hwnd)
     return True
+
+
+def _read_json_file(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def _write_json_file(path: Path, data) -> None:
+    try:
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
 
 
 def _app_data_dir() -> Path:

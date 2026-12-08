@@ -1464,8 +1464,24 @@ def test_parse_cropdetect():
         "[Parsed_cropdetect_0 @ 0x1] ... crop=0:0:0:0\n"
         "[Parsed_cropdetect_0 @ 0x1] ... crop=1278:542:2:90\n"
     )
-    assert main.parse_cropdetect(text) == (1280, 544, 0, 88)
-    assert main.parse_cropdetect("") is None
+    rects = main.parse_cropdetect(text)
+    assert len(rects) == 3  # нулевой кадр отброшен
+    assert main.union_crop(rects) == (1280, 544, 0, 88)
+    assert main.crop_divergence(rects, 1280, 720) < 0.01
+    assert main.parse_cropdetect("") == []
+    # сильное расхождение сцен - признак переменного формата
+    mixed = [(1280, 544, 0, 88), (1280, 400, 0, 160)]
+    assert main.crop_divergence(mixed, 1280, 720) > 0.03
+    assert main.union_crop(mixed) == (1280, 544, 0, 88)
+
+
+def test_filter_crop_outliers():
+    """Тёмные кадры с ложной обрезкой отбрасываются до проверки расхождения."""
+    rects = [(1280, 536, 0, 92), (1120, 536, 160, 92), (1280, 400, 0, 160)]
+    kept = main.filter_crop_outliers(rects)
+    assert (1280, 536, 0, 92) in kept
+    assert (1120, 536, 160, 92) not in kept
+    assert main.filter_crop_outliers([]) == []
 
 
 def test_normalize_crop():
