@@ -8197,8 +8197,8 @@ class MusicWidget(QMainWindow):
         # === главная: рекомендации и чарты YouTube Music ===
         self.home_panel = QWidget()
         home_lay = QVBoxLayout(self.home_panel)
-        home_lay.setContentsMargins(0, 4, 0, 0)
-        home_lay.setSpacing(8)
+        home_lay.setContentsMargins(0, 4, 6, 6)
+        home_lay.setSpacing(12)
         home_head = QHBoxLayout()
         home_title = QLabel("Главная")
         home_title.setStyleSheet("color:#fff; font-size:18px; font-weight:800;")
@@ -8263,6 +8263,7 @@ class MusicWidget(QMainWindow):
         home_lay.addLayout(mood_row)
 
         # «Недавно играли»: горизонтальная карусель с крупными обложками
+        home_lay.addWidget(self._section_line())
         recent_head = QLabel("Недавно играли")
         recent_head.setStyleSheet(
             "color:#cfcfd8; font-size:12px; font-weight:600; letter-spacing:1px;"
@@ -8286,6 +8287,7 @@ class MusicWidget(QMainWindow):
         self.recent_scroll.setWidget(recent_inner)
         home_lay.addWidget(self.recent_scroll)
 
+        home_lay.addWidget(self._section_line())
         self.lbl_home_top = QLabel("Топ треки")
         self.lbl_home_top.setStyleSheet(
             "color:#aaa; font-size:11px; font-weight:600; letter-spacing:1px;"
@@ -8295,6 +8297,7 @@ class MusicWidget(QMainWindow):
         self.home_list.song_clicked.connect(self._play_song)
         self.home_list.setMaximumHeight(170)
         home_lay.addWidget(self.home_list)
+        home_lay.addWidget(self._section_line())
         self.lbl_home_picks = QLabel("Подборки")
         self.lbl_home_picks.setStyleSheet(
             "color:#aaa; font-size:11px; font-weight:600; letter-spacing:1px;"
@@ -8313,8 +8316,19 @@ class MusicWidget(QMainWindow):
         )
         self.home_picks.itemClicked.connect(self._on_home_pick)
         home_lay.addWidget(self.home_picks)
-        self.home_panel.hide()
-        lay.addWidget(self.home_panel)
+        # Главная прокручивается: блоки больше не наезжают друг на друга
+        self.home_scroll = QScrollArea()
+        self.home_scroll.setWidgetResizable(True)
+        self.home_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.home_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.home_scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+        )
+        self.home_scroll.setWidget(self.home_panel)
+        self.home_scroll.hide()
+        lay.addWidget(self.home_scroll)
 
         # нижняя навигация как в Spotify
         self.nav_bar = QWidget()
@@ -8803,7 +8817,7 @@ class MusicWidget(QMainWindow):
         self.btn_nav_library.setChecked(name == "library")
         home = name == "home"
         library = name == "library"
-        self.home_panel.setVisible(home)
+        self.home_scroll.setVisible(home)
         self.library_panel.setVisible(library)
         self.lbl_results.setVisible(not home and not library)
         self.list_results.setVisible(not home and not library)
@@ -8854,6 +8868,13 @@ class MusicWidget(QMainWindow):
             item = QListWidgetItem(f"▶  {pick['title']}")
             item.setData(Qt.ItemDataRole.UserRole, pick["id"])
             self.home_picks.addItem(item)
+
+    def _section_line(self) -> QFrame:
+        """Тонкий разделитель между секциями."""
+        line = QFrame()
+        line.setFixedHeight(1)
+        line.setStyleSheet("background: rgba(255,255,255,0.08); border: none;")
+        return line
 
     def _refresh_recent_carousel(self) -> None:
         """Пересобирает карусель «Недавно играли»."""
@@ -10889,7 +10910,7 @@ class MusicWidget(QMainWindow):
         ):
             w.setVisible(not self._compact)
         # в компакте остаются только экран и транспорт
-        self.home_panel.setVisible(not self._compact and self._view == "home")
+        self.home_scroll.setVisible(not self._compact and self._view == "home")
         self.library_panel.setVisible(not self._compact and self._view == "library")
         self.nav_bar.setVisible(not self._compact)
         if self._compact:
