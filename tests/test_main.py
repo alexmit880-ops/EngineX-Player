@@ -591,6 +591,21 @@ def test_song_list_widget_kind_filter(qapp):
     assert widget.count() == 0 and widget._songs == []
 
 
+def test_song_list_placeholder(qapp):
+    """Пустой тип показывает подсказку с возвратом ко всем трекам."""
+    widget = SongListWidget()
+    widget.add_song(Song("m1", "Музыка"))
+    emitted = []
+    widget.show_all_requested.connect(lambda: emitted.append(True))
+    widget.set_kind_filter("radio")
+    assert widget.count() == 1
+    assert "ничего не найдено" in widget.item(0).text()
+    widget._on_item_clicked(widget.item(0))
+    assert emitted == [True]
+    widget.set_kind_filter("")
+    assert widget.count() == 1
+
+
 def test_song_list_widget_song_clicked(qapp, qtbot):
     """song_clicked испускается при клике на строку."""
     widget = SongListWidget()

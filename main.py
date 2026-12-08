@@ -4203,14 +4203,21 @@ class NoChainList(QListWidget):
         event.accept()
 
 
+KIND_LABELS = {"music": "Музыка", "video": "Видео", "radio": "Радио", "tv": "ТВ"}
+
+
 class SongListWidget(NoChainList):
     song_clicked = pyqtSignal(Song)
+    show_all_requested = pyqtSignal()
+    content_changed = pyqtSignal()
 
     def __init__(self) -> None:
         super().__init__()
         self._songs: list[Song] = []
         self._kind_filter = ""
         self._playing_id: Optional[str] = None
+        self._placeholder: Optional[QListWidgetItem] = None
+        self.itemClicked.connect(self._on_item_clicked)
         self.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setFrameShape(QFrame.Shape.NoFrame)
@@ -4221,17 +4228,31 @@ class SongListWidget(NoChainList):
         """
         )
 
+    def songs(self) -> list[Song]:
+        return list(self._songs)
+
     def clear(self) -> None:  # type: ignore[override]
         self._songs = []
+        self._placeholder = None
         super().clear()
+        self.content_changed.emit()
 
     def add_song(self, song: Song) -> None:
         self._songs.append(song)
-        if self._kind_filter and song.kind != self._kind_filter:
+        if not self._kind_filter or song.kind == self._kind_filter:
+            self._add_row(song)
+        self.content_changed.emit()
+
+    def _clear_placeholder(self) -> None:
+        if self._placeholder is None:
             return
-        self._add_row(song)
+        row = self.row(self._placeholder)
+        if row >= 0:
+            self.takeItem(row)
+        self._placeholder = None
 
     def _add_row(self, song: Song) -> None:
+        self._clear_placeholder()
         item = QListWidgetItem(self)
         w = SongRow(song)
         if self._playing_id:
@@ -4241,13 +4262,26 @@ class SongListWidget(NoChainList):
         self.addItem(item)
         self.setItemWidget(item, w)
 
+    def _on_item_clicked(self, item: QListWidgetItem) -> None:
+        if item is self._placeholder:
+            self.show_all_requested.emit()
+
     def set_kind_filter(self, kind: str) -> None:
         """Показывает только Музыку / Видео / Радио / ТВ (пусто - все)."""
         self._kind_filter = kind or ""
+        self._placeholder = None
         super().clear()
         for song in self._songs:
             if not self._kind_filter or song.kind == self._kind_filter:
                 self._add_row(song)
+        if not self.count() and self._songs and self._kind_filter:
+            label = KIND_LABELS.get(self._kind_filter, self._kind_filter)
+            self._placeholder = QListWidgetItem(
+                f"{label}: ничего не найдено  ·  Показать все"
+            )
+            self._placeholder.setForeground(QColor("#a6a6b3"))
+            self.addItem(self._placeholder)
+        self.content_changed.emit()
 
     def set_playing(self, video_id: Optional[str]) -> None:
         """Подсвечивает строку текущего трека."""
@@ -7527,6 +7561,7 @@ class MusicWidget(QMainWindow):
         filter_row = QHBoxLayout()
         filter_row.setSpacing(6)
         self._filter_buttons: dict[str, QPushButton] = {}
+        self._filter_labels = {"": "Все", **KIND_LABELS}
         self._results_filter = ""
         for label, kind in (
             ("Все", ""),
@@ -7545,6 +7580,8 @@ class MusicWidget(QMainWindow):
                 " font-size:11px; padding: 0 10px; }"
                 "QPushButton:checked { color:#fff; background:rgba(244,63,94,0.25);"
                 " border-color:#f43f5e; }"
+                'QPushButton[empty="true"] { color:#55555f;'
+                " border-color:rgba(255,255,255,0.05); }"
             )
             chip.clicked.connect(
                 lambda _checked=False, k=kind: self._set_results_filter(k)
@@ -7554,6 +7591,11 @@ class MusicWidget(QMainWindow):
         filter_row.addStretch()
         lower_lay.addLayout(filter_row)
         lower_lay.addWidget(self.list_results, 3)
+        self.list_results.show_all_requested.connect(
+            lambda: self._set_results_filter("")
+        )
+        self.list_results.content_changed.connect(self._update_filter_counts)
+        self._update_filter_counts()
         lower_lay.addWidget(self.frame_now, 0)
         lower_lay.addWidget(self.lbl_similar)
         lower_lay.addWidget(self.list_similar, 2)
@@ -7836,6 +7878,7 @@ class MusicWidget(QMainWindow):
         head.insertWidget(2, self.btn_compact)  # перед настройками
 
         self._compact = False
+        self._wide_layout = False
         self._full_height = 700
         # хватает на шапку, экран видео и панель управления
         self._compact_height = 400
@@ -7870,6 +7913,30 @@ class MusicWidget(QMainWindow):
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
         self._position_grips()
+        self._apply_responsive_layout()
+
+    def _apply_responsive_layout(self) -> None:
+        """Адаптив: на широком окне видео слева, списки справа.
+
+        Меняем только ориентацию существующего сплиттера: видео-виджет
+        не перепривязывается (нативное окно mpv этого не любит).
+        Гистерезис 60 px, чтобы раскладка не мигала на границе.
+        """
+        if not hasattr(self, "main_split"):
+            return
+        width = self.width()
+        if not self._wide_layout and width >= 1100:
+            self._wide_layout = True
+            self.main_split.setOrientation(Qt.Orientation.Horizontal)
+            self.main_split.setSizes([int(width * 0.6), int(width * 0.4)])
+            log_video(f"ui wide layout on ({width}px)")
+        elif self._wide_layout and width < 1040:
+            self._wide_layout = False
+            self.main_split.setOrientation(Qt.Orientation.Vertical)
+            self.main_split.setSizes(
+                [int(self.height() * 0.6), int(self.height() * 0.4)]
+            )
+            log_video(f"ui wide layout off ({width}px)")
 
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
@@ -8473,6 +8540,22 @@ class MusicWidget(QMainWindow):
         for song in songs:
             self.lib_list.add_song(song)
 
+    def _update_filter_counts(self) -> None:
+        """Счётчики на чипах: «Музыка 12», пустые типы приглушены."""
+        songs = self.list_results.songs()
+        counts: dict[str, int] = {}
+        for song in songs:
+            counts[song.kind] = counts.get(song.kind, 0) + 1
+        total = len(songs)
+        for kind, button in self._filter_buttons.items():
+            label = self._filter_labels[kind]
+            number = total if kind == "" else counts.get(kind, 0)
+            button.setText(f"{label} {number}" if number else label)
+            # приглушаем пустые, но оставляем кликабельными: покажем «ничего нет»
+            button.setProperty("empty", number == 0 and kind != "")
+            button.style().unpolish(button)
+            button.style().polish(button)
+
     def _set_results_filter(self, kind: str) -> None:
         """Фильтр списка результатов: все, музыка, видео, радио или ТВ."""
         self._results_filter = kind
@@ -8585,6 +8668,8 @@ class MusicWidget(QMainWindow):
         q = self.ed_search.text().strip()
         if not q:
             return
+        # новый запрос не должен выглядеть пустым из-за старого фильтра
+        self._set_results_filter("")
         if q.startswith(("http://", "https://")):
             self._open_url(q)
             return
