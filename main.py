@@ -5970,9 +5970,9 @@ class LyricsScreen(QWidget):
         if pixmap is not None and not pixmap.isNull():
             self.lbl_cover.setPixmap(pixmap)
             self.lbl_cover.setText("")
-            # обложка - полноценный контент экрана
-            if self._embedded and not self._video_active:
-                self.lbl_cover.show()
+            # в панели экрана обложку показывает текстовый блок (не дублируем)
+            if self._embedded:
+                self.lbl_cover.hide()
         else:
             self.lbl_cover.setPixmap(QPixmap())
             self.lbl_cover.setPixmap(draw_icon("note", 64, "#666"))
@@ -6422,7 +6422,8 @@ class LyricsScreen(QWidget):
         self.video.hide()
         self.video_controls.hide()
         self.lbl_subtitle.hide()
-        self.lbl_cover.show()
+        if not self._embedded:
+            self.lbl_cover.show()
         self.set_video_status("")
         self._fit_video_pane()
         self._sync_presence()
@@ -7123,6 +7124,9 @@ class RadioStationsDialog(QDialog):
     def station(self) -> Optional[dict]:
         return self._station
 
+    def stations(self) -> list[dict]:
+        return list(self._stations)
+
 
 class ResizeGrip(QWidget):
     """Невидимая ручка на краю окна: тянется мышкой, как рамка обычного окна."""
@@ -7633,6 +7637,8 @@ class MusicWidget(QMainWindow):
         self._archive_item_worker: Optional[ArchiveItemWorker] = None
         self._resume_position_ms = 0
         # локальные папки: следующие/предыдущие идут только из выбранной папки
+        self._station_queue: list[Song] = []
+        self._station_index = 0
         self._local_queue: list[Song] = []
         self._local_index = 0
         self._local_video_queue: list[str] = []
@@ -8482,19 +8488,9 @@ class MusicWidget(QMainWindow):
             " border-left: 3px solid #f43f5e; padding-left: 8px;"
         )
         home_lay.addWidget(self.lbl_home_picks)
-        self.home_picks = QListWidget()
-        self.home_picks.setMaximumHeight(96)
-        self.home_picks.setStyleSheet(
-            """
-            QListWidget { background:rgba(255,255,255,0.04); border:none;
-                          border-radius:10px; color:#ddd; font-size:12px; }
-            QListWidget::item { padding:6px 10px; }
-            QListWidget::item:hover { background:rgba(255,255,255,0.10); }
-            QListWidget::item:selected { background:rgba(255,45,85,0.30); color:#fff; }
-            """
-        )
-        self.home_picks.itemClicked.connect(self._on_home_pick)
-        home_lay.addWidget(self.home_picks)
+        self.home_picks_grid = QGridLayout()
+        self.home_picks_grid.setSpacing(6)
+        home_lay.addLayout(self.home_picks_grid)
         # Главная прокручивается: блоки больше не наезжают друг на друга
         self.home_scroll = QScrollArea()
         self.home_scroll.setWidgetResizable(True)
@@ -9045,12 +9041,8 @@ class MusicWidget(QMainWindow):
         for song in songs:
             self.home_list.add_song(song)
         self._home_playlists = list(playlists)
-        self.home_picks.clear()
         # история теперь в карусели «Недавно играли», дублировать не нужно
-        for pick in playlists:
-            item = QListWidgetItem(f"▶  {pick['title']}")
-            item.setData(Qt.ItemDataRole.UserRole, pick["id"])
-            self.home_picks.addItem(item)
+        self._rebuild_picks(playlists)
 
     def _section_line(self) -> QFrame:
         """Тонкий разделитель между секциями."""
@@ -9129,16 +9121,49 @@ class MusicWidget(QMainWindow):
         )
         return card
 
-    def _on_home_pick(self, item) -> None:
-        playlist_id = item.data(Qt.ItemDataRole.UserRole)
-        if playlist_id == "__history__":
-            self.home_list.clear()
-            for song in self._play_history:
-                self.home_list.add_song(song)
-            self.lbl_home_top.setText(f"Недавно играли · {len(self._play_history)}")
-            return
-        if not playlist_id:
-            return
+    def _rebuild_picks(self, playlists: list[dict]) -> None:
+        """Подборки - плитками с градиентом, а не аккордеоном."""
+        while self.home_picks_grid.count():
+            entry = self.home_picks_grid.takeAt(0)
+            widget = entry.widget()
+            if widget is not None:
+                widget.deleteLater()
+        import colorsys
+
+        for index, pick in enumerate(playlists[:8]):
+            title = str(pick.get("title") or "Подборка")
+            button = QToolButton()
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            button.setText(
+                button.fontMetrics().elidedText(
+                    title, Qt.TextElideMode.ElideRight, 150
+                )
+            )
+            button.setToolTip(title)
+            button.setFixedHeight(58)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            hue = (sum(ord(ch) for ch in title) * 37) % 360
+            r1, g1, b1 = colorsys.hls_to_rgb(hue / 360.0, 0.30, 0.55)
+            r2, g2, b2 = colorsys.hls_to_rgb(
+                ((hue + 40) % 360) / 360.0, 0.20, 0.60
+            )
+            button.setStyleSheet(
+                "QToolButton { color:#fff; border:none; border-radius:10px;"
+                " font-size:11px; font-weight:600;"
+                " background: qlineargradient(x1:0,y1:0,x2:1,y2:1,"
+                f"stop:0 rgb({int(r1 * 255)},{int(g1 * 255)},{int(b1 * 255)}),"
+                f"stop:1 rgb({int(r2 * 255)},{int(g2 * 255)},{int(b2 * 255)})); }}"
+                "QToolButton:hover { border:1px solid #f43f5e; }"
+            )
+            set_button_icon(button, "play", 14, "#ffffff")
+            button.clicked.connect(
+                lambda _checked=False, pid=pick["id"]: self._load_home_playlist(
+                    pid
+                )
+            )
+            self.home_picks_grid.addWidget(button, index // 2, index % 2)
+
+    def _load_home_playlist(self, playlist_id: str) -> None:
         if (
             self._home_playlist_worker is not None
             and self._home_playlist_worker.isRunning()
@@ -9227,8 +9252,43 @@ class MusicWidget(QMainWindow):
         if not pixmap.isNull():
             button.setIcon(QIcon(pixmap))
 
+    def _set_station_queue(self, entries: list[tuple], current_url: str) -> None:
+        """Запоминает список станций, чтобы стрелки переключали радио."""
+        self._station_queue = [
+            Song(
+                video_id=f"radio:{name}",
+                title=name,
+                artists="Интернет-радио",
+                source="radio",
+                source_url=url,
+            )
+            for name, url in entries
+        ]
+        self._station_index = next(
+            (
+                index
+                for index, song in enumerate(self._station_queue)
+                if song.source_url == current_url
+            ),
+            0,
+        )
+
+    def _station_step(self, delta: int) -> bool:
+        if (
+            not self._station_queue
+            or self.current_song is None
+            or self.current_song.source != "radio"
+        ):
+            return False
+        self._station_index = (self._station_index + delta) % len(
+            self._station_queue
+        )
+        self._play_song(self._station_queue[self._station_index], _push_back=False)
+        return True
+
     def _play_quick_station(self, name: str, url: str) -> None:
         """Быстрый запуск станции из библиотеки."""
+        self._set_station_queue(QUICK_STATIONS, url)
         song = Song(
             video_id=f"radio:{name}",
             title=name,
@@ -9907,6 +9967,8 @@ class MusicWidget(QMainWindow):
 
     def _prev(self) -> None:
         self._user_switched = True
+        if self._station_step(-1):
+            return
         if self._local_step(-1):
             return
         while self._back_stack:
@@ -9934,6 +9996,8 @@ class MusicWidget(QMainWindow):
         self._user_switched = True
         if self._repeat == 2 and self.current_song:
             self._replay_current()
+            return
+        if self._station_step(1):
             return
         if self._local_step(1):
             return
@@ -10278,11 +10342,12 @@ class MusicWidget(QMainWindow):
         self._begin_play_log(song)
 
     def _on_stream_metadata(self, title: str) -> None:
-        """Название текущего трека из потока радио (icy-title)."""
+        """Что сейчас в эфире (icy-title); название станции остаётся сверху."""
         if not self.current_song or self.current_song.source != "radio":
             return
-        self.lbl_now_title.setText(title)
+        self.lbl_now_title.setText(self.current_song.title)
         self.lbl_now_artists.setText(self.current_song.artists or "Интернет-радио")
+        self.lbl_now_album.setText(f"В эфире: {title}")
 
     def _check_track_end(self) -> None:
         if self._video_active:
@@ -10467,6 +10532,10 @@ class MusicWidget(QMainWindow):
         station = dlg.station()
         if not station:
             return
+        self._set_station_queue(
+            [(st["name"], st["url"]) for st in dlg.stations()],
+            station["url"],
+        )
         song = Song(
             video_id=f"radio:{station['name']}",
             title=station["name"],
