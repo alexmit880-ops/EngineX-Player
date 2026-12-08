@@ -929,6 +929,11 @@ def draw_icon(
         p.setBrush(QBrush(col))
         p.setPen(Qt.PenStyle.NoPen)
         p.drawEllipse(QPointF(0.61 * u, 0.55 * u), 0.11 * u, 0.08 * u)
+    elif kind == "dots":
+        p.setBrush(QBrush(col))
+        p.setPen(Qt.PenStyle.NoPen)
+        for x in (0.26, 0.5, 0.74):
+            p.drawEllipse(QPointF(x * u, 0.5 * u), 0.07 * u, 0.07 * u)
     elif kind == "home":
         p.drawLine(pt(0.18, 0.5), pt(0.5, 0.2))
         p.drawLine(pt(0.5, 0.2), pt(0.82, 0.5))
@@ -1098,7 +1103,7 @@ class ThumbnailLoader(QObject):
                 continue
             image = None
             try:
-                name = hashlib.sha1(url.encode("utf-8")).hexdigest() + ".img"
+                name = hashlib.sha1(url.encode("utf-8")).hexdigest() + ".png"
                 cached = _thumb_cache_dir() / name
                 if cached.exists():
                     image = QImage(str(cached))
@@ -1107,7 +1112,8 @@ class ThumbnailLoader(QObject):
                     response.raise_for_status()
                     image = QImage.fromData(response.content)
                     if not image.isNull():
-                        image.save(str(cached))
+                        # формат задаём явно: по суффиксу Qt его не угадает
+                        image.save(str(cached), "PNG")
             except Exception:
                 image = None
             with self._lock:
@@ -3044,6 +3050,17 @@ QUICK_STATIONS = (
     ("NTS Radio 2", "https://stream-relay-geo.ntslive.net/stream2"),
 )
 
+STATION_LOGOS = {
+    "SomaFM Groove Salad": "https://somafm.com/img3/groovesalad-400.jpg",
+    "SomaFM Lush": "https://somafm.com/img3/lush-400.jpg",
+    "SomaFM Drone Zone": "https://somafm.com/img3/dronezone-400.jpg",
+    "SomaFM Deep Space One": "https://somafm.com/img3/deepspaceone-400.jpg",
+    "SomaFM Secret Agent": "https://somafm.com/img3/secretagent-400.jpg",
+    "SomaFM Indie Pop": "https://somafm.com/img3/indiepop-400.jpg",
+    "NTS Radio 1": "https://www.nts.live/favicon.ico",
+    "NTS Radio 2": "https://www.nts.live/favicon.ico",
+}
+
 SERVICE_ICONS = {
     "Bandcamp": "note",
     "Mixcloud": "mic",
@@ -4348,6 +4365,7 @@ KIND_LABELS = {"music": "Музыка", "video": "Видео", "radio": "Рад�
 
 class SongListWidget(NoChainList):
     song_clicked = pyqtSignal(Song)
+    action_requested = pyqtSignal(Song, str)
     show_all_requested = pyqtSignal()
     content_changed = pyqtSignal()
 
@@ -4402,6 +4420,7 @@ class SongListWidget(NoChainList):
         if self._playing_id:
             w.set_playing(w.song.video_id == self._playing_id)
         w.clicked.connect(lambda s=song: self.song_clicked.emit(s))
+        w.action_requested.connect(self.action_requested.emit)
         item.setSizeHint(w.sizeHint())
         self.addItem(item)
         self.setItemWidget(item, w)
@@ -4454,6 +4473,7 @@ class SongListWidget(NoChainList):
 
 class SongRow(QFrame):
     clicked = pyqtSignal(Song)
+    action_requested = pyqtSignal(Song, str)  # (трек, действие)
 
     def __init__(self, song: Song) -> None:
         super().__init__()
@@ -4511,6 +4531,45 @@ class SongRow(QFrame):
         dur.setStyleSheet("color: #888; font-size: 11px;")
         lay.addWidget(dur)
 
+        # «⋮» появляется только при наведении на строку
+        self.btn_more = QPushButton()
+        set_button_icon(self.btn_more, "dots", 14)
+        self.btn_more.setFixedSize(24, 24)
+        self.btn_more.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_more.setToolTip("Действия с треком")
+        self.btn_more.setStyleSheet(
+            "QPushButton { background: transparent; border: none;"
+            " border-radius: 12px; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.15); }"
+        )
+        self.btn_more.clicked.connect(self._show_actions)
+        self.btn_more.hide()
+        lay.addWidget(self.btn_more)
+
+    def _show_actions(self) -> None:
+        menu = QMenu(self)
+        like = menu.addAction(
+            "Убрать из понравившихся" if self.song.liked else "Нравится"
+        )
+        queue = menu.addAction("В очередь")
+        download = menu.addAction("Скачать")
+        copy = menu.addAction("Скопировать ссылку")
+        menu.addSeparator()
+        hide = menu.addAction("Скрыть (дизлайк)")
+        chosen = menu.exec(
+            self.btn_more.mapToGlobal(self.btn_more.rect().bottomRight())
+        )
+        actions = {
+            like: "like",
+            queue: "queue",
+            download: "download",
+            copy: "copy",
+            hide: "hide",
+        }
+        action = actions.get(chosen)
+        if action:
+            self.action_requested.emit(self.song, action)
+
     def _set_style(self, hover: bool = False) -> None:
         if self._playing:
             bg = "rgba(244,63,94,0.18)"
@@ -4549,10 +4608,12 @@ class SongRow(QFrame):
 
     def enterEvent(self, event) -> None:  # type: ignore[override]
         self._set_style(hover=True)
+        self.btn_more.show()
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # type: ignore[override]
         self._set_style(hover=False)
+        self.btn_more.hide()
         super().leaveEvent(event)
 
 
@@ -7917,6 +7978,9 @@ class MusicWidget(QMainWindow):
             button.clicked.connect(
                 lambda _=False, n=name, u=url: self._play_quick_station(n, u)
             )
+            logo = STATION_LOGOS.get(name)
+            if logo:
+                self._request_station_logo(button, logo)
             quick_grid.addWidget(button, quick_row + index // 2, index % 2)
         quick_row += (len(QUICK_STATIONS) + 1) // 2
         iptv_tile = self._make_tile(
@@ -8117,6 +8181,9 @@ class MusicWidget(QMainWindow):
         self._full_height = 700
         # хватает на шапку, экран видео и панель управления
         self._compact_height = 400
+
+        for _song_list in (self.list_results, self.list_similar, self.lib_list):
+            _song_list.action_requested.connect(self._on_row_action)
 
         # невидимые ручки по краям: окно растягивается мышкой, как в MPC
         self._grips: list[ResizeGrip] = []
@@ -8667,6 +8734,22 @@ class MusicWidget(QMainWindow):
         if tooltip:
             button.setToolTip(tooltip)
         return button
+
+    def _request_station_logo(self, button: QPushButton, logo_url: str) -> None:
+        loader = thumbnail_loader()
+        loader.loaded.connect(
+            lambda url, image, b=button, lu=logo_url: self._apply_station_logo(
+                b, lu, url, image
+            )
+        )
+        loader.request(logo_url)
+
+    def _apply_station_logo(self, button, logo_url, url, image) -> None:
+        if url != logo_url or image is None:
+            return
+        pixmap = rounded_pixmap(image, 20, 5)
+        if not pixmap.isNull():
+            button.setIcon(QIcon(pixmap))
 
     def _play_quick_station(self, name: str, url: str) -> None:
         """Быстрый запуск станции из библиотеки."""
@@ -9621,6 +9704,45 @@ class MusicWidget(QMainWindow):
         elif not refetch:
             self.lbl_status.setText("Радио: похожие треки не найдены")
 
+    def _on_row_action(self, song: Song, action: str) -> None:
+        """Действия из «⋮»-меню строки трека."""
+        if action == "like":
+            song.liked = not song.liked
+            self._liked_songs = set_liked_in_list(self._liked_songs, song, song.liked)
+            self._save_liked_songs()
+            self._events.add(song, "like" if song.liked else "unlike")
+            if self.current_song and self.current_song.video_id == song.video_id:
+                self._set_like_icon(song.liked)
+                self.btn_like.setToolTip(
+                    "В понравившихся" if song.liked else "Нравится"
+                )
+            self.lbl_status.setText("В понравившихся" if song.liked else "")
+        elif action == "queue":
+            self._radio_queue.insert(0, song)
+            self.lbl_status.setText("Добавлено в очередь")
+        elif action == "copy":
+            link = song.source_url or (
+                f"https://music.youtube.com/watch?v={song.video_id}"
+                if song.source == "youtube"
+                else ""
+            )
+            if link:
+                QApplication.clipboard().setText(link)
+                self.lbl_status.setText("Ссылка скопирована")
+            else:
+                self.lbl_status.setText("У трека нет ссылки")
+        elif action == "hide":
+            song.disliked = True
+            if song.video_id not in self._disliked_ids():
+                self._disliked_songs.insert(0, song)
+                self._save_disliked_songs()
+            self.lbl_status.setText("Скрыт из рекомендаций")
+        elif action == "download":
+            if self.current_song and self.current_song.video_id == song.video_id:
+                self._save_current_media()
+            else:
+                self.lbl_status.setText("Скачать можно только текущий трек")
+
     def _toggle_like(self) -> None:
         if not self.current_song:
             return
@@ -9638,7 +9760,8 @@ class MusicWidget(QMainWindow):
         self._events.add(song, "like" if song.liked else "unlike")
         self._wave_feedback("like" if song.liked else "unlike")
         self._set_like_icon(song.liked)
-        self.lbl_status.setText("В понравившихся" if song.liked else "")
+        # подпись - в тултип, чтобы не выбиваться из минимализма плеера
+        self.btn_like.setToolTip("В понравившихся" if song.liked else "Нравится")
         if getattr(self, "_showing_liked", False):
             self._show_liked()
         if self._view == "library":
