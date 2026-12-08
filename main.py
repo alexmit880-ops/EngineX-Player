@@ -8924,7 +8924,7 @@ class MusicWidget(QMainWindow):
         # театральный режим: видео на весь экран, управление по наведению
         self.btn_theater = QPushButton()
         self.btn_theater.setFixedSize(28, 28)
-        self.btn_theater.setToolTip("Театральный режим: видео на весь экран")
+        self.btn_theater.setToolTip("Театральный режим: видео на весь экран (T)")
         self.btn_theater.setStyleSheet(
             """
             QPushButton { color:#ccc; background:rgba(255,255,255,0.08);
@@ -9882,6 +9882,9 @@ class MusicWidget(QMainWindow):
                     return True
                 if event.key() == Qt.Key.Key_Left:
                     self._prev()
+                    return True
+                if event.key() == Qt.Key.Key_T:
+                    self._enter_theater()
                     return True
         # показываем историю поиска по клику в пустое поле
         if (
@@ -11630,6 +11633,8 @@ class MusicWidget(QMainWindow):
         menu.addSeparator()
         disliked = menu.addAction("Дизлайки…")
         disliked.triggered.connect(self._show_disliked)
+        shortcuts = menu.addAction("Горячие клавиши…")
+        shortcuts.triggered.connect(self._show_shortcuts)
         about = menu.addAction("О виджете…")
         about.triggered.connect(self._show_settings)
         menu.exec(self.btn_settings.mapToGlobal(self.btn_settings.rect().bottomLeft()))
@@ -11701,6 +11706,30 @@ class MusicWidget(QMainWindow):
         self.lbl_status.setText(
             "Звук видео: 5.1" if checked else "Звук видео: как в системе"
         )
+
+    def _show_shortcuts(self) -> None:
+        """Список горячих клавиш."""
+        box = QMessageBox(self)
+        box.setWindowTitle("Горячие клавиши")
+        box.setTextFormat(Qt.TextFormat.RichText)
+        box.setText(
+            "<b>Плеер</b><br><table cellspacing='3'>"
+            "<tr><td><b>Пробел / K</b></td><td>пауза / продолжить</td></tr>"
+            "<tr><td><b>M</b></td><td>выключить звук</td></tr>"
+            "<tr><td><b>C</b></td><td>субтитры и текст песни</td></tr>"
+            "<tr><td><b>T</b></td><td>театральный режим</td></tr>"
+            "<tr><td><b>F / двойной клик</b></td><td>полный экран вкл/выкл</td></tr>"
+            "<tr><td><b>Esc</b></td><td>выйти из полного экрана</td></tr>"
+            "<tr><td><b>&larr; / &rarr;</b></td><td>видео: -5/+5 с; иначе "
+            "предыдущий/следующий трек</td></tr>"
+            "<tr><td><b>&uarr; / &darr;</b></td><td>громкость (в видео)</td></tr>"
+            "<tr><td><b>колесо мыши</b></td><td>громкость над видео, ползунком "
+            "и окном</td></tr></table><br>"
+            "<b>Окно</b>: перетаскивание за свободную область, растягивание "
+            "за края и углы."
+        )
+        box.setStandardButtons(QMessageBox.StandardButton.Ok)
+        box.exec()
 
     def _show_settings(self) -> None:
         QMessageBox.information(
