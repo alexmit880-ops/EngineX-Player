@@ -9153,6 +9153,7 @@ class MusicWidget(QMainWindow):
         head.insertWidget(3, self.btn_compact)  # перед настройками
 
         self._compact = False
+        self._narrow = False
         self._wide_layout = False
         self._full_height = 700
         # мини-плеер: шапка, экран 180 и транспорт
@@ -9198,6 +9199,23 @@ class MusicWidget(QMainWindow):
         if hasattr(self, "main_split"):
             self.main_split.show()
 
+    def _update_transport_buttons(self) -> None:
+        """На узком окне и в компакте прячем второстепенный транспорт."""
+        if not hasattr(self, "btn_save"):
+            return
+        show_extra = not self._compact and not self._narrow
+        for _button in (
+            self.btn_save,
+            self.btn_shuffle,
+            self.btn_repeat,
+            self.btn_radio,
+            self.btn_lyrics,
+            self.btn_video_main,
+        ):
+            _button.setVisible(show_extra)
+        if hasattr(self, "slider_main_vol"):
+            self.slider_main_vol.setVisible(self.width() >= 560 or not self._compact)
+
     def _apply_responsive_layout(self) -> None:
         """Адаптив: на широком окне видео слева, списки справа.
 
@@ -9208,6 +9226,10 @@ class MusicWidget(QMainWindow):
         if not hasattr(self, "main_split"):
             return
         width = self.width()
+        narrow = width < 700
+        if narrow != self._narrow:
+            self._narrow = narrow
+            self._update_transport_buttons()
         if not self._wide_layout and width >= 1100:
             self._wide_layout = True
             self.main_split.setOrientation(Qt.Orientation.Horizontal)
@@ -12101,17 +12123,8 @@ class MusicWidget(QMainWindow):
             self._lyrics_screen.lbl_video_status.hide()
             self.setMinimumWidth(300)
             # в мини-плеере оставляем только главное
-            for _button in (
-                self.btn_save,
-                self.btn_shuffle,
-                self.btn_repeat,
-                self.btn_radio,
-                self.btn_lyrics,
-                self.btn_video_main,
-                self.btn_like,
-                self.btn_dislike,
-                self.btn_main_mute,
-            ):
+            self._update_transport_buttons()
+            for _button in (self.btn_like, self.btn_dislike, self.btn_main_mute):
                 _button.hide()
             self._lyrics_screen.setMinimumHeight(120)
             self._lyrics_screen.setMaximumHeight(180)
@@ -12130,18 +12143,9 @@ class MusicWidget(QMainWindow):
                 _panel_lay.setSpacing(10)
             self._lyrics_screen.lbl_video_status.show()
             self.setMinimumWidth(360)
-            for _button in (
-                self.btn_save,
-                self.btn_shuffle,
-                self.btn_repeat,
-                self.btn_radio,
-                self.btn_lyrics,
-                self.btn_video_main,
-                self.btn_like,
-                self.btn_dislike,
-                self.btn_main_mute,
-            ):
+            for _button in (self.btn_like, self.btn_dislike, self.btn_main_mute):
                 _button.show()
+            self._update_transport_buttons()
             self._lyrics_screen.set_text_enabled(self._text_enabled)
             self._lyrics_screen.video_controls.show()
             self._lyrics_screen._fit_video_pane()
