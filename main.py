@@ -964,6 +964,9 @@ def draw_icon(
         p.setPen(Qt.PenStyle.NoPen)
         for x in (0.26, 0.5, 0.74):
             p.drawEllipse(QPointF(x * u, 0.5 * u), 0.07 * u, 0.07 * u)
+    elif kind == "youtube":
+        p.drawRoundedRect(QRectF(0.12 * u, 0.26 * u, 0.76 * u, 0.48 * u), 0.12 * u, 0.12 * u)
+        poly([(0.42, 0.38), (0.62, 0.5), (0.42, 0.62)])
     elif kind == "home":
         p.drawLine(pt(0.18, 0.5), pt(0.5, 0.2))
         p.drawLine(pt(0.5, 0.2), pt(0.82, 0.5))
@@ -1595,7 +1598,7 @@ class YTMusicService:
                 top_songs = []
         return top_songs, playlists
 
-    def get_home_playlists(self, limit: int = 8) -> list[dict]:
+    def get_home_playlists(self, limit: int = 16) -> list[dict]:
         """Подборки с главной страницы YouTube Music."""
         if not self.yt:
             raise RuntimeError("ytmusicapi не установлен")
@@ -4189,7 +4192,7 @@ class HomeFeedWorker(QThread):
                         known.add(pick["id"])
             except Exception:
                 pass
-            self.finished.emit((songs, merged[:10]))
+            self.finished.emit((songs, merged[:16]))
         except Exception as exc:
             self.finished.emit(exc)
 
@@ -9322,9 +9325,7 @@ class MusicWidget(QMainWindow):
         home_lay.addWidget(self._section_line())
         self.lbl_home_top = QLabel("Топ треки")
         self.lbl_home_top.setStyleSheet(
-            "color:#f4f4f7; font-size:13px; font-weight:700;"
-            " border-left: 3px solid #f43f5e; padding: 5px 10px;"
-            " background: rgba(255,255,255,0.04); border-radius: 8px;"
+            "color:#cfcfd8; font-size:12px; font-weight:600; letter-spacing:1px;"
         )
         home_lay.addWidget(self.lbl_home_top)
         self.home_list = SongListWidget()
@@ -9334,9 +9335,7 @@ class MusicWidget(QMainWindow):
         home_lay.addWidget(self._section_line())
         self.lbl_home_picks = QLabel("Подборки")
         self.lbl_home_picks.setStyleSheet(
-            "color:#f4f4f7; font-size:13px; font-weight:700;"
-            " border-left: 3px solid #f43f5e; padding: 5px 10px;"
-            " background: rgba(255,255,255,0.04); border-radius: 8px;"
+            "color:#cfcfd8; font-size:12px; font-weight:600; letter-spacing:1px;"
         )
         home_lay.addWidget(self.lbl_home_picks)
         self.home_picks_grid = QGridLayout()
@@ -10026,7 +10025,7 @@ class MusicWidget(QMainWindow):
                 widget.deleteLater()
         import colorsys
 
-        for index, pick in enumerate(playlists[:8]):
+        for index, pick in enumerate(playlists[:16]):
             title = str(pick.get("title") or "Подборка")
             button = QToolButton()
             button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
@@ -10048,7 +10047,7 @@ class MusicWidget(QMainWindow):
                 f"stop:1 rgb({int(r2 * 255)},{int(g2 * 255)},{int(b2 * 255)})); }}"
                 "QToolButton:hover { border:1px solid #f43f5e; }"
             )
-            set_button_icon(button, "play", 14, "#ffffff")
+            set_button_icon(button, "youtube", 14, "#ffffff")
             button.clicked.connect(
                 lambda _checked=False, pid=pick["id"]: self._load_home_playlist(pid)
             )
