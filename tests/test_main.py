@@ -1713,6 +1713,24 @@ def test_event_log(tmp_path):
     assert event_log.import_seed(liked, history) == 0
 
 
+def test_event_log_via(tmp_path):
+    """Источник запроса волны сохраняется в журнале для аналитики."""
+    import sqlite3
+
+    event_log = main.EventLog(tmp_path / "events.db")
+    song = main.Song("v", "T")
+    event_id = event_log.start(song, 1000, via="artist:Someone")
+    event_log.finish(event_id, 200)
+    con = sqlite3.connect(event_log.path)
+    try:
+        row = con.execute(
+            "SELECT via, action FROM events ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    finally:
+        con.close()
+    assert row == ("artist:Someone", "skip")
+
+
 def test_splitter_proportions_roundtrip():
     """Пропорции сплиттера сохраняются и восстанавливаются при другом размере."""
     props = main.splitter_proportions([600, 200])

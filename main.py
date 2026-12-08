@@ -450,6 +450,10 @@ class EventLog:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)"
             )
+            # миграция старой базы: откуда пришёл трек (mix:/artist:/tag:)
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(events)")}
+            if "via" not in columns:
+                db.execute("ALTER TABLE events ADD COLUMN via TEXT")
 
     @staticmethod
     def now() -> str:
@@ -465,12 +469,13 @@ class EventLog:
         played_ms: int,
         duration_ms: int,
         created_at: str,
+        via: str = "",
     ) -> int:
         cursor = db.execute(
             """
             INSERT INTO events (track_id, source, kind, title, artist, tags,
-                                action, played_ms, duration_ms, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                action, played_ms, duration_ms, created_at, via)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 song.track_id,
@@ -483,14 +488,15 @@ class EventLog:
                 int(played_ms),
                 int(duration_ms),
                 created_at,
+                via or None,
             ),
         )
         return int(cursor.lastrowid or 0)
 
-    def start(self, song: Song, duration_ms: int = 0) -> int:
+    def start(self, song: Song, duration_ms: int = 0, via: str = "") -> int:
         """Начало прослушивания: возвращает id события для finish()."""
         with self._connect() as db:
-            return self._insert(db, song, "play", 0, duration_ms, self.now())
+            return self._insert(db, song, "play", 0, duration_ms, self.now(), via)
 
     def finish(self, event_id: int, played_ms: int, action: str = "") -> None:
         """Итог прослушивания: сколько сыграно и чем закончилось."""
@@ -2323,6 +2329,34 @@ def log_video_stack(message: str, limit: int = 8) -> None:
     import traceback
 
     log_video(message + "\n" + "".join(traceback.format_stack(limit=limit)))
+
+
+WAVE_LOG_MAX_BYTES = 1_500_000
+WAVE_LOG_BACKUPS = 3
+
+
+def log_wave(message: str) -> None:
+    """Пишет строку волны в отдельный wave.log (ротация 1.5 МБ × 3)."""
+    try:
+        folder = _app_data_dir()
+        path = folder / "wave.log"
+        if path.exists() and path.stat().st_size > WAVE_LOG_MAX_BYTES:
+            for index in range(WAVE_LOG_BACKUPS, 1, -1):
+                older = folder / f"wave.log.{index - 1}"
+                newer = folder / f"wave.log.{index}"
+                if older.exists():
+                    if newer.exists():
+                        newer.unlink()
+                    older.rename(newer)
+            first = folder / "wave.log.1"
+            if first.exists():
+                first.unlink()
+            path.rename(first)
+        stamp = __import__("datetime").datetime.now().isoformat(timespec="seconds")
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(f"{stamp} {message}\n")
+    except Exception:
+        pass
 
 
 def has_video_stream(path: str) -> bool:
@@ -7030,6 +7064,7 @@ class MusicWidget(QMainWindow):
         self._wave_worker: Optional[WaveWorker] = None
         self._wave_enabled = False
         self._wave_candidates: dict = {}
+        self._fallback_cycle: list[str] = []
         self._wave_novelty = float(self.settings.value("wave_novelty", 0.3) or 0.3)
         self._wave_mood = [
             tag
@@ -8601,9 +8636,13 @@ class MusicWidget(QMainWindow):
         self._begin_play_log(song)
 
     def _begin_play_log(self, song: Song) -> None:
-        """Фиксирует начало прослушивания в журнале."""
+        """Фиксирует начало прослушивания в журнале (с via волны)."""
         self._finish_play_log()
-        self._play_event_id = self._events.start(song, duration_to_ms(song.duration))
+        candidate = self._wave_candidates.get(song.video_id)
+        via = getattr(candidate, "via", "") if candidate is not None else ""
+        self._play_event_id = self._events.start(
+            song, duration_to_ms(song.duration), via=via
+        )
         self._play_log_song = song
 
     def _finish_play_log(self, complete: bool = False) -> None:
@@ -8940,11 +8979,11 @@ class MusicWidget(QMainWindow):
             self._radio_queue.append(song)
             added += 1
             # отладочный лог: потом по нему видно, какие запросы дают пропуски
-            log_video(
-                f"wave pick {candidate.track_id} via={getattr(candidate, 'via', '')} "
+            log_wave(
+                f"pick {candidate.track_id} via={getattr(candidate, 'via', '')} "
                 f"score={candidate.score:.2f} reason={candidate.reason}"
             )
-        log_video(f"wave: added {added} tracks")
+        log_wave(f"added {added} tracks")
         if self._radio_waiting and not self._video_active and self._radio_queue:
             self._radio_waiting = False
             self._play_next_radio(refetch=False)
@@ -8958,7 +8997,20 @@ class MusicWidget(QMainWindow):
             return
         import random
 
-        song = random.choice(list(self._liked_songs))
+        if len(self._liked_songs) < 5:
+            self.lbl_status.setText("Поставьте лайки, чтобы волна лучше вас узнала")
+        ids = [s.video_id for s in self._liked_songs]
+        # идём по перемешанному списку без повторов, пока он не кончится
+        pool = [i for i in self._fallback_cycle if i in ids]
+        if not pool:
+            pool = ids[:]
+            random.shuffle(pool)
+            current = self.current_song.video_id if self.current_song else None
+            if len(pool) > 1 and pool[0] == current:
+                pool.append(pool.pop(0))
+        picked = pool.pop(0)
+        self._fallback_cycle = pool
+        song = next(s for s in self._liked_songs if s.video_id == picked)
         self._radio_queue.append(song)
         if not self._video_active:
             self._play_next_radio(refetch=False)
@@ -8982,7 +9034,7 @@ class MusicWidget(QMainWindow):
             self._wave.feedback(candidate, action)
         except Exception:
             return
-        log_video(f"wave feedback {action} {self.current_song.video_id}")
+        log_wave(f"feedback {action} {self.current_song.video_id}")
 
     def _refill_radio_queue_async(self) -> None:
         if not self._radio_enabled:
