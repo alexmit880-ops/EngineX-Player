@@ -5577,7 +5577,9 @@ class LyricsScreen(QWidget):
         if self._embedded:
             # встроенная панель: без лишней шапки и большой обложки
             self.btn_close.hide()
+            self.btn_video.hide()  # включается кнопкой в нижней панели
             self.lbl_head.hide()
+            self.lbl_head_spacer.hide()
             self.lbl_cover.hide()
             self.lbl_title.hide()
             self.lbl_artist.hide()
@@ -6375,6 +6377,7 @@ class LyricsScreen(QWidget):
             if self._video_active:
                 self._status_timer.start()
         else:
+            self.lbl_video_status.setText("")
             self.lbl_video_status.hide()
 
     def stop_video(self) -> None:
@@ -6463,6 +6466,9 @@ class LyricsScreen(QWidget):
         return int(self._player.position()) if self._player is not None else 0
 
     def _on_video_position(self, ms: int) -> None:
+        if self._video_active and self.lbl_video_status.text().startswith("Загружаю"):
+            # видео уже играет - надпись загрузки больше не нужна
+            self.set_video_status("")
         if not self.slider_pos.isSliderDown():
             self.slider_pos.blockSignals(True)
             self.slider_pos.setValue(int(ms))
