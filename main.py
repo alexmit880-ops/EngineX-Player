@@ -9182,11 +9182,12 @@ class MusicWidget(QMainWindow):
         """
         )
         set_button_icon(self.btn_theater, "expand", 13)
-        self.btn_theater.clicked.connect(self._enter_theater)
+        self.btn_theater.clicked.connect(self._toggle_theater)
         head.insertWidget(2, self.btn_theater)
         head.insertWidget(3, self.btn_compact)  # перед настройками
 
         self._compact = False
+        self._theater_pending = False
         self._narrow = False
         self._wide_layout = False
         self._full_height = 700
@@ -10142,20 +10143,24 @@ class MusicWidget(QMainWindow):
             and QApplication.activeModalWidget() is None
         ):
             focus = QApplication.focusWidget()
+            # T не отбираем только у текстовых полей
+            if (
+                not isinstance(focus, (QLineEdit, QTextEdit))
+                and event.key() == Qt.Key.Key_T
+            ):
+                self._toggle_theater()
+                return True
             # стрелки не отбираем у полей ввода, слайдеров и спинбоксов
             blocked = isinstance(
                 focus,
                 (QLineEdit, QComboBox, QSlider, QDoubleSpinBox, QTextEdit),
             )
-            if not blocked:
+            if not blocked and not self._video_active:
                 if event.key() == Qt.Key.Key_Right:
                     self._next()
                     return True
                 if event.key() == Qt.Key.Key_Left:
                     self._prev()
-                    return True
-                if event.key() == Qt.Key.Key_T:
-                    self._enter_theater()
                     return True
         # показываем историю поиска по клику в пустое поле
         if (
@@ -12119,13 +12124,36 @@ class MusicWidget(QMainWindow):
 
         QTimer.singleShot(0, apply)
 
+    def _toggle_theater(self) -> None:
+        """T / кнопка: войти в театральный режим или выйти из него."""
+        if self.isFullScreen():
+            if self._lyrics_screen is not None:
+                self._lyrics_screen._exit_fullscreen()
+        else:
+            self._enter_theater()
+
     def _enter_theater(self) -> None:
         """Театральный режим: полноэкранное видео, управление по наведению."""
         if self._lyrics_screen is None or not self._lyrics_screen._video_active:
             self.lbl_status.setText("Театральный режим: сначала включите видео")
             return
+        if self._theater_pending:
+            return
         if self._compact:
+            # сначала полностью разворачиваемся: полноэкранный режим
+            # и анимация высоты вместе ломают геометрию окна
+            self._theater_pending = True
+            if getattr(self, "_compact_anim", None) is not None:
+                self._compact_anim.stop()
             self._toggle_compact()
+            QTimer.singleShot(420, self._enter_theater_now)
+            return
+        self._enter_theater_now()
+
+    def _enter_theater_now(self) -> None:
+        self._theater_pending = False
+        if self._lyrics_screen is None or not self._lyrics_screen._video_active:
+            return
         self._lyrics_screen._enter_fullscreen()
 
     def _toggle_compact(self) -> None:
