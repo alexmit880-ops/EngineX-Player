@@ -5597,7 +5597,7 @@ class LyricsScreen(QWidget):
         self.video.show()
         self._layout_video_overlays()
         self.lbl_cover.hide()
-        self.set_video_status("Видео играет")
+        self.set_video_status("")
         self._controls_timer.start()
 
     def _on_mpv_playing(self, playing: bool) -> None:
@@ -5722,7 +5722,7 @@ class LyricsScreen(QWidget):
                 self._layout_video_overlays()
                 self._controls_timer.start()
                 self.lbl_cover.hide()
-                self.set_video_status("Видео играет")
+                self.set_video_status("")
                 log_video("video sink ready (hasVideo=True)")
             else:
                 self.set_video_status("В файле нет видео-дорожки")
@@ -5834,6 +5834,8 @@ class LyricsScreen(QWidget):
                 self.lbl_video_status.show()
                 self.lbl_video_status.raise_()
                 self._status_timer.start()
+            self._controls_timer.start()
+        elif self._video_active:
             self._controls_timer.start()
         self.window().unsetCursor()
 
@@ -6965,6 +6967,7 @@ class MusicWidget(QMainWindow):
         # === сейчас играет ===
         self.frame_now = QFrame()
         self.frame_now.setObjectName("now")
+        self.frame_now.setFixedHeight(84)
         now_lay = QHBoxLayout(self.frame_now)
         now_lay.setContentsMargins(12, 10, 12, 10)
         now_lay.setSpacing(12)
@@ -7158,19 +7161,23 @@ class MusicWidget(QMainWindow):
         tiles = QGridLayout()
         tiles.setSpacing(8)
         tile_defs = (
-            ("❤  Понравившиеся", "#ff2d55", "#ffffff", "liked"),
-            ("👎  Дизлайки", "#2f3542", "#ffffff", "disliked"),
-            ("🕘  История", "#22d3ee", "#0b0b0d", "history"),
-            ("↺  Replay Mix", "#7cfc5a", "#0b0b0d", "replay"),
+            ("Понравившиеся", "heart_filled", "#ff2d55", "liked"),
+            ("Дизлайки", "thumb_down", "#8b93a7", "disliked"),
+            ("История", "clock", "#22d3ee", "history"),
+            ("Replay Mix", "repeat", "#7cfc5a", "replay"),
         )
-        for index, (text, bg, fg, category) in enumerate(tile_defs):
-            button = QPushButton(text)
+        for index, (text, kind, color, category) in enumerate(tile_defs):
+            button = QPushButton(" " + text)
             button.setFixedHeight(52)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
+            set_button_icon(button, kind, 16, color)
             button.setStyleSheet(
-                f"QPushButton {{ background:{bg}; color:{fg}; border:none;"
-                f" border-radius:12px; font-weight:700; font-size:13px;"
-                f" text-align:left; padding-left:14px; }}"
+                "QPushButton { background: rgba(255,255,255,0.05); color:#f4f4f7;"
+                " border:1px solid rgba(255,255,255,0.08); border-radius:12px;"
+                " font-weight:700; font-size:13px; text-align:left;"
+                " padding-left:12px; }"
+                "QPushButton:hover { background: rgba(244,63,94,0.14);"
+                " border-color: #f43f5e; }"
             )
             button.clicked.connect(
                 lambda _checked=False, cat=category: self._show_library(cat)
@@ -7257,6 +7264,12 @@ class MusicWidget(QMainWindow):
         self.archive_list.setStyleSheet(list_style)
         self.archive_list.itemClicked.connect(self._on_archive_item)
         lib_lay.addWidget(self.archive_list)
+        self.lbl_archive_hint = QLabel("Введите запрос, например: jazz 1950")
+        self.lbl_archive_hint.setStyleSheet(
+            "color:#70707d; font-size:11px; padding: 2px 4px;"
+        )
+        lib_lay.addWidget(self.lbl_archive_hint)
+        self.archive_list.hide()
         self.library_panel.hide()
         lay.addWidget(self.library_panel)
 
@@ -7268,9 +7281,10 @@ class MusicWidget(QMainWindow):
         home_head = QHBoxLayout()
         home_title = QLabel("Главная")
         home_title.setStyleSheet("color:#fff; font-size:18px; font-weight:800;")
-        self.btn_home_refresh = QPushButton("↻")
-        self.btn_home_refresh.setFixedSize(28, 24)
+        self.btn_home_refresh = QPushButton()
         self.btn_home_refresh.setToolTip("Обновить рекомендации YouTube Music")
+        set_button_icon(self.btn_home_refresh, "repeat", 14)
+        style_round_button(self.btn_home_refresh, 28)
         self.btn_home_refresh.clicked.connect(lambda: self._load_home_feed(True))
         home_head.addWidget(home_title)
         home_head.addStretch()
@@ -7330,7 +7344,7 @@ class MusicWidget(QMainWindow):
                 QPushButton:checked { color:#fff; background:rgba(255,45,85,0.22); }
                 """
             )
-            nav_lay.addWidget(button)
+            nav_lay.addWidget(button, 1)
         self.btn_nav_home.clicked.connect(lambda: self._set_view("home"))
         self.btn_nav_search.clicked.connect(lambda: self._set_view("search"))
         self.btn_nav_library.clicked.connect(lambda: self._set_view("library"))
@@ -7470,6 +7484,19 @@ class MusicWidget(QMainWindow):
                     border:1px solid #3a3a47; outline:0; }
             QToolTip { background:#2d2d38; color:#f4f4f7; border:1px solid #2e2e39;
                        padding:4px 8px; }
+
+            /* общий тёмный вид для виджетов без своего стиля */
+            QLineEdit { background:#1a1a20; color:#f4f4f7;
+                        border:1px solid #2e2e39; border-radius:16px;
+                        padding: 4px 12px;
+                        selection-background-color:#f43f5e; }
+            QLineEdit:focus { border-color:#f43f5e; }
+            QPushButton { background:#23232b; color:#f4f4f7;
+                          border:1px solid #2e2e39; border-radius:16px;
+                          padding: 5px 14px; }
+            QPushButton:hover { background:#2d2d38; }
+            QPushButton:disabled { color:#70707d; }
+            QDialog { background:#121216; }
         """
         )
 
@@ -7895,11 +7922,19 @@ class MusicWidget(QMainWindow):
         query, payload = result
         self.archive_list.clear()
         if isinstance(payload, Exception):
+            self.archive_list.hide()
+            self.lbl_archive_hint.setText(f"Ошибка: {payload}")
+            self.lbl_archive_hint.show()
             self.lbl_status.setText(f"Internet Archive: {payload}")
             return
         if not payload:
+            self.archive_list.hide()
+            self.lbl_archive_hint.setText(f"Ничего не найдено по «{query}»")
+            self.lbl_archive_hint.show()
             self.lbl_status.setText(f"Internet Archive: ничего не найдено по «{query}»")
             return
+        self.lbl_archive_hint.hide()
+        self.archive_list.show()
         self.lbl_status.setText(f"Internet Archive: {len(payload)} результатов")
         for entry in payload:
             text = entry["title"]
