@@ -79,6 +79,7 @@ from PyQt6.QtWidgets import (
     QDoubleSpinBox,
     QScrollArea,
     QToolButton,
+    QTextEdit,
 )
 
 try:
@@ -847,6 +848,14 @@ def draw_icon(
     elif kind == "repeat":
         p.drawArc(QRectF(0.22 * u, 0.28 * u, 0.56 * u, 0.44 * u), 30 * 16, 300 * 16)
         poly([(0.66, 0.24), (0.82, 0.3), (0.7, 0.44)])
+    elif kind == "repeat_one":
+        p.drawArc(QRectF(0.22 * u, 0.28 * u, 0.56 * u, 0.44 * u), 30 * 16, 300 * 16)
+        poly([(0.66, 0.24), (0.82, 0.3), (0.7, 0.44)])
+        font = QFont()
+        font.setPixelSize(max(6, int(0.3 * u)))
+        font.setBold(True)
+        p.setFont(font)
+        p.drawText(QRectF(0, 0, u, u), Qt.AlignmentFlag.AlignCenter, "1")
     elif kind == "shuffle":
         p.drawLine(pt(0.2, 0.3), pt(0.78, 0.7))
         p.drawLine(pt(0.2, 0.7), pt(0.78, 0.3))
@@ -6337,7 +6346,9 @@ class LyricsScreen(QWidget):
 
     def stop_video(self) -> None:
         if self._mpv is not None:
-            self._mpv.stop()
+            # процесс mpv не убиваем: иначе следующее видео стартует
+            # заново и может остаться без звука (гонка за аудио-устройство)
+            self._mpv.stop_media()
         self._engine = "qt"
         if hasattr(self.video, "hide_mpv"):
             self.video.hide_mpv()
@@ -7091,58 +7102,60 @@ class ResizeGrip(QWidget):
 
 
 class HeroBanner(QFrame):
-    """Большой баннер «Продолжить слушать» с размытой обложкой трека."""
+    """Компактный баннер «Продолжить слушать» с размытой обложкой."""
 
     play_clicked = pyqtSignal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("hero")
-        self.setFixedHeight(180)
+        self.setFixedHeight(72)
         self.song: Optional[Song] = None
         self._image: Optional[QImage] = None
         self._thumb_url = ""
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 18, 20, 16)
-        lay.setSpacing(6)
-        self.lbl_kind = QLabel("ВОЛНА")
-        self.lbl_kind.setStyleSheet(
-            "color: rgba(255,255,255,0.65); font-size:10px;"
-            " font-weight:700; letter-spacing:2px;"
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 8, 12, 8)
+        lay.setSpacing(10)
+        self.thumb = QLabel()
+        self.thumb.setFixedSize(52, 52)
+        self.thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.thumb.setStyleSheet(
+            "border-radius:8px; background:rgba(255,255,255,0.10);"
         )
+        self.thumb.setPixmap(draw_icon("note", 24, "#aaaaaa"))
+        lay.addWidget(self.thumb)
+        info = QVBoxLayout()
+        info.setSpacing(2)
         self.lbl_title = QLabel("Моя волна")
-        self.lbl_title.setStyleSheet("color:#fff; font-size:22px; font-weight:800;")
+        self.lbl_title.setStyleSheet("color:#fff; font-size:13px; font-weight:700;")
         self.lbl_sub = QLabel("Бесконечный поток по вашему вкусу")
-        self.lbl_sub.setStyleSheet("color: rgba(255,255,255,0.75); font-size:12px;")
-        self.btn_play = QPushButton(" Слушать")
+        self.lbl_sub.setStyleSheet("color:rgba(255,255,255,0.75); font-size:10px;")
+        info.addWidget(self.lbl_title)
+        info.addWidget(self.lbl_sub)
+        lay.addLayout(info, 1)
+        self.btn_play = QPushButton()
         set_button_icon(self.btn_play, "play", 14, "#111111")
-        self.btn_play.setFixedHeight(32)
-        self.btn_play.setFixedWidth(124)
+        self.btn_play.setFixedSize(32, 32)
+        self.btn_play.setToolTip("Слушать")
         self.btn_play.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_play.setStyleSheet(
-            "QPushButton { background:#ffffff; color:#111111; border:none;"
-            " border-radius:16px; font-size:12px; font-weight:700; }"
+            "QPushButton { background:#ffffff; border:none; border-radius:16px; }"
             "QPushButton:hover { background:#e6e6e6; }"
         )
         self.btn_play.clicked.connect(self.play_clicked.emit)
-        lay.addWidget(self.lbl_kind)
-        lay.addWidget(self.lbl_title)
-        lay.addWidget(self.lbl_sub)
-        lay.addStretch()
-        lay.addWidget(self.btn_play, 0, Qt.AlignmentFlag.AlignLeft)
+        lay.addWidget(self.btn_play)
 
     def set_track(self, song: Optional[Song]) -> None:
         """Обновляет баннер: обложка, название, кнопка."""
         self.song = song
         if song is None:
-            self.lbl_kind.setText("ВОЛНА")
             self.lbl_title.setText("Моя волна")
             self.lbl_sub.setText("Бесконечный поток по вашему вкусу")
             self._image = None
             self._thumb_url = ""
+            self.thumb.setPixmap(draw_icon("note", 24, "#aaaaaa"))
             self.update()
             return
-        self.lbl_kind.setText("ПРОДОЛЖИТЬ")
         self.lbl_title.setText(song.title or "Без названия")
         self.lbl_sub.setText(song.artists or "")
         url = thumbnail_url(song)
@@ -7156,6 +7169,9 @@ class HeroBanner(QFrame):
         if url != self._thumb_url or image is None:
             return
         self._image = image
+        pixmap = rounded_pixmap(image, 52, 8)
+        if not pixmap.isNull():
+            self.thumb.setPixmap(pixmap)
         self.update()
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
@@ -7163,10 +7179,9 @@ class HeroBanner(QFrame):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = self.rect()
         clip = QPainterPath()
-        clip.addRoundedRect(QRectF(rect), 14, 14)
+        clip.addRoundedRect(QRectF(rect), 12, 12)
         painter.setClipPath(clip)
         if self._image is not None and not self._image.isNull():
-            # дешёвое «размытие»: сильно уменьшить и растянуть обратно
             small = self._image.scaled(
                 max(1, rect.width() // 20),
                 max(1, rect.height() // 20),
@@ -7185,10 +7200,6 @@ class HeroBanner(QFrame):
         gradient.setColorAt(1.0, QColor(124, 58, 237, 150))
         painter.fillRect(rect, gradient)
         painter.end()
-
-    def resizeEvent(self, event) -> None:  # type: ignore[override]
-        super().resizeEvent(event)
-        self.update()
 
 
 class IptvDialog(QDialog):
@@ -7543,6 +7554,13 @@ class MusicWidget(QMainWindow):
         self._archive_worker: Optional[ArchiveSearchWorker] = None
         self._archive_item_worker: Optional[ArchiveItemWorker] = None
         self._resume_position_ms = 0
+        # локальные папки: следующие/предыдущие идут только из выбранной папки
+        self._local_queue: list[Song] = []
+        self._local_index = 0
+        self._local_video_queue: list[str] = []
+        self._local_video_index = 0
+        self._shuffle = False
+        self._repeat = 0  # 0 выкл, 1 весь список, 2 один трек
         self._prefetched_song: Optional[Song] = None
         self._prefetched_file: Optional[str] = None
         self._prefetch_worker: Optional[DownloadWorker] = None
@@ -7565,6 +7583,10 @@ class MusicWidget(QMainWindow):
         self._video_dir = str(_video_cache_dir())
 
         self._build_ui()
+        _app = QApplication.instance()
+        if _app is not None:
+            # стрелки влево/вправо - переключение треков
+            _app.installEventFilter(self)
         if hasattr(self.player, "metadata_changed"):
             self.player.metadata_changed.connect(self._on_stream_metadata)
         if hasattr(self.player, "track_started"):
@@ -7876,6 +7898,18 @@ class MusicWidget(QMainWindow):
             else:
                 style_round_button(_button, _diameter)
         set_button_icon(self.btn_play, "play", 26, "#111111")
+        self.btn_shuffle = QPushButton()
+        self.btn_shuffle.setCheckable(True)
+        self.btn_shuffle.setToolTip("Перемешать")
+        self.btn_shuffle.toggled.connect(self._toggle_shuffle)
+        style_round_button(self.btn_shuffle, 30)
+        set_button_icon(self.btn_shuffle, "shuffle", 14)
+        self.btn_repeat = QPushButton()
+        self.btn_repeat.setCheckable(True)
+        self.btn_repeat.setToolTip("Повтор: выкл / список / один трек")
+        self.btn_repeat.clicked.connect(self._cycle_repeat)
+        style_round_button(self.btn_repeat, 30)
+        set_button_icon(self.btn_repeat, "repeat", 14)
         for _button, _tip in (
             (self.btn_prev, "Предыдущий трек"),
             (self.btn_play, "Играть / пауза"),
@@ -7952,9 +7986,11 @@ class MusicWidget(QMainWindow):
             set_button_icon(_button, _kind, 16)
             style_round_button(_button, 34)
         ctrl_lay.addWidget(self.btn_save)
+        ctrl_lay.addWidget(self.btn_shuffle)
         ctrl_lay.addWidget(self.btn_prev)
         ctrl_lay.addWidget(self.btn_play)
         ctrl_lay.addWidget(self.btn_next)
+        ctrl_lay.addWidget(self.btn_repeat)
         ctrl_lay.addWidget(self.btn_radio)
         ctrl_lay.addWidget(self.btn_lyrics)
         ctrl_lay.addWidget(self.btn_video_main)
@@ -8261,7 +8297,7 @@ class MusicWidget(QMainWindow):
         )
         self.library_scroll.setWidget(self.library_panel)
         self.library_scroll.hide()
-        lay.addWidget(self.library_scroll)
+        lower_lay.addWidget(self.library_scroll)
 
         # === главная: рекомендации и чарты YouTube Music ===
         self.home_panel = QWidget()
@@ -8284,8 +8320,26 @@ class MusicWidget(QMainWindow):
         self.hero = HeroBanner()
         self.hero.play_clicked.connect(self._hero_play)
         home_lay.addWidget(self.hero)
+        wave_row = QHBoxLayout()
+        wave_row.addStretch(1)
+        self.btn_wave = QPushButton(" Моя волна")
+        set_button_icon(self.btn_wave, "play", 12, "#ffffff")
+        self.btn_wave.setFixedHeight(30)
+        self.btn_wave.setFixedWidth(220)
+        self.btn_wave.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_wave.setToolTip("Бесконечный поток по вашим вкусам")
+        self.btn_wave.setStyleSheet(
+            "QPushButton { background: qlineargradient(x1:0,y1:0,x2:1,y2:0,"
+            " stop:0 #f43f5e, stop:1 #7c3aed); color:#fff; border:none;"
+            " border-radius:15px; font-weight:700; font-size:12px; }"
+            "QPushButton:hover { background:#fb5873; }"
+        )
+        self.btn_wave.clicked.connect(self._start_wave)
+        wave_row.addWidget(self.btn_wave)
+        wave_row.addStretch(1)
+        home_lay.addLayout(wave_row)
 
-        # настроение и новизна волны (без отдельной средней строки)
+        # настроение и новизна волны
         mood_row = QHBoxLayout()
         mood_row.setSpacing(6)
         self._mood_buttons: dict = {}
@@ -8356,7 +8410,7 @@ class MusicWidget(QMainWindow):
         )
         self.home_scroll.setWidget(self.home_panel)
         self.home_scroll.hide()
-        lay.addWidget(self.home_scroll)
+        lower_lay.addWidget(self.home_scroll)
 
         # нижняя навигация как в Spotify
         self.nav_bar = QWidget()
@@ -8447,16 +8501,9 @@ class MusicWidget(QMainWindow):
         self._apply_responsive_layout()
 
     def _update_main_split_visibility(self) -> None:
-        """Сплиттер видео/списков прячется, когда в нём нечего показывать."""
-        if not hasattr(self, "main_split"):
-            return
-        if self._compact:
+        """Сплиттер всегда виден: в нём и видео, и страницы разделов."""
+        if hasattr(self, "main_split"):
             self.main_split.show()
-            return
-        has_video = (
-            self._lyrics_screen is not None and self._lyrics_screen.has_content()
-        )
-        self.main_split.setVisible(has_video or self._view == "search")
 
     def _apply_responsive_layout(self) -> None:
         """Адаптив: на широком окне видео слева, списки справа.
@@ -9238,6 +9285,24 @@ class MusicWidget(QMainWindow):
         self._history_model.setStringList(self._history)
 
     def eventFilter(self, obj, event) -> bool:  # type: ignore[override]
+        if (
+            event.type() == QEvent.Type.KeyPress
+            and not self._video_active
+            and QApplication.activeModalWidget() is None
+        ):
+            focus = QApplication.focusWidget()
+            # стрелки не отбираем у полей ввода, слайдеров и спинбоксов
+            blocked = isinstance(
+                focus,
+                (QLineEdit, QComboBox, QSlider, QDoubleSpinBox, QTextEdit),
+            )
+            if not blocked:
+                if event.key() == Qt.Key.Key_Right:
+                    self._next()
+                    return True
+                if event.key() == Qt.Key.Key_Left:
+                    self._prev()
+                    return True
         # показываем историю поиска по клику в пустое поле
         if (
             obj is self.ed_search
@@ -9391,6 +9456,13 @@ class MusicWidget(QMainWindow):
         song.liked = song.video_id in self._liked_ids()
         song.disliked = song.video_id in self._disliked_ids()
         self.current_song = song
+        if song.source == "local":
+            for index, item in enumerate(self._local_queue):
+                if item.video_id == song.video_id:
+                    self._local_index = index
+                    break
+        else:
+            self._local_video_queue = []
         for _song_list in (self.list_results, self.list_similar):
             _song_list.set_playing(song.video_id)
         # видео включено, но окно видео/текста скрыто - открываем его
@@ -9644,8 +9716,71 @@ class MusicWidget(QMainWindow):
         self._set_play_icon(True)
         self._start_download(self.current_song)
 
+    def _local_step(self, delta: int) -> bool:
+        """Переход по локальной папке (музыка или видео), без чужих источников."""
+        if (
+            self._local_video_queue
+            and self.current_song
+            and self.current_song.video_id.startswith("localvideo:")
+        ):
+            self._play_local_video_at(self._local_video_index + delta)
+            return True
+        if (
+            self._local_queue
+            and self.current_song
+            and self.current_song.source == "local"
+        ):
+            self._play_local_at(self._local_index + delta)
+            return True
+        return False
+
+    def _play_local_at(self, index: int) -> None:
+        if not self._local_queue:
+            return
+        import random
+
+        if self._shuffle and len(self._local_queue) > 1:
+            choices = [
+                i for i in range(len(self._local_queue)) if i != self._local_index
+            ]
+            index = random.choice(choices)
+        index %= len(self._local_queue)
+        self._play_song(self._local_queue[index], _push_back=False)
+
+    def _play_local_video_at(self, index: int) -> None:
+        if not self._local_video_queue:
+            return
+        index %= len(self._local_video_queue)
+        self._local_video_index = index
+        path = self._local_video_queue[index]
+        self.current_song = Song(
+            video_id=f"localvideo:{path}",
+            title=Path(path).stem,
+            artists="Локальное видео",
+            source="local",
+            source_url=path,
+        )
+        self._prepare_local_video(path)
+
+    def _replay_current(self) -> None:
+        """Повтор текущего трека (режим «один»)."""
+        if self._video_active and self._lyrics_screen is not None:
+            engine = self._lyrics_screen._mpv
+            if engine is not None:
+                engine.seek(0.0)
+                engine.play()
+            return
+        if self._current_file and Path(self._current_file).exists():
+            if self.player.play_file(self._current_file):
+                self._set_play_icon(True)
+                return
+        if self.current_song:
+            self._play_song(self.current_song, _push_back=False)
+
     def _prev(self) -> None:
         self._user_switched = True
+        if self._local_step(-1):
+            return
         while self._back_stack:
             song = self._back_stack.pop()
             if not self.current_song or song.video_id != self.current_song.video_id:
@@ -9669,6 +9804,11 @@ class MusicWidget(QMainWindow):
 
     def _next(self) -> None:
         self._user_switched = True
+        if self._repeat == 2 and self.current_song:
+            self._replay_current()
+            return
+        if self._local_step(1):
+            return
         # сначала очередь радио/микса, потом похожие
         song = self._take_next_from_radio_queue() or self._take_next_similar()
         if song:
@@ -9680,6 +9820,8 @@ class MusicWidget(QMainWindow):
             if self._radio_enabled and self.current_song:
                 self._radio_waiting = True
                 self._refill_radio_queue_async()
+            elif self._repeat == 1 and self._local_queue:
+                self._play_local_at(0)
             else:
                 self.lbl_status.setText("Нет следующего трека")
 
@@ -10175,16 +10317,20 @@ class MusicWidget(QMainWindow):
             self.lbl_status.setText("В папке нет аудиофайлов")
             return
         self.lbl_status.setText("")
-        for file_path in files:
-            self.list_results.add_song(
-                Song(
-                    video_id=f"local:{file_path}",
-                    title=file_path.stem,
-                    artists=file_path.parent.name or "Локально",
-                    source="local",
-                    source_url=str(file_path),
-                )
+        songs = [
+            Song(
+                video_id=f"local:{file_path}",
+                title=file_path.stem,
+                artists=file_path.parent.name or "Локально",
+                source="local",
+                source_url=str(file_path),
             )
+            for file_path in files
+        ]
+        self._local_queue = songs
+        self._local_index = 0
+        for song in songs:
+            self.list_results.add_song(song)
 
     def _open_radio_stations(self) -> None:
         dlg = RadioStationsDialog(self)
@@ -10448,8 +10594,20 @@ class MusicWidget(QMainWindow):
             "",
             "Видео (*.mp4 *.mkv *.webm *.mov *.avi)",
         )
-        if path:
-            self._prepare_local_video(path)
+        if not path:
+            return
+        folder = Path(path).parent
+        exts = (".mp4", ".mkv", ".webm", ".mov", ".avi")
+        try:
+            self._local_video_queue = sorted(
+                str(f) for f in folder.iterdir() if f.suffix.lower() in exts
+            )
+        except OSError:
+            self._local_video_queue = [path]
+        if path not in self._local_video_queue:
+            self._local_video_queue.insert(0, path)
+        self._local_video_index = self._local_video_queue.index(path)
+        self._play_local_video_at(self._local_video_index)
 
     def _prepare_local_video(self, path: str) -> None:
         """Открывает локальный файл: mpv играет как есть, Qt - после подготовки."""
@@ -10999,6 +11157,19 @@ class MusicWidget(QMainWindow):
         """Колесо мыши: двигаем видимый ползунок громкости."""
         self.slider_main_vol.setValue(max(0, min(100, self._volume + delta)))
 
+    def _toggle_shuffle(self, checked: bool) -> None:
+        self._shuffle = checked
+        self.lbl_status.setText("Перемешивание включено" if checked else "")
+
+    def _cycle_repeat(self) -> None:
+        self._repeat = (self._repeat + 1) % 3
+        self.btn_repeat.setChecked(self._repeat > 0)
+        set_button_icon(
+            self.btn_repeat, "repeat_one" if self._repeat == 2 else "repeat", 14
+        )
+        labels = {0: "Повтор выключен", 1: "Повтор списка", 2: "Повтор трека"}
+        self.lbl_status.setText(labels[self._repeat])
+
     def _set_main_volume(self, value: int) -> None:
         self._volume = max(0, min(100, int(value)))
         if hasattr(self.player, "set_volume"):
@@ -11034,6 +11205,10 @@ class MusicWidget(QMainWindow):
             return
         if self._lyrics_screen is not None:
             self._lyrics_screen.stop_video()
+            # при выходе видео-процесс mpv завершаем совсем
+            if self._lyrics_screen._mpv is not None:
+                self._lyrics_screen._mpv.stop()
+                self._lyrics_screen._mpv = None
         with contextlib.suppress(Exception):
             self.player.stop()
         if hasattr(self.player, "close"):
