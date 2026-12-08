@@ -5545,6 +5545,7 @@ class MpvEngine(QObject):
         self._video_w = 0
         self._video_h = 0
         self._requested_channels = ""
+        self._pending_audio = ""
         self._paused = False
         self._muted = False
         self._volume = 80
@@ -5682,10 +5683,11 @@ class MpvEngine(QObject):
         self._send(["observe_property", 9, "metadata"])
         # источник истины о текущем треке - плейлист mpv
         self._send(["observe_property", 14, "playlist-pos"])
+        # каналы меняются и после добавления аудио - слушаем событие
+        self._send(["observe_property", 15, "audio-params"])
+        self._pending_audio = audio_source or ""
         command = ["loadfile", source, "append" if append else "replace"]
         self._send(command)
-        if audio_source:
-            self._send(["audio-add", audio_source, "select"])
 
     def play(self) -> None:
         self._send(["set_property", "pause", False])
@@ -5843,6 +5845,11 @@ class MpvEngine(QObject):
         if event == "file-loaded":
             log_video("mpv file-loaded")
             self._ended = False
+            if self._pending_audio:
+                # добавляем аудио только после готовности файла, иначе
+                # на первом холодном запуске команда теряется и нет звука
+                log_video("audio-add after file-loaded")
+                self._send(["audio-add", self._pending_audio, "select"])
             self._send(["get_property", "vo-configured"], request_id=4)
             self._send(["get_property", "current-vo"], request_id=5)
             self._send(["get_property", "video-params"], request_id=6)
@@ -5860,6 +5867,13 @@ class MpvEngine(QObject):
             elif reason == "error":
                 self._ended = True
                 self.failed.emit("mpv: ошибка воспроизведения")
+        elif event == "property-change" and payload.get("name") == "audio-params":
+            data = payload.get("data") or {}
+            channels = int((data or {}).get("channel-count") or 0)
+            if channels and channels != self._source_channels:
+                self._source_channels = channels
+                log_video(f"mpv source audio channels={channels} (event)")
+                self.audio_params_changed.emit(channels)
         elif event == "property-change" and payload.get("name") == "playlist-pos":
             value = payload.get("data")
             if value is not None:
