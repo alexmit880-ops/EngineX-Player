@@ -7877,6 +7877,7 @@ class MusicWidget(QMainWindow):
         self.lbl_results.setStyleSheet(
             "color:#cfcfd8; font-size:12px; font-weight:600; letter-spacing:1px;"
         )
+        self.lbl_results.setContentsMargins(0, 6, 0, 2)
         self.lbl_results.setText("Результаты поиска")
 
         self.list_results = SongListWidget()
@@ -9067,6 +9068,7 @@ class MusicWidget(QMainWindow):
                 song.artists or "", Qt.TextElideMode.ElideRight, 118
             )
         )
+        artist.setToolTip(song.artists or "")
         lay.addWidget(artist)
         url = thumbnail_url(song)
         if url:
@@ -11140,21 +11142,41 @@ class MusicWidget(QMainWindow):
             "Установка:\nuv add PyQt6 ytmusicapi yt-dlp Pillow pygame",
         )
 
-    def _compact_target_height(self) -> int:
-        """Мини-плеер: с видео выше, без видео - только транспорт."""
+    def _compact_target_size(self) -> tuple[int, int]:
+        """(ширина, высота) мини-плеера: окно ровно под видео 16:9 или узкое для звука."""
         has_video = bool(
             self._lyrics_screen is not None and self._lyrics_screen._video_active
         )
-        return 360 if has_video else 150
+        if has_video:
+            # ширина подгоняется вторым проходом по фактической высоте видео
+            return 0, 360
+        return 520, 200
+
+    def _compact_target_height(self) -> int:
+        return self._compact_target_size()[1]
+
+    def _fit_compact_width(self) -> None:
+        """Ширина мини-плеера ровно под видео 16:9."""
+        if not self._compact or self._lyrics_screen is None:
+            return
+        if not self._lyrics_screen._video_active:
+            return
+        height = max(120, self._lyrics_screen.video.height())
+        width = int(height * 16 / 9) + 2
+        if 0 < width < self.width():
+            self.resize(width, self.height())
 
     def _update_compact_size(self) -> None:
         if not self._compact:
             return
 
         def apply() -> None:
-            target = self._compact_target_height()
+            width, target = self._compact_target_size()
             self.setMaximumHeight(target)
-            self.resize(self.width(), target)
+            new_width = min(width, self.width()) if width else self.width()
+            self.resize(new_width or self.width(), target)
+            if not width:
+                QTimer.singleShot(120, self._fit_compact_width)
 
         QTimer.singleShot(0, apply)
 
@@ -11162,6 +11184,7 @@ class MusicWidget(QMainWindow):
         self._compact = not self._compact
         if self._compact:
             self._full_height = self.height()
+            self._full_width = self.width()
             self._compact_split_sizes = self.main_split.sizes()
         target = self._compact_target_height() if self._compact else self._full_height
         set_button_icon(self.btn_compact, "expand" if self._compact else "compress", 13)
@@ -11190,6 +11213,14 @@ class MusicWidget(QMainWindow):
         if self._compact:
             # мини-плеер: только экран, без панели текста
             self._compact_video_split = self._lyrics_screen.split_video.sizes()
+            _panel_lay = self._lyrics_screen.layout()
+            self._compact_panel_margins = (
+                _panel_lay.contentsMargins() if _panel_lay is not None else None
+            )
+            if _panel_lay is not None:
+                _panel_lay.setContentsMargins(0, 0, 0, 0)
+                _panel_lay.setSpacing(0)
+            self._lyrics_screen.lbl_video_status.hide()
             self._lyrics_screen.setMinimumHeight(120)
             self._lyrics_screen.setMaximumHeight(180)
             self._lyrics_screen.split_video.setHandleWidth(0)
@@ -11201,6 +11232,11 @@ class MusicWidget(QMainWindow):
         else:
             self._lyrics_screen.setMinimumHeight(200)
             self._lyrics_screen.setMaximumHeight(16777215)
+            _panel_lay = self._lyrics_screen.layout()
+            if _panel_lay is not None and getattr(self, "_compact_panel_margins", None):
+                _panel_lay.setContentsMargins(self._compact_panel_margins)
+                _panel_lay.setSpacing(10)
+            self._lyrics_screen.lbl_video_status.show()
             self._lyrics_screen.set_text_enabled(self._text_enabled)
             self._lyrics_screen.video_controls.show()
             self._lyrics_screen._fit_video_pane()
@@ -11220,6 +11256,10 @@ class MusicWidget(QMainWindow):
         self._compact_anim.valueChanged.connect(self._on_compact_value)
         self._compact_anim.finished.connect(self._on_compact_finished)
         self._compact_anim.start()
+        if self._compact:
+            width, _height = self._compact_target_size()
+            if 0 < width < self.width():
+                self.resize(width, self.height())
 
     def _on_compact_value(self, value) -> None:
         # maximumHeight сам окно не растягивает обратно — меняем размер явно
@@ -11229,6 +11269,8 @@ class MusicWidget(QMainWindow):
         if not self._compact:
             # снимаем ограничение, иначе окно навсегда останется урезанным
             self.setMaximumHeight(16777215)  # QWIDGETSIZE_MAX
+            if getattr(self, "_full_width", 0):
+                self.resize(self._full_width, self.height())
 
     # ----- перетаскивание окна -----
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
