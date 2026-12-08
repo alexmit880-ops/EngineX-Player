@@ -26,6 +26,7 @@ wave.py - «Моя волна» v1. Модуль без привязки к Qt.
 Важно: передайте в TasteProfile и Wave ту же функцию нормализации исполнителя, что и в вашем Song,
 иначе ключи исполнителей в журнале и у кандидатов разойдутся.
 """
+
 from __future__ import annotations
 
 import logging
@@ -48,18 +49,43 @@ from urllib.parse import quote
 log = logging.getLogger("wave")
 
 HALF_LIFE_DAYS = 30.0
-BAN_DAYS = 60.0                  # дизлайк трека действует столько дней
-ARTIST_BAN_THRESHOLD = 1.5       # столько (с затуханием) дизлайков разных треков - и исполнитель скрыт
-TRACK_COOLDOWN_S = 3 * 86400     # недавно игравший трек не возвращается
+BAN_DAYS = 60.0  # дизлайк трека действует столько дней
+ARTIST_BAN_THRESHOLD = (
+    1.5  # столько (с затуханием) дизлайков разных треков - и исполнитель скрыт
+)
+TRACK_COOLDOWN_S = 3 * 86400  # недавно игравший трек не возвращается
 ARTIST_GAP = 5
-TAG_FACTOR = 0.35                # теги шумнее исполнителей, поэтому весят меньше
+TAG_FACTOR = 0.35  # теги шумнее исполнителей, поэтому весят меньше
 FAMILIAR_THRESHOLD = 0.5
 ACTION_WEIGHT = {
-    "like": 3.0, "unlike": -3.0,
-    "complete": 1.0, "play": 0.2, "skip": -1.0,
-    "dislike": -5.0, "undislike": 5.0,
+    "like": 3.0,
+    "unlike": -3.0,
+    "complete": 1.0,
+    "play": 0.2,
+    "skip": -1.0,
+    "dislike": -5.0,
+    "undislike": 5.0,
 }
-IGNORED_TAGS = frozenset({"music", "radio", "tv", "video", "audio"})
+IGNORED_TAGS = frozenset(
+    {
+        "music",
+        "radio",
+        "tv",
+        "video",
+        "audio",
+        "feat",
+        "ft",
+        "official",
+        "lyrics",
+        "lyric",
+        "hd",
+        "hq",
+        "4k",
+        "mv",
+    }
+)
+EXTRACT_CACHE_TTL_S = 1800  # ответы yt-dlp переиспользуются 30 минут
+_EXTRACT_CACHE: dict[str, tuple[float, list]] = {}
 
 
 # ----------------------------------------------------------------------------- нормализация
@@ -98,31 +124,38 @@ def _to_ts(v) -> float:
 # ----------------------------------------------------------------------------- модели
 @dataclass(eq=False)
 class Candidate:
-    track_id: str                       # "youtube:abc", "radio:uuid", "local:path"
+    track_id: str  # "youtube:abc", "radio:uuid", "local:path"
     title: str = ""
     artist: str = ""
     tags: tuple = ()
-    kind: str = "music"                 # music | radio | tv
+    kind: str = "music"  # music | radio | tv
     source: str = ""
     duration_ms: int | None = None
     url: str | None = None
     artist_norm: str = ""
-    reason: str = ""                    # заполняется Wave: почему этот трек в волне
+    reason: str = ""  # заполняется Wave: почему этот трек в волне
     score: float = 0.0
+    artist_confident: bool = True  # False, если исполнитель угадан по каналу
 
     def __post_init__(self):
         self.tags = _split_tags(self.tags)
-        if not self.artist_norm:
+        if not self.artist_norm and self.artist_confident:
             self.artist_norm = norm_artist(self.artist)
 
     @classmethod
-    def from_song(cls, song, normalize: Callable[[str], str] = norm_artist) -> "Candidate":
+    def from_song(
+        cls, song, normalize: Callable[[str], str] = norm_artist
+    ) -> "Candidate":
         """Из вашего Song (по полям track_id, title, artist, tags, kind, duration)."""
         artist = getattr(song, "artist", "") or ""
         return cls(
-            track_id=song.track_id, title=getattr(song, "title", "") or "", artist=artist,
-            tags=getattr(song, "tags", ()), kind=getattr(song, "kind", "music") or "music",
-            source=str(song.track_id).split(":", 1)[0], duration_ms=getattr(song, "duration_ms", None),
+            track_id=song.track_id,
+            title=getattr(song, "title", "") or "",
+            artist=artist,
+            tags=getattr(song, "tags", ()),
+            kind=getattr(song, "kind", "music") or "music",
+            source=str(song.track_id).split(":", 1)[0],
+            duration_ms=getattr(song, "duration_ms", None),
             artist_norm=getattr(song, "artist_norm", "") or normalize(artist),
         )
 
@@ -137,28 +170,37 @@ class Seeds:
 
 @dataclass
 class WaveSettings:
-    novelty: float = 0.3                              # доля «нового» (0 - только знакомое, 1 - только новое)
-    kinds: frozenset = frozenset({"music"})           # добавьте "radio" и "tv", если нужны станции в волне
-    sources: frozenset | None = None                  # None - все источники; иначе набор Source.name
-    mood_tags: tuple = ()                             # например ("chill", "ambient")
+    novelty: float = 0.3  # доля «нового» (0 - только знакомое, 1 - только новое)
+    kinds: frozenset = frozenset(
+        {"music"}
+    )  # добавьте "radio" и "tv", если нужны станции в волне
+    sources: frozenset | None = None  # None - все источники; иначе набор Source.name
+    mood_tags: tuple = ()  # например ("chill", "ambient")
     artist_gap: int = ARTIST_GAP
-    cold_start_tags: tuple = ("pop", "rock", "electronic")   # пока в журнале пусто
+    cold_start_tags: tuple = ("pop", "rock", "electronic")  # пока в журнале пусто
 
 
 # ----------------------------------------------------------------------------- профиль вкуса
 class TasteProfile:
-    def __init__(self, now: float | None = None, normalize: Callable[[str], str] = norm_artist):
+    def __init__(
+        self, now: float | None = None, normalize: Callable[[str], str] = norm_artist
+    ):
         self.now = now if now is not None else time.time()
         self.normalize = normalize
         self.artists: dict[str, float] = defaultdict(float)
         self.tags: dict[str, float] = defaultdict(float)
-        self.liked: dict[str, float] = {}             # track_id -> время лайка (порядок сохраняется)
-        self.recent: dict[str, float] = {}            # track_id -> когда играл последний раз
-        self._dislikes: dict[str, float] = {}         # track_id -> время активного дизлайка
+        self.liked: dict[
+            str, float
+        ] = {}  # track_id -> время лайка (порядок сохраняется)
+        self.recent: dict[str, float] = {}  # track_id -> когда играл последний раз
+        self._dislikes: dict[str, float] = {}  # track_id -> время активного дизлайка
         self._artist_dislikes: dict[str, float] = defaultdict(float)
+        self._tag_tracks: dict[str, set] = defaultdict(set)
 
     # --- загрузка
-    def apply(self, track_id: str, artist: str, tags, action: str, ts: float | None = None):
+    def apply(
+        self, track_id: str, artist: str, tags, action: str, ts: float | None = None
+    ):
         ts = self.now if ts is None else ts
         decay = 0.5 ** (max(0.0, self.now - ts) / 86400.0 / HALF_LIFE_DAYS)
         weight = ACTION_WEIGHT.get(action, 0.0)
@@ -169,6 +211,7 @@ class TasteProfile:
             for t in _split_tags(tags):
                 if t not in IGNORED_TAGS:
                     self.tags[t] += weight * decay * TAG_FACTOR
+                    self._tag_tracks[t].add(track_id)
         if action == "like":
             self.liked.pop(track_id, None)
             self.liked[track_id] = ts
@@ -185,17 +228,32 @@ class TasteProfile:
             self.recent[track_id] = max(ts, self.recent.get(track_id, 0.0))
 
     @classmethod
-    def from_rows(cls, rows: Iterable, now: float | None = None, normalize=norm_artist) -> "TasteProfile":
+    def from_rows(
+        cls, rows: Iterable, now: float | None = None, normalize=norm_artist
+    ) -> "TasteProfile":
         """rows: (track_id, artist, tags, action, created_at), по возрастанию времени."""
         prof = cls(now, normalize)
         for track_id, artist, tags, action, created_at in rows:
             prof.apply(track_id, artist, tags, action, _to_ts(created_at))
+        prof.finalize_tags()
         return prof
 
+    def finalize_tags(self, min_tracks: int = 3) -> None:
+        """Оставляет теги, встреченные у нескольких разных треков.
+
+        Слова из названий одного-двух треков дают шум, а не вкус.
+        """
+        for tag in list(self.tags):
+            if len(self._tag_tracks.get(tag, ())) < min_tracks:
+                del self.tags[tag]
+
     @classmethod
-    def from_connection(cls, con: sqlite3.Connection, now=None, normalize=norm_artist) -> "TasteProfile":
+    def from_connection(
+        cls, con: sqlite3.Connection, now=None, normalize=norm_artist
+    ) -> "TasteProfile":
         rows = con.execute(
-            "SELECT track_id, artist, tags, action, created_at FROM events ORDER BY created_at, rowid")
+            "SELECT track_id, artist, tags, action, created_at FROM events ORDER BY created_at, rowid"
+        )
         return cls.from_rows(rows, now, normalize)
 
     @classmethod
@@ -208,17 +266,29 @@ class TasteProfile:
             con.close()
 
     # --- запросы
-    def is_banned(self, track_id: str, artist_norm: str, now: float | None = None) -> bool:
+    def is_banned(
+        self, track_id: str, artist_norm: str, now: float | None = None
+    ) -> bool:
         now = self.now if now is None else now
         ts = self._dislikes.get(track_id)
         if ts is not None and now - ts < BAN_DAYS * 86400:
             return True
-        return bool(artist_norm) and self._artist_dislikes.get(artist_norm, 0.0) >= ARTIST_BAN_THRESHOLD
+        return (
+            bool(artist_norm)
+            and self._artist_dislikes.get(artist_norm, 0.0) >= ARTIST_BAN_THRESHOLD
+        )
 
     def seeds(self, k_artists=3, k_tags=4, k_tracks=3, mood=()) -> Seeds:
-        arts = [a for a, s in sorted(self.artists.items(), key=lambda kv: -kv[1])[:k_artists] if s > 0]
-        tags = [t for t, s in sorted(self.tags.items(), key=lambda kv: -kv[1])[:k_tags]
-                if s > 0 and t not in IGNORED_TAGS]
+        arts = [
+            a
+            for a, s in sorted(self.artists.items(), key=lambda kv: -kv[1])[:k_artists]
+            if s > 0
+        ]
+        tags = [
+            t
+            for t, s in sorted(self.tags.items(), key=lambda kv: -kv[1])[:k_tags]
+            if s > 0 and t not in IGNORED_TAGS
+        ]
         return Seeds(arts, tags, list(self.liked)[-k_tracks:], list(mood))
 
 
@@ -233,42 +303,78 @@ class Source(Protocol):
 class YouTubeMixSource:
     """Микс YouTube по понравившимся трекам + поиск по исполнителям и тегам (через yt-dlp).
     Сетевая часть здесь не тестировалась: проверьте на своей версии yt-dlp."""
+
     name = "youtube"
     kind = "music"
 
-    def __init__(self, extractor: Callable[[str, int], list] | None = None, max_duration_s: int = 900):
+    def __init__(
+        self,
+        extractor: Callable[[str, int], list] | None = None,
+        max_duration_s: int = 900,
+    ):
         self._extract = extractor or self._yt_dlp_extract
         self.max_duration_s = max_duration_s
 
     @staticmethod
     def _yt_dlp_extract(url: str, limit: int) -> list:
         import yt_dlp  # импорт здесь, чтобы модуль работал и без yt-dlp
-        opts = {"quiet": True, "no_warnings": True, "extract_flat": True,
-                "skip_download": True, "playlistend": limit}
+
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "extract_flat": True,
+            "skip_download": True,
+            "playlistend": limit,
+        }
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
         return list((info or {}).get("entries") or [])
 
     def fetch(self, seeds: Seeds, n: int) -> list:
-        urls = []
+        # (url, дополнительные теги): по ним видно, каким запросом найден трек
+        queries: list[tuple[str, tuple]] = []
         for tid in seeds.track_ids[-2:]:
             if tid.startswith("youtube:"):
                 vid = tid.split(":", 1)[1]
-                urls.append(f"https://www.youtube.com/watch?v={vid}&list=RD{vid}")
-        urls += [f"ytsearch{n}:{a}" for a in seeds.artists[:2]]
-        urls += [f"ytsearch{n}:{t} music" for t in (seeds.mood_tags + seeds.tags)[:2]]
+                queries.append(
+                    (f"https://www.youtube.com/watch?v={vid}&list=RD{vid}", ())
+                )
+        queries += [(f"ytsearch{n}:{a}", ()) for a in seeds.artists[:2]]
+        queries += [
+            (f"ytsearch{n}:{t} music", (t,)) for t in (seeds.mood_tags + seeds.tags)[:2]
+        ]
+        if not queries:
+            return []
+        per_query = max(5, min(int(n), 12))
         out = []
-        for url in urls:
-            try:
-                entries = self._extract(url, n)
-            except Exception as e:  # один плохой запрос не должен ломать остальные
-                log.warning("youtube source: %s -> %s", url, e)
-                continue
-            for e in entries:
-                cand = self._to_candidate(e)
-                if cand:
-                    out.append(cand)
+        with ThreadPoolExecutor(max_workers=min(4, len(queries))) as ex:
+            futures = {
+                ex.submit(self._cached_extract, url, per_query): extra
+                for url, extra in queries
+            }
+            for future, extra in futures.items():
+                try:
+                    entries = future.result()
+                except Exception as e:  # один плохой запрос не ломает остальные
+                    log.warning("youtube source: %s", e)
+                    continue
+                for e in entries:
+                    cand = self._to_candidate(e)
+                    if cand:
+                        if extra:
+                            cand.tags = _split_tags(tuple(cand.tags) + tuple(extra))
+                        out.append(cand)
         return out
+
+    def _cached_extract(self, url: str, limit: int) -> list:
+        """Кэш ответов yt-dlp на 30 минут: повторные сборки волны быстрее."""
+        now = time.time()
+        cached = _EXTRACT_CACHE.get(url)
+        if cached is not None and now - cached[0] < EXTRACT_CACHE_TTL_S:
+            return cached[1]
+        entries = self._extract(url, limit)
+        _EXTRACT_CACHE[url] = (now, entries)
+        return entries
 
     def _to_candidate(self, e: dict) -> Candidate | None:
         vid = e.get("id")
@@ -279,24 +385,45 @@ class YouTubeMixSource:
             return None
         title = e.get("title") or ""
         artist = e.get("artist") or ""
+        confident = bool(artist)
         if not artist and " - " in title:
             artist = title.split(" - ", 1)[0]
+            confident = True
         if not artist:
-            artist = re.sub(r"\s*-\s*Topic$", "", e.get("channel") or e.get("uploader") or "", flags=re.I)
+            # исполнитель угадан по каналу: не доверяем на уровне артиста
+            artist = re.sub(
+                r"\s*-\s*Topic$",
+                "",
+                e.get("channel") or e.get("uploader") or "",
+                flags=re.I,
+            )
+            confident = False
         return Candidate(
-            track_id=f"youtube:{vid}", title=title, artist=artist, tags=e.get("tags") or (),
-            kind="music", source="youtube", duration_ms=int(dur * 1000) if dur else None,
-            url=e.get("url") or f"https://www.youtube.com/watch?v={vid}")
+            track_id=f"youtube:{vid}",
+            title=title,
+            artist=artist,
+            artist_confident=confident,
+            tags=e.get("tags") or (),
+            kind="music",
+            source="youtube",
+            duration_ms=int(dur * 1000) if dur else None,
+            url=e.get("url") or f"https://www.youtube.com/watch?v={vid}",
+        )
 
 
 class RadioBrowserSource:
     """Станции по тегам из radio-browser.info. По умолчанию в волну не попадает (kinds = {"music"}):
     включите "radio" в WaveSettings.kinds."""
+
     name = "radio"
     kind = "radio"
 
-    def __init__(self, base: str = "https://de1.api.radio-browser.info",
-                 http_get_json: Callable[[str], list] | None = None, timeout: float = 8.0):
+    def __init__(
+        self,
+        base: str = "https://de1.api.radio-browser.info",
+        http_get_json: Callable[[str], list] | None = None,
+        timeout: float = 8.0,
+    ):
         self.base = base.rstrip("/")
         self.timeout = timeout
         self._get = http_get_json or self._http_get_json
@@ -304,6 +431,7 @@ class RadioBrowserSource:
     def _http_get_json(self, url: str) -> list:
         import json
         import urllib.request
+
         req = urllib.request.Request(url, headers={"User-Agent": "EngineX-Player/1.0"})
         with urllib.request.urlopen(req, timeout=self.timeout) as r:
             return json.loads(r.read().decode("utf-8"))
@@ -312,8 +440,10 @@ class RadioBrowserSource:
         tags = (seeds.mood_tags + seeds.tags)[:3] or ["pop"]
         out = []
         for tag in tags:
-            url = (f"{self.base}/json/stations/bytag/{quote(tag)}"
-                   f"?limit={n}&hidebroken=true&order=votes&reverse=true")
+            url = (
+                f"{self.base}/json/stations/bytag/{quote(tag)}"
+                f"?limit={n}&hidebroken=true&order=votes&reverse=true"
+            )
             try:
                 stations = self._get(url)
             except Exception as e:
@@ -323,25 +453,38 @@ class RadioBrowserSource:
                 uid = st.get("stationuuid")
                 if not uid:
                     continue
-                out.append(Candidate(
-                    track_id=f"radio:{uid}", title=st.get("name", ""), artist=st.get("name", ""),
-                    tags=st.get("tags") or (), kind="radio", source="radio",
-                    url=st.get("url_resolved") or st.get("url")))
+                out.append(
+                    Candidate(
+                        track_id=f"radio:{uid}",
+                        title=st.get("name", ""),
+                        artist=st.get("name", ""),
+                        tags=st.get("tags") or (),
+                        kind="radio",
+                        source="radio",
+                        url=st.get("url_resolved") or st.get("url"),
+                    )
+                )
         return out
 
 
 # ----------------------------------------------------------------------------- волна
 class Wave:
-    def __init__(self, profile: TasteProfile, sources: Iterable, settings: WaveSettings | None = None,
-                 rng: random.Random | None = None, now: Callable[[], float] = time.time,
-                 timeout: float = 12.0):
+    def __init__(
+        self,
+        profile: TasteProfile,
+        sources: Iterable,
+        settings: WaveSettings | None = None,
+        rng: random.Random | None = None,
+        now: Callable[[], float] = time.time,
+        timeout: float = 12.0,
+    ):
         self.profile = profile
         self.sources = list(sources)
         self.settings = settings or WaveSettings()
         self.rng = rng or random.Random()
         self._now = now
         self.timeout = timeout
-        self.seed_artist: str | None = None            # «похоже на то, что играет сейчас»
+        self.seed_artist: str | None = None  # «похоже на то, что играет сейчас»
         self._served: dict[str, float] = {}
         self._recent_artists: deque = deque(maxlen=max(1, self.settings.artist_gap))
 
@@ -404,8 +547,10 @@ class Wave:
             return f"Вы часто слушаете {c.artist}"
         if any(m in c.tags for m in self.settings.mood_tags):
             return "Под настроение"
-        hits = sorted((t for t in c.tags if t not in IGNORED_TAGS and p.tags.get(t, 0.0) > 0),
-                      key=lambda t: -p.tags[t])
+        hits = sorted(
+            (t for t in c.tags if t not in IGNORED_TAGS and p.tags.get(t, 0.0) > 0),
+            key=lambda t: -p.tags[t],
+        )
         if hits:
             return "Похоже на ваши любимые: " + ", ".join(hits[:2])
         return "Новое для вас"
@@ -419,10 +564,14 @@ class Wave:
         return last is None or now - last >= TRACK_COOLDOWN_S
 
     def _choose(self, group: list, blocked) -> Candidate | None:
-        eligible = [c for c in group if not (c.artist_norm and c.artist_norm in blocked)][:5]
+        eligible = [
+            c for c in group if not (c.artist_norm and c.artist_norm in blocked)
+        ][:5]
         if not eligible:
             return None
-        weights = [math.exp(c.score / 0.5) for c in eligible]   # лучшие чаще, но не всегда
+        weights = [
+            math.exp(c.score / 0.5) for c in eligible
+        ]  # лучшие чаще, но не всегда
         return self.rng.choices(eligible, weights=weights, k=1)[0]
 
     # --- выбор
@@ -433,14 +582,27 @@ class Wave:
             c.score = self.score(c)
             c.reason = self.explain(c)
         fam = sorted((c for c in pool if self._is_familiar(c)), key=lambda c: -c.score)
-        disc = sorted((c for c in pool if not self._is_familiar(c)), key=lambda c: -c.score)
+        disc = sorted(
+            (c for c in pool if not self._is_familiar(c)), key=lambda c: -c.score
+        )
         gap = deque(self._recent_artists, maxlen=max(1, self.settings.artist_gap))
         use_gap = self.settings.artist_gap > 0
+        artist_counts: dict[str, int] = defaultdict(int)
         out = []
         for _ in range(n):
-            order = (disc, fam) if self.rng.random() < self.settings.novelty else (fam, disc)
+            order = (
+                (disc, fam)
+                if self.rng.random() < self.settings.novelty
+                else (fam, disc)
+            )
             chosen = None
-            for blocked in ((gap if use_gap else ()), ()):      # сначала с соблюдением паузы, потом без
+            # не больше двух треков одного исполнителя на пачку
+            saturated = {a for a, k in artist_counts.items() if k >= 2}
+            strict = (set(gap) | saturated) if use_gap else saturated
+            for blocked in (
+                strict,
+                saturated,
+            ):  # сначала с соблюдением паузы, потом без
                 for group in order:
                     chosen = self._choose(group, blocked)
                     if chosen:
@@ -453,6 +615,8 @@ class Wave:
                 if chosen in group:
                     group.remove(chosen)
             out.append(chosen)
+            if chosen.artist_norm:
+                artist_counts[chosen.artist_norm] += 1
             self._served[chosen.track_id] = now
             gap.append(chosen.artist_norm)
         self._recent_artists = gap

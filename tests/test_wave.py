@@ -3,12 +3,22 @@ import sqlite3
 import time
 from types import SimpleNamespace
 
+import pytest
+
 import wave_engine as W
 from wave_engine import (Candidate, RadioBrowserSource, TasteProfile, Wave, WaveSettings, YouTubeMixSource,
                   norm_artist)
 
 NOW = 1_800_000_000.0
 DAY = 86400.0
+
+
+@pytest.fixture(autouse=True)
+def _clear_extract_cache():
+    """Кэш yt-dlp не должен протекать между тестами."""
+    W._EXTRACT_CACHE.clear()
+    yield
+    W._EXTRACT_CACHE.clear()
 
 
 def make_con(rows):
@@ -77,7 +87,7 @@ def test_decay_recent_like_outweighs_old_like():
 
 def test_actions_move_scores_in_expected_direction():
     prof = TasteProfile.from_connection(make_con([
-        ev("yt:1", "A", "complete"), ev("yt:2", "B", "skip"), ev("yt:3", "C", "like", tags="jazz,music")]), now=NOW)
+        ev("yt:1", "A", "complete"), ev("yt:2", "B", "skip"), ev("yt:3", "C", "like", tags="jazz,music"), ev("yt:4", "C", "like", tags="jazz,music"), ev("yt:5", "C", "like", tags="jazz,music")]), now=NOW)
     assert prof.artists["a"] > 0 > prof.artists["b"]
     assert prof.tags["jazz"] > 0 and "music" not in prof.tags     # служебный тег не учитывается
 
@@ -165,7 +175,7 @@ def test_mood_tag_boost_and_reason():
 
 
 def test_explain_variants():
-    rows = [ev("yt:L", "Liked", "like", tags="jazz,music"), ev("yt:L2", "Liked", "like", tags="jazz,music")]
+    rows = [ev("yt:L", "Liked", "like", tags="jazz,music"), ev("yt:L2", "Liked", "like", tags="jazz,music"), ev("yt:L3", "Liked", "like", tags="jazz,music")]
     w = wave_for(rows, [])
     assert "Liked" in w.explain(cand(1, "Liked"))
     assert w.explain(cand(2, "Stranger", tags=("jazz",))).startswith("Похоже на ваши любимые: jazz")
@@ -220,6 +230,41 @@ def test_feedback_like_raises_artist_score():
 
 
 # --------------------------------------------------------------------------- источники
+def test_noisy_tags_filtered():
+    """Тег одного-двух треков - шум и в профиль не идёт."""
+    prof = TasteProfile.from_connection(make_con([ev("yt:1", "A", "like", tags="that,music")]), now=NOW)
+    assert "that" not in prof.tags
+    rows = [ev(f"yt:{i}", "A", "like", tags="jazz,music") for i in range(3)]
+    prof = TasteProfile.from_connection(make_con(rows), now=NOW)
+    assert prof.tags["jazz"] > 0
+
+
+def test_mood_query_tags_candidates():
+    """Трек из запроса по настроению получает этот тег."""
+    def fake_extract(url, limit):
+        return [{"id": "v1", "title": "x", "channel": "Chan", "duration": 100}]
+    src = YouTubeMixSource(extractor=fake_extract)
+    out = src.fetch(W.Seeds(mood_tags=["chill"]), 3)
+    assert out and any("chill" in c.tags for c in out)
+
+
+def test_artist_cap_per_batch():
+    """Не больше двух треков одного исполнителя в пачке."""
+    cands = [cand(i, "Same") for i in range(6)] + [cand(10, "Other")]
+    w = wave_for([], cands)
+    batch = w.pick(cands, 5)
+    assert sum(1 for c in batch if c.artist == "Same") <= 2
+
+
+def test_channel_artist_not_confident():
+    """Исполнитель, угаданный по каналу, не получает вес на уровне артиста."""
+    src = YouTubeMixSource()
+    c = src._to_candidate({"id": "v1", "title": "Song", "channel": "Some Channel", "duration": 100})
+    assert c.artist == "Some Channel"
+    assert c.artist_confident is False
+    assert c.artist_norm == ""
+
+
 def test_youtube_source_maps_entries_and_filters():
     entries = [
         {"id": "aaa", "title": "Roddy Ricch - The Box", "duration": 213},

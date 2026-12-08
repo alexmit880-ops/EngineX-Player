@@ -3580,6 +3580,8 @@ class WaveSourceWrapper:
     def fetch(self, seeds, n: int) -> list:
         candidates = self._source.fetch(seeds, n)
         for candidate in candidates:
+            if not getattr(candidate, "artist_confident", True):
+                continue  # исполнитель угадан по каналу - не трогаем
             try:
                 candidate.artist_norm = self._normalize(candidate.artist)
             except Exception:
@@ -6963,6 +6965,7 @@ class MusicWidget(QMainWindow):
         self._events.import_seed(self._liked_songs, self._play_history)
         self._play_event_id = 0
         self._play_log_song: Optional[Song] = None
+        self._user_switched = False
         self._view = "search"
         self._library_category = "liked"
         self._home_loaded = False
@@ -8614,7 +8617,12 @@ class MusicWidget(QMainWindow):
             except Exception:
                 played = 0
             self._events.finish(self._play_event_id, played)
-            self._wave_feedback("skip" if played < 30000 else "complete")
+            # пропуск засчитываем только по явной кнопке «Следующий/Назад»
+            if self._user_switched and played < 30000:
+                self._wave_feedback("skip")
+            elif played >= 30000:
+                self._wave_feedback("complete")
+        self._user_switched = False
         self._play_event_id = 0
         self._play_log_song = None
 
@@ -8773,6 +8781,7 @@ class MusicWidget(QMainWindow):
         self._start_download(self.current_song)
 
     def _prev(self) -> None:
+        self._user_switched = True
         while self._back_stack:
             song = self._back_stack.pop()
             if not self.current_song or song.video_id != self.current_song.video_id:
@@ -8795,6 +8804,7 @@ class MusicWidget(QMainWindow):
         return None
 
     def _next(self) -> None:
+        self._user_switched = True
         # сначала очередь радио/микса, потом похожие
         song = self._take_next_from_radio_queue() or self._take_next_similar()
         if song:
@@ -8857,6 +8867,7 @@ class MusicWidget(QMainWindow):
         self.settings.setValue("wave_novelty", self._wave_novelty)
         if self._wave is not None:
             self._wave.settings.novelty = self._wave_novelty
+        self._reset_wave_queue()
 
     def _toggle_wave_mood(self, tag: str, enabled: bool) -> None:
         if enabled and tag not in self._wave_mood:
@@ -8866,6 +8877,17 @@ class MusicWidget(QMainWindow):
         self.settings.setValue("wave_mood", ",".join(self._wave_mood))
         if self._wave is not None:
             self._wave.settings.mood_tags = tuple(self._wave_mood)
+        self._reset_wave_queue()
+
+    def _reset_wave_queue(self) -> None:
+        """Смена настроения/новизны: будущее очереди пересобирается заново."""
+        if not self._wave_enabled:
+            return
+        self._radio_queue.clear()
+        self._clear_prefetch()
+        if not self._video_active:
+            self.lbl_status.setText("Моя волна: обновляю подборку…")
+        self._refill_wave_async()
 
     def _start_wave(self) -> None:
         """Включает «Мою волну»: очередь наполняется из wave_engine."""
