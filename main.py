@@ -1031,6 +1031,14 @@ def _thumb_cache_dir() -> Path:
     return _THUMB_CACHE_DIR
 
 
+def cover_letter(title: str) -> str:
+    """Буква для заглушки обложки (не цифра из начала названия)."""
+    for ch in title or "":
+        if ch.isalnum() and not ch.isdigit():
+            return ch.upper()
+    return ((title or "?")[:1].upper()) or "?"
+
+
 def thumbnail_url(song: Song) -> str:
     """Ссылка на превью: сохранённая у трека или стандартная у YouTube."""
     if song.thumbnail:
@@ -4493,7 +4501,7 @@ class SongRow(QFrame):
         hue = (sum(ord(c) for c in song.title) * 37) % 360
         r1, g1, b1 = colorsys.hls_to_rgb(hue / 360.0, 0.34, 0.5)
         r2, g2, b2 = colorsys.hls_to_rgb(((hue + 40) % 360) / 360.0, 0.22, 0.55)
-        self.tile = QLabel((song.title or "?")[:1].upper())
+        self.tile = QLabel(cover_letter(song.title))
         self.tile.setFixedSize(36, 36)
         self.tile.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.tile.setStyleSheet(
@@ -8254,6 +8262,30 @@ class MusicWidget(QMainWindow):
         mood_row.addStretch()
         home_lay.addLayout(mood_row)
 
+        # «Недавно играли»: горизонтальная карусель с крупными обложками
+        recent_head = QLabel("Недавно играли")
+        recent_head.setStyleSheet(
+            "color:#cfcfd8; font-size:12px; font-weight:600; letter-spacing:1px;"
+        )
+        home_lay.addWidget(recent_head)
+        self.recent_scroll = QScrollArea()
+        self.recent_scroll.setWidgetResizable(True)
+        self.recent_scroll.setFixedHeight(180)
+        self.recent_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.recent_scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.recent_scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+        )
+        recent_inner = QWidget()
+        recent_inner.setStyleSheet("background: transparent;")
+        self.recent_row = QHBoxLayout(recent_inner)
+        self.recent_row.setContentsMargins(0, 0, 6, 0)
+        self.recent_row.setSpacing(8)
+        self.recent_scroll.setWidget(recent_inner)
+        home_lay.addWidget(self.recent_scroll)
+
         self.lbl_home_top = QLabel("Топ треки")
         self.lbl_home_top.setStyleSheet(
             "color:#aaa; font-size:11px; font-weight:600; letter-spacing:1px;"
@@ -8784,6 +8816,7 @@ class MusicWidget(QMainWindow):
         if library:
             self._show_library(self._library_category)
         elif home:
+            self._refresh_recent_carousel()
             if not self._home_loaded:
                 self._load_home_feed()
         else:
@@ -8816,13 +8849,80 @@ class MusicWidget(QMainWindow):
             self.home_list.add_song(song)
         self._home_playlists = list(playlists)
         self.home_picks.clear()
-        history = QListWidgetItem("🕘  Недавно играли")
-        history.setData(Qt.ItemDataRole.UserRole, "__history__")
-        self.home_picks.addItem(history)
+        # история теперь в карусели «Недавно играли», дублировать не нужно
         for pick in playlists:
             item = QListWidgetItem(f"▶  {pick['title']}")
             item.setData(Qt.ItemDataRole.UserRole, pick["id"])
             self.home_picks.addItem(item)
+
+    def _refresh_recent_carousel(self) -> None:
+        """Пересобирает карусель «Недавно играли»."""
+        if not hasattr(self, "recent_row"):
+            return
+        while self.recent_row.count():
+            entry = self.recent_row.takeAt(0)
+            widget = entry.widget()
+            if widget is not None:
+                widget.deleteLater()
+        songs = self._play_history[:12]
+        if not songs:
+            hint = QLabel("Здесь появятся недавно игравшие треки")
+            hint.setStyleSheet("color:#70707d; font-size:12px;")
+            self.recent_row.addWidget(hint)
+            return
+        for song in songs:
+            self.recent_row.addWidget(self._make_track_card(song))
+        self.recent_row.addStretch(1)
+
+    def _make_track_card(self, song: Song) -> QWidget:
+        """Карточка карусели: крупная обложка + название и исполнитель."""
+        card = QFrame()
+        card.setFixedSize(124, 162)
+        card.setCursor(Qt.CursorShape.PointingHandCursor)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(2, 2, 2, 2)
+        lay.setSpacing(3)
+        cover = QLabel()
+        cover.setFixedSize(120, 120)
+        cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        cover.setStyleSheet(
+            "border-radius:10px; background:#1f1f26; color:#888; font-size:26px;"
+        )
+        cover.setText(cover_letter(song.title))
+        lay.addWidget(cover)
+        title = QLabel()
+        title.setStyleSheet("color:#e8e8ef; font-size:11px;")
+        title.setText(
+            title.fontMetrics().elidedText(song.title, Qt.TextElideMode.ElideRight, 118)
+        )
+        title.setToolTip(song.title)
+        lay.addWidget(title)
+        artist = QLabel()
+        artist.setStyleSheet("color:#70707d; font-size:10px;")
+        artist.setText(
+            artist.fontMetrics().elidedText(
+                song.artists or "", Qt.TextElideMode.ElideRight, 118
+            )
+        )
+        lay.addWidget(artist)
+        url = thumbnail_url(song)
+        if url:
+            loader = thumbnail_loader()
+
+            def apply_cover(found: str, image, wanted=url, label=cover) -> None:
+                if found != wanted or image is None:
+                    return
+                pixmap = rounded_pixmap(image, 120, 10)
+                if not pixmap.isNull():
+                    label.setPixmap(pixmap)
+                    label.setText("")
+
+            loader.loaded.connect(apply_cover)
+            loader.request(url)
+        card.mousePressEvent = lambda event, s=song: (
+            self._play_song(s) if event.button() == Qt.MouseButton.LeftButton else None
+        )
+        return card
 
     def _on_home_pick(self, item) -> None:
         playlist_id = item.data(Qt.ItemDataRole.UserRole)
