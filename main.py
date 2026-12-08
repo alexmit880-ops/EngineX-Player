@@ -87,6 +87,8 @@ except Exception:  # pragma: no cover
 from PIL import Image
 import requests
 
+import wave_engine
+
 # ---------- опциональные зависимости ----------
 try:
     from ytmusicapi import YTMusic
@@ -123,6 +125,13 @@ ENVELOPE_RATE = 8000  # Гц для анализа громкости
 ENVELOPE_WINDOW = 0.05  # окно анализа (50 мс)
 VIDEO_MAX_HEIGHT = 1080
 VIDEO_QUALITY_LEVELS = ("auto", "360p", "480p", "720p", "1080p", "Максимум")
+WAVE_MOODS = (
+    ("Бодро", "energetic"),
+    ("Спокойно", "chill"),
+    ("Фокус", "focus"),
+    ("Вечеринка", "party"),
+    ("Ночь", "night"),
+)
 VIDEO_OUTPUT_EXTS = (".playable.mp4", ".mp4", ".mkv", ".webm", ".mov")
 AUDIO_CACHE_EXTS = (".opus", ".webm", ".m4a", ".mp3", ".ogg", ".aac", ".flac", ".wav")
 AUDIO_CACHE_BYTES = 2_000_000_000  # 2 ГБ на оригиналы звука
@@ -361,6 +370,41 @@ def mark_liked_songs(songs: list[Song], liked_ids: set[str]) -> list[Song]:
         copy.liked = song.video_id in liked_ids
         out.append(copy)
     return out
+
+
+def song_from_wave_candidate(candidate) -> Optional[Song]:
+    """Кандидат из wave_engine -> Song приложения."""
+    track_id = str(getattr(candidate, "track_id", "") or "")
+    if ":" not in track_id:
+        return None
+    source, media_id = track_id.split(":", 1)
+    if not media_id:
+        return None
+    title = str(getattr(candidate, "title", "") or "Без названия")
+    artist = str(getattr(candidate, "artist", "") or "")
+    url = getattr(candidate, "url", None) or None
+    duration_ms = getattr(candidate, "duration_ms", None)
+    if source == "youtube":
+        song = Song(media_id, title, artists=artist, source="youtube")
+    elif source == "radio":
+        song = Song(
+            media_id,
+            title,
+            artists=artist or "Интернет-радио",
+            source="radio",
+            source_url=url,
+        )
+    else:
+        song = Song(
+            media_id,
+            title,
+            artists=artist,
+            source="url",
+            source_url=url,
+        )
+    if duration_ms:
+        song.duration = format_ms(int(duration_ms))
+    return song
 
 
 class EventLog:
@@ -3522,6 +3566,42 @@ class UrlResolveWorker(QThread):
             self.finished.emit((self.url, info, None))
         except Exception as exc:
             self.finished.emit((self.url, None, str(exc)))
+
+
+class WaveSourceWrapper:
+    """Приводит исполнителей кандидатов к той же нормализации, что в журнале."""
+
+    def __init__(self, source, normalize) -> None:
+        self._source = source
+        self._normalize = normalize
+        self.name = getattr(source, "name", type(source).__name__)
+        self.kind = getattr(source, "kind", "music")
+
+    def fetch(self, seeds, n: int) -> list:
+        candidates = self._source.fetch(seeds, n)
+        for candidate in candidates:
+            try:
+                candidate.artist_norm = self._normalize(candidate.artist)
+            except Exception:
+                continue
+        return candidates
+
+
+class WaveWorker(QThread):
+    """Собирает следующую порцию «Моей волны» (сеть в фоне)."""
+
+    finished = pyqtSignal(object)  # list[Candidate] | Exception
+
+    def __init__(self, wave, count: int = 8) -> None:
+        super().__init__()
+        self.wave = wave
+        self.count = count
+
+    def run(self) -> None:
+        try:
+            self.finished.emit(self.wave.next_batch(self.count))
+        except Exception as exc:
+            self.finished.emit(exc)
 
 
 class StreamResolveWorker(QThread):
@@ -6937,6 +7017,17 @@ class MusicWidget(QMainWindow):
         self._prefetched_file: Optional[str] = None
         self._prefetch_worker: Optional[DownloadWorker] = None
         self._prefetch_gen = 0
+        # «Моя волна»: профиль вкуса и очередь из wave_engine
+        self._wave = None
+        self._wave_worker: Optional[WaveWorker] = None
+        self._wave_enabled = False
+        self._wave_candidates: dict = {}
+        self._wave_novelty = float(self.settings.value("wave_novelty", 0.3) or 0.3)
+        self._wave_mood = [
+            tag
+            for tag in str(self.settings.value("wave_mood", "") or "").split(",")
+            if tag
+        ]
         self._local_video_worker: Optional[VideoPrepareWorker] = None
         self._video_pending_id: Optional[str] = None
         self._audio_dir = str(Path(self._temp_dir) / "audio")
@@ -7512,6 +7603,53 @@ class MusicWidget(QMainWindow):
         home_head.addStretch()
         home_head.addWidget(self.btn_home_refresh)
         home_lay.addLayout(home_head)
+
+        # «Моя волна»: бесконечный поток по вкусу
+        wave_row = QHBoxLayout()
+        self.btn_wave = QPushButton("▶  Моя волна")
+        self.btn_wave.setFixedHeight(38)
+        self.btn_wave.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_wave.setToolTip("Бесконечный поток по вашим вкусам")
+        self.btn_wave.setStyleSheet(
+            "QPushButton { background: qlineargradient(x1:0,y1:0,x2:1,y2:0,"
+            " stop:0 #f43f5e, stop:1 #7c3aed); color:#fff; border:none;"
+            " border-radius:19px; font-weight:700; font-size:13px; }"
+            "QPushButton:hover { background:#fb5873; }"
+        )
+        self.btn_wave.clicked.connect(self._start_wave)
+        wave_row.addWidget(self.btn_wave, 1)
+        self.lbl_novelty = QLabel("Знакомое")
+        self.lbl_novelty.setStyleSheet("color:#a6a6b3; font-size:11px;")
+        self.slider_novelty = QSlider(Qt.Orientation.Horizontal)
+        self.slider_novelty.setRange(0, 100)
+        self.slider_novelty.setValue(int(self._wave_novelty * 100))
+        self.slider_novelty.setFixedWidth(90)
+        self.slider_novelty.setToolTip("Больше вправо — больше новых треков")
+        self.slider_novelty.valueChanged.connect(self._on_novelty_changed)
+        wave_row.addWidget(self.lbl_novelty)
+        wave_row.addWidget(self.slider_novelty)
+        home_lay.addLayout(wave_row)
+        mood_row = QHBoxLayout()
+        mood_row.setSpacing(6)
+        self._mood_buttons: dict = {}
+        for label, tag in WAVE_MOODS:
+            chip = QPushButton(label)
+            chip.setCheckable(True)
+            chip.setChecked(tag in self._wave_mood)
+            chip.setFixedHeight(24)
+            chip.setStyleSheet(
+                "QPushButton { color:#a6a6b3; background:rgba(255,255,255,0.06);"
+                " border:1px solid rgba(255,255,255,0.10); border-radius:12px;"
+                " font-size:11px; padding: 0 10px; }"
+                "QPushButton:checked { color:#fff; background:rgba(244,63,94,0.25);"
+                " border-color:#f43f5e; }"
+            )
+            chip.toggled.connect(lambda on, t=tag: self._toggle_wave_mood(t, on))
+            self._mood_buttons[tag] = chip
+            mood_row.addWidget(chip)
+        mood_row.addStretch()
+        home_lay.addLayout(mood_row)
+
         self.lbl_home_top = QLabel("Топ треки")
         self.lbl_home_top.setStyleSheet(
             "color:#aaa; font-size:11px; font-weight:600; letter-spacing:1px;"
@@ -8412,6 +8550,7 @@ class MusicWidget(QMainWindow):
         self.lbl_now_title.setText(song.title)
         self.lbl_now_artists.setText(song.artists or "—")
         self.lbl_now_album.setText(song.album or "")
+        self._show_wave_reason(song)
         self._set_like_icon(song.liked)
         self.btn_dislike.blockSignals(True)
         self.btn_dislike.setChecked(song.disliked)
@@ -8460,6 +8599,7 @@ class MusicWidget(QMainWindow):
                 else 0
             )
             self._events.finish(self._play_event_id, duration, "complete")
+            self._wave_feedback("complete")
         else:
             played = 0
             try:
@@ -8474,6 +8614,7 @@ class MusicWidget(QMainWindow):
             except Exception:
                 played = 0
             self._events.finish(self._play_event_id, played)
+            self._wave_feedback("skip" if played < 30000 else "complete")
         self._play_event_id = 0
         self._play_log_song = None
 
@@ -8687,8 +8828,112 @@ class MusicWidget(QMainWindow):
             self._radio_waiting = False
             self.lbl_status.setText("Радио выключено")
 
+    def _wave_settings(self):
+        return wave_engine.WaveSettings(
+            novelty=self._wave_novelty,
+            mood_tags=tuple(self._wave_mood),
+        )
+
+    def _ensure_wave(self):
+        if self._wave is None:
+            profile = wave_engine.TasteProfile.from_db(
+                self._events.path, normalize=normalize_artist
+            )
+            self._wave = wave_engine.Wave(
+                profile,
+                [
+                    WaveSourceWrapper(wave_engine.YouTubeMixSource(), normalize_artist),
+                    WaveSourceWrapper(
+                        wave_engine.RadioBrowserSource(), normalize_artist
+                    ),
+                ],
+                self._wave_settings(),
+                timeout=30.0,
+            )
+        return self._wave
+
+    def _on_novelty_changed(self, value: int) -> None:
+        self._wave_novelty = value / 100.0
+        self.settings.setValue("wave_novelty", self._wave_novelty)
+        if self._wave is not None:
+            self._wave.settings.novelty = self._wave_novelty
+
+    def _toggle_wave_mood(self, tag: str, enabled: bool) -> None:
+        if enabled and tag not in self._wave_mood:
+            self._wave_mood.append(tag)
+        elif not enabled and tag in self._wave_mood:
+            self._wave_mood.remove(tag)
+        self.settings.setValue("wave_mood", ",".join(self._wave_mood))
+        if self._wave is not None:
+            self._wave.settings.mood_tags = tuple(self._wave_mood)
+
+    def _start_wave(self) -> None:
+        """Включает «Мою волну»: очередь наполняется из wave_engine."""
+        self._wave_enabled = True
+        self._radio_enabled = True
+        self.btn_radio.blockSignals(True)
+        self.btn_radio.setChecked(True)
+        self.btn_radio.blockSignals(False)
+        self._radio_queue.clear()
+        self._radio_waiting = True  # первый готовый трек запустится сам
+        self._clear_prefetch()
+        self.lbl_status.setText("Моя волна: собираю треки…")
+        self._refill_wave_async()
+
+    def _refill_wave_async(self) -> None:
+        if self._wave_worker is not None and self._wave_worker.isRunning():
+            return
+        wave = self._ensure_wave()
+        self._wave_worker = WaveWorker(wave, 8)
+        self._wave_worker.finished.connect(self._on_wave_ready)
+        self._track_worker(self._wave_worker)
+        self._wave_worker.start()
+
+    def _on_wave_ready(self, result) -> None:
+        if isinstance(result, Exception):
+            self.lbl_status.setText(f"Волна: {result}")
+            return
+        added = 0
+        for candidate in result:
+            song = song_from_wave_candidate(candidate)
+            if song is None:
+                continue
+            self._wave_candidates[song.video_id] = candidate
+            self._radio_queue.append(song)
+            added += 1
+        log_video(f"wave: added {added} tracks")
+        if self._radio_waiting and not self._video_active and self._radio_queue:
+            self._radio_waiting = False
+            self._play_next_radio(refetch=False)
+        elif added == 0 and not self._radio_queue:
+            self.lbl_status.setText("Волна: пока нет новых треков")
+
+    def _show_wave_reason(self, song: Song) -> None:
+        """Показывает, почему волна выбрала этот трек."""
+        if not self._wave_enabled:
+            return
+        candidate = self._wave_candidates.get(song.video_id)
+        reason = getattr(candidate, "reason", "") if candidate is not None else ""
+        if reason:
+            self.lbl_now_album.setText(f"Моя волна · {reason}")
+
+    def _wave_feedback(self, action: str) -> None:
+        if not self._wave_enabled or self._wave is None or not self.current_song:
+            return
+        candidate = self._wave_candidates.get(self.current_song.video_id)
+        if candidate is None:
+            return
+        try:
+            self._wave.feedback(candidate, action)
+        except Exception:
+            return
+        log_video(f"wave feedback {action} {self.current_song.video_id}")
+
     def _refill_radio_queue_async(self) -> None:
         if not self._radio_enabled:
+            return
+        if self._wave_enabled:
+            self._refill_wave_async()
             return
         if (
             getattr(self, "_radio_refill_worker", None)
@@ -8808,6 +9053,7 @@ class MusicWidget(QMainWindow):
         self._prefetched_file = None
         if self._radio_queue and self._radio_queue[0].video_id == song.video_id:
             self._radio_queue.pop(0)
+        self._finish_play_log(complete=True)
         self.current_song = song
         for _song_list in (self.list_results, self.list_similar):
             _song_list.set_playing(song.video_id)
@@ -8817,6 +9063,7 @@ class MusicWidget(QMainWindow):
         self.lbl_now_artists.setText(song.artists or "—")
         self.lbl_now_album.setText(song.album or "")
         self._set_play_icon(True)
+        self._show_wave_reason(song)
         self.lbl_status.setText("Играет")
         self._remember_played(song)
         self._cover_loader = CoverLoader(song, COVER_SIZE, self.service)
@@ -8830,7 +9077,6 @@ class MusicWidget(QMainWindow):
                 self._start_envelope(song.video_id, path)
         if self._radio_enabled and len(self._radio_queue) < 5:
             self._refill_radio_queue_async()
-        self._finish_play_log(complete=True)
         self._begin_play_log(song)
 
     def _on_stream_metadata(self, title: str) -> None:
@@ -8884,6 +9130,7 @@ class MusicWidget(QMainWindow):
         self._liked_songs = set_liked_in_list(self._liked_songs, song, song.liked)
         self._save_liked_songs()
         self._events.add(song, "like" if song.liked else "unlike")
+        self._wave_feedback("like" if song.liked else "unlike")
         self._set_like_icon(song.liked)
         self.lbl_status.setText("В понравившихся" if song.liked else "")
         if getattr(self, "_showing_liked", False):
@@ -8910,6 +9157,7 @@ class MusicWidget(QMainWindow):
             self._disliked_songs.insert(0, song)
         self._save_disliked_songs()
         self._events.add(song, "dislike" if song.disliked else "undislike")
+        self._wave_feedback("dislike" if song.disliked else "undislike")
         self.btn_dislike.setChecked(song.disliked)
         self.lbl_status.setText("Больше не рекомендую" if song.disliked else "")
         if self._view == "library":

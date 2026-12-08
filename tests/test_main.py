@@ -1657,6 +1657,26 @@ def test_draw_icon_hidpi(qapp):
     assert main.draw_icon("play", 24, dpr=1.0) is not pixmap
 
 
+def test_song_from_wave_candidate():
+    """Кандидат волны превращается в Song с тем же track_id."""
+    from wave_engine import Candidate
+
+    song = main.song_from_wave_candidate(
+        Candidate(track_id="youtube:abc", title="T", artist="A", duration_ms=225000)
+    )
+    assert song is not None
+    assert song.video_id == "abc" and song.source == "youtube"
+    assert song.duration == "3:45"
+    assert song.track_id == "youtube:abc"
+    radio = main.song_from_wave_candidate(
+        Candidate(track_id="radio:uuid", title="Station", artist="", url="http://s")
+    )
+    assert radio is not None
+    assert radio.source == "radio" and radio.source_url == "http://s"
+    assert radio.artists == "Интернет-радио"
+    assert main.song_from_wave_candidate(Candidate(track_id="bad")) is None
+
+
 def test_song_track_model():
     """Единое описание трека: id, тип, нормализованный исполнитель, теги."""
     song = main.Song("abc", "Song", artists="The Weeknd feat. X")
