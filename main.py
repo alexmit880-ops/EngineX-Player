@@ -6448,11 +6448,16 @@ class LyricsScreen(QWidget):
         self.slider_vol.setValue(value)  # valueChanged -> _set_video_volume
         self.set_video_status(f"Громкость {value}%")
 
+    def has_content(self) -> bool:
+        """Есть ли что показывать: видео, текст или субтитры."""
+        return self._video_active or bool(self._timed) or self.list_lyrics.count() > 0
+
     def _sync_presence(self) -> None:
         """Панель скрывается совсем, когда показывать нечего (нет видео и текста)."""
-        has_content = (
-            self._video_active or bool(self._timed) or self.list_lyrics.count() > 0
-        )
+        has_content = self.has_content()
+        update_split = getattr(self.window(), "_update_main_split_visibility", None)
+        if update_split is not None:
+            update_split()
         if has_content == self.isVisible():
             return
         self.setVisible(has_content)
@@ -7043,6 +7048,107 @@ class ResizeGrip(QWidget):
         super().mouseReleaseEvent(event)
 
 
+class HeroBanner(QFrame):
+    """Большой баннер «Продолжить слушать» с размытой обложкой трека."""
+
+    play_clicked = pyqtSignal()
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName("hero")
+        self.setFixedHeight(180)
+        self.song: Optional[Song] = None
+        self._image: Optional[QImage] = None
+        self._thumb_url = ""
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 16)
+        lay.setSpacing(6)
+        self.lbl_kind = QLabel("ВОЛНА")
+        self.lbl_kind.setStyleSheet(
+            "color: rgba(255,255,255,0.65); font-size:10px;"
+            " font-weight:700; letter-spacing:2px;"
+        )
+        self.lbl_title = QLabel("Моя волна")
+        self.lbl_title.setStyleSheet("color:#fff; font-size:22px; font-weight:800;")
+        self.lbl_sub = QLabel("Бесконечный поток по вашему вкусу")
+        self.lbl_sub.setStyleSheet("color: rgba(255,255,255,0.75); font-size:12px;")
+        self.btn_play = QPushButton(" Слушать")
+        set_button_icon(self.btn_play, "play", 14, "#111111")
+        self.btn_play.setFixedHeight(32)
+        self.btn_play.setFixedWidth(124)
+        self.btn_play.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_play.setStyleSheet(
+            "QPushButton { background:#ffffff; color:#111111; border:none;"
+            " border-radius:16px; font-size:12px; font-weight:700; }"
+            "QPushButton:hover { background:#e6e6e6; }"
+        )
+        self.btn_play.clicked.connect(self.play_clicked.emit)
+        lay.addWidget(self.lbl_kind)
+        lay.addWidget(self.lbl_title)
+        lay.addWidget(self.lbl_sub)
+        lay.addStretch()
+        lay.addWidget(self.btn_play, 0, Qt.AlignmentFlag.AlignLeft)
+
+    def set_track(self, song: Optional[Song]) -> None:
+        """Обновляет баннер: обложка, название, кнопка."""
+        self.song = song
+        if song is None:
+            self.lbl_kind.setText("ВОЛНА")
+            self.lbl_title.setText("Моя волна")
+            self.lbl_sub.setText("Бесконечный поток по вашему вкусу")
+            self._image = None
+            self._thumb_url = ""
+            self.update()
+            return
+        self.lbl_kind.setText("ПРОДОЛЖИТЬ")
+        self.lbl_title.setText(song.title or "Без названия")
+        self.lbl_sub.setText(song.artists or "")
+        url = thumbnail_url(song)
+        if url and url != self._thumb_url:
+            self._thumb_url = url
+            loader = thumbnail_loader()
+            loader.loaded.connect(self._on_image)
+            loader.request(url)
+
+    def _on_image(self, url: str, image) -> None:
+        if url != self._thumb_url or image is None:
+            return
+        self._image = image
+        self.update()
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = self.rect()
+        clip = QPainterPath()
+        clip.addRoundedRect(QRectF(rect), 14, 14)
+        painter.setClipPath(clip)
+        if self._image is not None and not self._image.isNull():
+            # дешёвое «размытие»: сильно уменьшить и растянуть обратно
+            small = self._image.scaled(
+                max(1, rect.width() // 20),
+                max(1, rect.height() // 20),
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            big = small.scaled(
+                rect.size(),
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            painter.drawImage(rect, big)
+        gradient = QLinearGradient(0, 0, rect.width(), rect.height())
+        gradient.setColorAt(0.0, QColor(10, 10, 14, 230))
+        gradient.setColorAt(0.55, QColor(10, 10, 14, 160))
+        gradient.setColorAt(1.0, QColor(124, 58, 237, 150))
+        painter.fillRect(rect, gradient)
+        painter.end()
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        self.update()
+
+
 class IptvDialog(QDialog):
     """IPTV: M3U-плейлист из файла или ссылки, фильтр и запуск канала."""
 
@@ -7445,6 +7551,8 @@ class MusicWidget(QMainWindow):
         self._build_tray()
         self._check_dependencies()
         self._show_history()
+        if self._play_history:
+            self.hero.set_track(self._play_history[0])
 
         # радио: следим за окончанием трека
         self._radio_timer = QTimer(self)
@@ -8095,6 +8203,10 @@ class MusicWidget(QMainWindow):
         home_head.addStretch()
         home_head.addWidget(self.btn_home_refresh)
         home_lay.addLayout(home_head)
+        # hero-баннер: заполняет место и «продаёт» контент
+        self.hero = HeroBanner()
+        self.hero.play_clicked.connect(self._hero_play)
+        home_lay.addWidget(self.hero)
 
         # «Моя волна»: бесконечный поток по вкусу
         wave_row = QHBoxLayout()
@@ -8259,6 +8371,18 @@ class MusicWidget(QMainWindow):
         super().resizeEvent(event)
         self._position_grips()
         self._apply_responsive_layout()
+
+    def _update_main_split_visibility(self) -> None:
+        """Сплиттер видео/списков прячется, когда в нём нечего показывать."""
+        if not hasattr(self, "main_split"):
+            return
+        if self._compact:
+            self.main_split.show()
+            return
+        has_video = (
+            self._lyrics_screen is not None and self._lyrics_screen.has_content()
+        )
+        self.main_split.setVisible(has_video or self._view == "search")
 
     def _apply_responsive_layout(self) -> None:
         """Адаптив: на широком окне видео слева, списки справа.
@@ -8656,6 +8780,7 @@ class MusicWidget(QMainWindow):
         # строка фильтров относится только к результатам поиска
         self._filter_allowed = not home and not library
         self._update_filter_counts()
+        self._update_main_split_visibility()
         if library:
             self._show_library(self._library_category)
         elif home:
@@ -9018,6 +9143,8 @@ class MusicWidget(QMainWindow):
         """Играет прямой поток (видео через mpv-панель, иначе аудио)."""
         self._clear_prefetch()
         self.current_song = song
+        if hasattr(self, "hero"):
+            self.hero.set_track(song)
         self.lbl_now_title.setText(song.title)
         self.lbl_now_artists.setText(song.artists or song.source_url or "")
         self.lbl_now_album.setText("")
@@ -9130,6 +9257,8 @@ class MusicWidget(QMainWindow):
             self._lyrics_screen.stop_video()
             self._video_active = False
         self._remember_played(song)
+        if hasattr(self, "hero"):
+            self.hero.set_track(song)
         self.lbl_now_title.setStyleSheet("color:#fff; font-weight:700; font-size:14px;")
         self.lbl_now_title.setText(song.title)
         self.lbl_now_artists.setText(song.artists or "—")
@@ -9474,6 +9603,14 @@ class MusicWidget(QMainWindow):
             self.lbl_status.setText("Моя волна: обновляю подборку…")
         self._refill_wave_async()
 
+    def _hero_play(self) -> None:
+        """Кнопка hero: продолжить последний трек или запустить волну."""
+        song = getattr(self.hero, "song", None)
+        if song is not None:
+            self._play_song(song, _push_back=False)
+        else:
+            self._start_wave()
+
     def _start_wave(self) -> None:
         """Включает «Мою волну»: очередь наполняется из wave_engine."""
         self._wave_enabled = True
@@ -9697,6 +9834,8 @@ class MusicWidget(QMainWindow):
             _song_list.set_playing(song.video_id)
         song.liked = song.video_id in self._liked_ids()
         self._set_like_icon(song.liked)
+        if hasattr(self, "hero"):
+            self.hero.set_track(song)
         self.lbl_now_title.setStyleSheet("color:#fff; font-weight:700; font-size:14px;")
         self.lbl_now_title.setText(song.title)
         self.lbl_now_artists.setText(song.artists or "—")
@@ -10661,6 +10800,7 @@ class MusicWidget(QMainWindow):
             self.main_split.setHandleWidth(8)
             if getattr(self, "_compact_split_sizes", None):
                 self.main_split.setSizes(self._compact_split_sizes)
+        self._update_main_split_visibility()
         self._compact_anim = QPropertyAnimation(self, b"maximumHeight")
         self._compact_anim.setDuration(250)
         self._compact_anim.setEasingCurve(QEasingCurve.Type.InOutQuad)
