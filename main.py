@@ -75,6 +75,7 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QDoubleSpinBox,
     QScrollArea,
+    QToolButton,
 )
 
 try:
@@ -3853,6 +3854,8 @@ class AudioPlayer:
         self._stream_proc = None  # subprocess.Popen для ffplay
         self._job = _create_kill_on_close_job()
         self._paused = False
+        self._volume = 100
+        self._muted = False
         if _HAS_PYGAME:
             try:
                 pygame.mixer.init()
@@ -3959,9 +3962,18 @@ class AudioPlayer:
                 proc.kill()
 
     def set_volume(self, value: int) -> None:
+        self._volume = max(0, min(100, int(value)))
         if self._mixer:
             with contextlib.suppress(Exception):
-                self._mixer.music.set_volume(max(0.0, min(1.0, value / 100)))
+                self._mixer.music.set_volume(self._volume / 100)
+
+    def toggle_mute(self) -> bool:
+        """Переключает mute. True - теперь без звука."""
+        self._muted = not getattr(self, "_muted", False)
+        if self._mixer:
+            with contextlib.suppress(Exception):
+                self._mixer.music.set_volume(0.0 if self._muted else self._volume / 100)
+        return self._muted
 
     def toggle_pause(self) -> None:
         if not self._mixer:
@@ -4159,6 +4171,13 @@ class MpvAudioPlayer(QObject):
         if self._engine is not None:
             self._engine.set_volume(self._volume)
 
+    def toggle_mute(self) -> bool:
+        """Переключает mute. True - теперь без звука."""
+        self._muted = not getattr(self, "_muted", False)
+        if self._engine is not None:
+            self._engine.set_property("mute", self._muted)
+        return self._muted
+
     def toggle_pause(self) -> None:
         if self._engine is None:
             return
@@ -4215,6 +4234,7 @@ class SongListWidget(NoChainList):
         super().__init__()
         self._songs: list[Song] = []
         self._kind_filter = ""
+        self._sort_key = ""
         self._playing_id: Optional[str] = None
         self._placeholder: Optional[QListWidgetItem] = None
         self.itemClicked.connect(self._on_item_clicked)
@@ -4239,6 +4259,9 @@ class SongListWidget(NoChainList):
 
     def add_song(self, song: Song) -> None:
         self._songs.append(song)
+        if self._sort_key:
+            self._rebuild()
+            return
         if not self._kind_filter or song.kind == self._kind_filter:
             self._add_row(song)
         self.content_changed.emit()
@@ -4269,9 +4292,25 @@ class SongListWidget(NoChainList):
     def set_kind_filter(self, kind: str) -> None:
         """Показывает только Музыку / Видео / Радио / ТВ (пусто - все)."""
         self._kind_filter = kind or ""
+        self._rebuild()
+
+    def set_sort(self, key: str) -> None:
+        """Сортировка: пусто - как пришло, title, artist или duration."""
+        self._sort_key = key or ""
+        self._rebuild()
+
+    def _rebuild(self) -> None:
+        """Пересобирает видимые строки из полного набора (фильтр + сортировка)."""
         self._placeholder = None
         super().clear()
-        for song in self._songs:
+        songs = list(self._songs)
+        if self._sort_key == "title":
+            songs.sort(key=lambda s: s.title.casefold())
+        elif self._sort_key == "artist":
+            songs.sort(key=lambda s: (s.artists.casefold(), s.title.casefold()))
+        elif self._sort_key == "duration":
+            songs.sort(key=lambda s: duration_to_ms(s.duration), reverse=True)
+        for song in songs:
             if not self._kind_filter or song.kind == self._kind_filter:
                 self._add_row(song)
         if not self.count() and self._songs and self._kind_filter:
@@ -7525,6 +7564,26 @@ class MusicWidget(QMainWindow):
         ctrl_lay.addStretch()
         ctrl_lay.addWidget(self.btn_like)
         ctrl_lay.addWidget(self.btn_dislike)
+        # громкость: иконка + ползунок вместо текста «Громкость: 70%»
+        self._volume_save_timer = QTimer(self)
+        self._volume_save_timer.setSingleShot(True)
+        self._volume_save_timer.setInterval(600)
+        self._volume_save_timer.timeout.connect(
+            lambda: self.settings.setValue("volume", self._volume)
+        )
+        self.btn_main_mute = QPushButton()
+        set_button_icon(self.btn_main_mute, "volume", 14)
+        style_round_button(self.btn_main_mute, 26)
+        self.btn_main_mute.setToolTip("Без звука")
+        self.btn_main_mute.clicked.connect(self._toggle_main_mute)
+        self.slider_main_vol = QSlider(Qt.Orientation.Horizontal)
+        self.slider_main_vol.setRange(0, 100)
+        self.slider_main_vol.setValue(self._volume)
+        self.slider_main_vol.setFixedWidth(70)
+        self.slider_main_vol.setToolTip("Громкость")
+        self.slider_main_vol.valueChanged.connect(self._set_main_volume)
+        ctrl_lay.addWidget(self.btn_main_mute)
+        ctrl_lay.addWidget(self.slider_main_vol)
         now_lay.addLayout(ctrl_lay)
 
         self.lbl_status = QLabel("")
@@ -7589,6 +7648,26 @@ class MusicWidget(QMainWindow):
             self._filter_buttons[kind] = chip
             filter_row.addWidget(chip)
         filter_row.addStretch()
+        self.cmb_sort = QComboBox()
+        for label, key in (
+            ("Сортировка", ""),
+            ("А-Я", "title"),
+            ("Артист", "artist"),
+            ("Длительность", "duration"),
+        ):
+            self.cmb_sort.addItem(label, key)
+        self.cmb_sort.setFixedHeight(22)
+        self.cmb_sort.setFixedWidth(112)
+        self.cmb_sort.setStyleSheet(
+            "QComboBox { color:#a6a6b3; background:rgba(255,255,255,0.06);"
+            " border:1px solid rgba(255,255,255,0.10); border-radius:11px;"
+            " font-size:11px; padding: 0 8px; }"
+            "QComboBox QAbstractItemView { color:#f4f4f7; background:#23232b; }"
+        )
+        self.cmb_sort.currentIndexChanged.connect(
+            lambda _index: self.list_results.set_sort(self.cmb_sort.currentData())
+        )
+        filter_row.addWidget(self.cmb_sort)
         lower_lay.addLayout(filter_row)
         lower_lay.addWidget(self.list_results, 3)
         self.list_results.show_all_requested.connect(
@@ -7624,28 +7703,31 @@ class MusicWidget(QMainWindow):
         tiles = QGridLayout()
         tiles.setSpacing(8)
         tile_defs = (
-            ("Понравившиеся", "heart_filled", "#ff2d55", "liked"),
-            ("Дизлайки", "thumb_down", "#8b93a7", "disliked"),
+            ("Любимые", "heart_filled", "#ff2d55", "liked"),
             ("История", "clock", "#22d3ee", "history"),
-            ("Replay Mix", "repeat", "#7cfc5a", "replay"),
+            ("Replay", "repeat", "#7cfc5a", "replay"),
         )
+        self._library_tiles: dict[str, QToolButton] = {}
         for index, (text, kind, color, category) in enumerate(tile_defs):
-            button = QPushButton(" " + text)
-            button.setFixedHeight(52)
+            button = QToolButton()
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            button.setText(text)
+            button.setFixedHeight(58)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             set_button_icon(button, kind, 16, color)
             button.setStyleSheet(
-                "QPushButton { background: rgba(255,255,255,0.05); color:#f4f4f7;"
-                " border:1px solid rgba(255,255,255,0.08); border-radius:12px;"
-                " font-weight:700; font-size:13px; text-align:left;"
-                " padding-left:12px; }"
-                "QPushButton:hover { background: rgba(244,63,94,0.14);"
+                "QToolButton { background: rgba(255,255,255,0.05);"
+                " color:#f4f4f7; border:1px solid rgba(255,255,255,0.08);"
+                " border-radius:12px; font-weight:600; font-size:10px;"
+                " padding: 4px; }"
+                "QToolButton:hover { background: rgba(244,63,94,0.14);"
                 " border-color: #f43f5e; }"
             )
             button.clicked.connect(
                 lambda _checked=False, cat=category: self._show_library(cat)
             )
-            tiles.addWidget(button, index // 2, index % 2)
+            self._library_tiles[category] = button
+            tiles.addWidget(button, 0, index)
         lib_lay.addLayout(tiles)
         self.lbl_lib_title = QLabel("")
         self.lbl_lib_title.setStyleSheet(
@@ -7995,10 +8077,10 @@ class MusicWidget(QMainWindow):
                    border: 1px solid rgba(255,255,255,0.08); }
 
             /* тонкие тёмные скроллбары вместо светлых системных */
-            QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
-            QScrollBar::handle:vertical { background: rgba(255,255,255,0.16);
-                                         border-radius: 3px; min-height: 32px; }
-            QScrollBar::handle:vertical:hover { background: rgba(255,255,255,0.30); }
+            QScrollBar:vertical { background: transparent; width: 8px; margin: 2px; }
+            QScrollBar::handle:vertical { background: rgba(255,255,255,0.11);
+                                         border-radius: 2px; min-height: 36px; }
+            QScrollBar::handle:vertical:hover { background: rgba(255,255,255,0.26); }
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
             QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
                 background: transparent; }
@@ -8534,6 +8616,17 @@ class MusicWidget(QMainWindow):
             songs = self._build_replay_mix()
         title = titles.get(category, "Библиотека")
         self.lbl_lib_title.setText(f"{title} · {len(songs)}")
+        counts = {
+            "liked": len(self._liked_songs),
+            "history": len(self._play_history),
+            "replay": len(songs) if category == "replay" else len(self._replay_mix),
+        }
+        labels = {"liked": "Любимые", "history": "История", "replay": "Replay"}
+        for cat, button in getattr(self, "_library_tiles", {}).items():
+            number = counts.get(cat, 0)
+            button.setText(
+                f"{labels.get(cat, cat)} {number}" if number else labels.get(cat, cat)
+            )
         if not songs:
             self.lib_list.addItem("Пока пусто")
             return
@@ -10119,9 +10212,15 @@ class MusicWidget(QMainWindow):
         stream.setChecked(self._stream_video)
         stream.toggled.connect(self._set_stream_video)
         menu.addSeparator()
+        disliked = menu.addAction("Дизлайки…")
+        disliked.triggered.connect(self._show_disliked)
         about = menu.addAction("О виджете…")
         about.triggered.connect(self._show_settings)
         menu.exec(self.btn_settings.mapToGlobal(self.btn_settings.rect().bottomLeft()))
+
+    def _show_disliked(self) -> None:
+        self._set_view("library")
+        self._show_library("disliked")
 
     def _set_audio_profile(self, profile: str) -> None:
         if profile not in AUDIO_PROFILE_FILTERS:
@@ -10278,16 +10377,25 @@ class MusicWidget(QMainWindow):
         event.accept()
 
     def _nudge_music_volume(self, delta: int) -> None:
-        value = max(0, min(100, self._volume + delta))
-        self._volume = value
-        self.settings.setValue("volume", value)
+        """Колесо мыши: двигаем видимый ползунок громкости."""
+        self.slider_main_vol.setValue(max(0, min(100, self._volume + delta)))
+
+    def _set_main_volume(self, value: int) -> None:
+        self._volume = max(0, min(100, int(value)))
         if hasattr(self.player, "set_volume"):
-            self.player.set_volume(value)
+            self.player.set_volume(self._volume)
         if self._lyrics_screen is not None:
             self._lyrics_screen.slider_vol.blockSignals(True)
-            self._lyrics_screen.slider_vol.setValue(value)
+            self._lyrics_screen.slider_vol.setValue(self._volume)
             self._lyrics_screen.slider_vol.blockSignals(False)
-        self.lbl_status.setText(f"Громкость: {value}%")
+        if hasattr(self, "_volume_save_timer"):
+            self._volume_save_timer.start()
+
+    def _toggle_main_mute(self) -> None:
+        muted = False
+        if hasattr(self.player, "toggle_mute"):
+            muted = bool(self.player.toggle_mute())
+        set_button_icon(self.btn_main_mute, "mute" if muted else "volume", 14)
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         self._finish_play_log()
