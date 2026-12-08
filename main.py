@@ -7771,8 +7771,8 @@ class HeroBanner(QFrame):
         self._image: Optional[QImage] = None
         self._thumb_url = ""
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(10, 8, 12, 8)
-        lay.setSpacing(10)
+        lay.setContentsMargins(14, 10, 16, 10)
+        lay.setSpacing(12)
         self.thumb = QLabel()
         self.thumb.setFixedSize(52, 52)
         self.thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -8795,7 +8795,7 @@ class MusicWidget(QMainWindow):
         self.lbl_now_artists = QLabel("Выберите трек в списке")
         self.lbl_now_artists.setStyleSheet("color:#aaa; font-size:12px;")
         self.lbl_now_album = QLabel("")
-        self.lbl_now_album.setStyleSheet("color:#888; font-size:11px;")
+        self.lbl_now_album.setStyleSheet("color:#888; font-size:10px;")
         info_lay.addWidget(self.lbl_now_title)
         info_lay.addWidget(self.lbl_now_artists)
         info_lay.addWidget(self.lbl_now_album)
@@ -9051,7 +9051,7 @@ class MusicWidget(QMainWindow):
         self.list_results.content_changed.connect(self._update_filter_counts)
         self._update_filter_counts()
         # панель плеера добавим внизу окна (над навигацией), см. ниже
-        lower_lay.addSpacing(10)
+        lower_lay.addSpacing(16)
         lower_lay.addWidget(self._section_line())
         lower_lay.addWidget(self.lbl_similar)
         lower_lay.addWidget(self.list_similar, 2)
@@ -9122,6 +9122,9 @@ class MusicWidget(QMainWindow):
         self.recent_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.recent_scroll.setVerticalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.recent_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
         )
         self.recent_scroll.setStyleSheet(
             "QScrollArea { background: transparent; border: none; }"
@@ -9320,7 +9323,8 @@ class MusicWidget(QMainWindow):
         self.lbl_home_top = QLabel("Топ треки")
         self.lbl_home_top.setStyleSheet(
             "color:#f4f4f7; font-size:13px; font-weight:700;"
-            " border-left: 3px solid #f43f5e; padding-left: 8px;"
+            " border-left: 3px solid #f43f5e; padding: 5px 10px;"
+            " background: rgba(255,255,255,0.04); border-radius: 8px;"
         )
         home_lay.addWidget(self.lbl_home_top)
         self.home_list = SongListWidget()
@@ -9331,7 +9335,8 @@ class MusicWidget(QMainWindow):
         self.lbl_home_picks = QLabel("Подборки")
         self.lbl_home_picks.setStyleSheet(
             "color:#f4f4f7; font-size:13px; font-weight:700;"
-            " border-left: 3px solid #f43f5e; padding-left: 8px;"
+            " border-left: 3px solid #f43f5e; padding: 5px 10px;"
+            " background: rgba(255,255,255,0.04); border-radius: 8px;"
         )
         home_lay.addWidget(self.lbl_home_picks)
         self.home_picks_grid = QGridLayout()
@@ -9961,11 +9966,19 @@ class MusicWidget(QMainWindow):
         lay = QVBoxLayout(card)
         lay.setContentsMargins(2, 2, 2, 2)
         lay.setSpacing(3)
+        import colorsys
+
         cover = QLabel()
         cover.setFixedSize(120, 120)
         cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hue = (sum(ord(c) for c in song.title) * 37) % 360
+        c1 = colorsys.hls_to_rgb(hue / 360.0, 0.32, 0.5)
+        c2 = colorsys.hls_to_rgb(((hue + 40) % 360) / 360.0, 0.20, 0.55)
         cover.setStyleSheet(
-            "border-radius:10px; background:#1f1f26; color:#888; font-size:26px;"
+            "border-radius:10px; color:#fff; font-size:30px; font-weight:700;"
+            "background: qlineargradient(x1:0,y1:0,x2:1,y2:1,"
+            f"stop:0 rgb({int(c1[0] * 255)},{int(c1[1] * 255)},{int(c1[2] * 255)}),"
+            f"stop:1 rgb({int(c2[0] * 255)},{int(c2[1] * 255)},{int(c2[2] * 255)}));"
         )
         cover.setText(cover_letter(song.title))
         lay.addWidget(cover)
@@ -10018,10 +10031,11 @@ class MusicWidget(QMainWindow):
             button = QToolButton()
             button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
             button.setText(
-                button.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 150)
+                button.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 110)
             )
             button.setToolTip(title)
             button.setFixedHeight(58)
+            button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             hue = (sum(ord(ch) for ch in title) * 37) % 360
             r1, g1, b1 = colorsys.hls_to_rgb(hue / 360.0, 0.30, 0.55)
@@ -10038,6 +10052,7 @@ class MusicWidget(QMainWindow):
             button.clicked.connect(
                 lambda _checked=False, pid=pick["id"]: self._load_home_playlist(pid)
             )
+            self.home_picks_grid.setColumnStretch(index % 2, 1)
             self.home_picks_grid.addWidget(button, index // 2, index % 2)
 
     def _load_home_playlist(self, playlist_id: str) -> None:
@@ -10582,6 +10597,7 @@ class MusicWidget(QMainWindow):
         self.lbl_now_title.setText(song.title)
         self.lbl_now_artists.setText(song.artists or "—")
         self.lbl_now_album.setText(song.album or "")
+        self.btn_save.setVisible(song.source not in ("local", "radio"))
         self._show_wave_reason(song)
         self._show_inline_info(song)
         self._set_like_icon(song.liked)
@@ -11600,8 +11616,8 @@ class MusicWidget(QMainWindow):
         text = str(result.get("description") or "").strip()
         if not text:
             return
-        if len(text) > 120:
-            text = text[:120].rsplit(" ", 1)[0] + "…"
+        if len(text) > 80:
+            text = text[:80].rsplit(" ", 1)[0] + "…"
         self._inline_desc[key] = text
         if self.current_song is not None and self._inline_key(self.current_song) == key:
             self.lbl_now_album.setText(text)
