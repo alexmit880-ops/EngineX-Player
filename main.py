@@ -965,7 +965,9 @@ def draw_icon(
         for x in (0.26, 0.5, 0.74):
             p.drawEllipse(QPointF(x * u, 0.5 * u), 0.07 * u, 0.07 * u)
     elif kind == "youtube":
-        p.drawRoundedRect(QRectF(0.12 * u, 0.26 * u, 0.76 * u, 0.48 * u), 0.12 * u, 0.12 * u)
+        p.drawRoundedRect(
+            QRectF(0.12 * u, 0.26 * u, 0.76 * u, 0.48 * u), 0.12 * u, 0.12 * u
+        )
         poly([(0.42, 0.38), (0.62, 0.5), (0.42, 0.62)])
     elif kind == "home":
         p.drawLine(pt(0.18, 0.5), pt(0.5, 0.2))
@@ -3030,6 +3032,39 @@ def detect_crop(
         log_video("autocrop skipped: формат меняется по сценам")
         return None
     return normalize_crop(union_crop(rects), frame_w, frame_h)
+
+
+class MediaSaveWorker(QThread):
+    """Скачивает текущий поток в кэш, чтобы его можно было сохранить на диск."""
+
+    finished = pyqtSignal(object)  # (path | None, error | None)
+
+    def __init__(self, song: Song, want_video: bool) -> None:
+        super().__init__()
+        self.song = song
+        self.want_video = want_video
+
+    def run(self) -> None:
+        try:
+            ensure_ffmpeg()
+            if self.want_video:
+                path = download_video(
+                    self.song.video_id,
+                    str(_video_cache_dir()),
+                    VIDEO_MAX_HEIGHT,
+                    auto_quality=True,
+                )
+                if path:
+                    path = ensure_playable_video(path, str(_video_cache_dir()))
+            else:
+                path = download_audio_original(
+                    self.song.video_id,
+                    str(_audio_cache_dir()),
+                    self.song.source_url,
+                )
+            self.finished.emit((path, None))
+        except Exception as exc:
+            self.finished.emit((None, str(exc)))
 
 
 class CropDetectWorker(QThread):
@@ -11648,9 +11683,9 @@ class MusicWidget(QMainWindow):
         if audio and Path(audio).exists() and audio != video:
             options.append(("audio", audio))
         if not options:
-            self.lbl_status.setText("Нечего сохранять")
+            self._prepare_save_stream()
             return
-        kind, source = options[0]
+        source = options[0][1]
         if len(options) > 1:
             box = QMessageBox(self)
             box.setWindowTitle("Что сохранить")
@@ -11661,11 +11696,41 @@ class MusicWidget(QMainWindow):
             box.exec()
             clicked = box.clickedButton()
             if clicked is video_btn:
-                kind, source = options[0]
+                source = options[0][1]
             elif clicked is audio_btn:
-                kind, source = options[1]
+                source = options[1][1]
             else:
                 return
+        self._save_file(source)
+
+    def _prepare_save_stream(self) -> None:
+        """Играет поток: сначала скачиваем его в кэш, потом сохраняем."""
+        song = self.current_song
+        if song is None or song.source != "youtube":
+            self.lbl_status.setText(
+                "Сохранить можно только скачанный трек или файл с диска"
+            )
+            return
+        want_video = bool(self._video_active) or song.kind == "video"
+        self.lbl_status.setText("Готовлю файл для сохранения…")
+        self._save_worker = MediaSaveWorker(song, want_video)
+        self._save_worker.finished.connect(self._on_save_file_ready)
+        self._track_worker(self._save_worker)
+        self._save_worker.start()
+
+    def _on_save_file_ready(self, result) -> None:
+        path, error = result
+        if error or not path:
+            self.lbl_status.setText(
+                f"Не удалось сохранить: {error or 'файл не создан'}"
+            )
+            return
+        self._save_file(path)
+
+    def _save_file(self, source: str) -> None:
+        """Диалог сохранения уже готового файла."""
+        video_exts = (".mp4", ".mkv", ".webm", ".mov", ".avi")
+        kind = "video" if Path(source).suffix.lower() in video_exts else "audio"
         title = self.current_song.title if self.current_song else "трек"
         artist = self.current_song.artists if self.current_song else ""
         suffix = Path(source).suffix or (".mp4" if kind == "video" else ".mp3")
