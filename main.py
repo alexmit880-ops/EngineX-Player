@@ -2335,13 +2335,78 @@ def lookup_musicbrainz(artist: str, title: str = "") -> Optional[dict]:
     return parse_musicbrainz(data)
 
 
+def parse_wikipedia_page(data) -> Optional[dict]:
+    """Wikipedia API (extracts) -> карточка с описанием и картинкой."""
+    pages = ((data or {}).get("query") or {}).get("pages") or {}
+    page = next((p for p in pages.values() if isinstance(p, dict)), None)
+    if not page:
+        return None
+    extract = (page.get("extract") or "").strip()
+    title = page.get("title") or ""
+    if not extract or not title:
+        return None
+    from urllib.parse import quote
+
+    image = ((page.get("thumbnail") or {}).get("source")) or ""
+    return {
+        "title": title,
+        "subtitle": "Википедия",
+        "description": extract[:1500],
+        "image": image,
+        "rating": "",
+        "meta": "",
+        "url": "https://ru.wikipedia.org/wiki/" + quote(title.replace(" ", "_")),
+        "source": "Wikipedia",
+        "similar": [],
+    }
+
+
+def lookup_wikipedia(query: str, lang: str = "ru") -> Optional[dict]:
+    """Поиск в Википедии: знает и русские названия фильмов."""
+    from urllib.parse import quote
+
+    search = http_get_json(
+        f"https://{lang}.wikipedia.org/w/api.php?action=query&list=search"
+        f"&srsearch={quote(query)}&format=json&srlimit=1",
+        headers={"User-Agent": INFO_USER_AGENT},
+    )
+    hits = ((search or {}).get("query") or {}).get("search") or []
+    title = (hits[0] or {}).get("title") if hits else ""
+    if not title:
+        return None
+    page = http_get_json(
+        f"https://{lang}.wikipedia.org/w/api.php?action=query"
+        f"&prop=extracts|pageimages&exintro=1&explaintext=1"
+        f"&piprop=thumbnail&pthumbsize=300&titles={quote(title)}&format=json",
+        headers={"User-Agent": INFO_USER_AGENT},
+    )
+    return parse_wikipedia_page(page)
+
+
 def lookup_track_info(title: str, artist: str, kind: str) -> Optional[dict]:
     """Описание трека: фильмы/сериалы - TVmaze или iTunes, музыка - MusicBrainz."""
     if kind == "tv":
-        return lookup_tvmaze(title) or lookup_itunes(title)
-    if kind == "video":
-        return lookup_itunes(title) or lookup_tvmaze(title)
-    return lookup_musicbrainz(artist, title)
+        info = lookup_tvmaze(title) or lookup_itunes(title)
+    elif kind == "video":
+        info = lookup_itunes(title) or lookup_tvmaze(title)
+    else:
+        info = lookup_musicbrainz(artist, title)
+    if info is not None and info.get("description"):
+        return info
+    # запасной источник: Википедия (знает и русские названия)
+    try:
+        wiki = lookup_wikipedia(f"{title} {artist}".strip())
+    except Exception:
+        wiki = None
+    if info is None:
+        return wiki
+    if wiki is not None:
+        if not info.get("description"):
+            info["description"] = wiki["description"]
+        if not info.get("image"):
+            info["image"] = wiki["image"]
+        info["url"] = info.get("url") or wiki["url"]
+    return info
 
 
 class InfoLookup(QObject):
@@ -11379,15 +11444,32 @@ class MusicWidget(QMainWindow):
             return
         folder = Path(path).parent
         exts = (".mp4", ".mkv", ".webm", ".mov", ".avi")
+        wanted = os.path.normcase(os.path.abspath(path))
+        queue: list[str] = []
+        seen: set[str] = set()
         try:
-            self._local_video_queue = sorted(
-                str(f) for f in folder.iterdir() if f.suffix.lower() in exts
-            )
+            entries = sorted(folder.iterdir())
         except OSError:
-            self._local_video_queue = [path]
-        if path not in self._local_video_queue:
-            self._local_video_queue.insert(0, path)
-        self._local_video_index = self._local_video_queue.index(path)
+            entries = []
+        for entry in entries:
+            if entry.suffix.lower() not in exts:
+                continue
+            key = os.path.normcase(os.path.abspath(str(entry)))
+            if key in seen:
+                continue
+            seen.add(key)
+            queue.append(str(entry))
+        if wanted not in seen:
+            queue.insert(0, path)
+        self._local_video_queue = queue
+        self._local_video_index = next(
+            (
+                index
+                for index, item in enumerate(queue)
+                if os.path.normcase(os.path.abspath(item)) == wanted
+            ),
+            0,
+        )
         # список видео этой папки - в результатах, чтобы было видно, что есть
         self.list_results.clear()
         for video_path in self._local_video_queue:

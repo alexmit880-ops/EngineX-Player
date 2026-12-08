@@ -1552,6 +1552,31 @@ def test_parse_similar_items():
     assert items[0]["image"] == "http://b/300x300.jpg"
 
 
+def test_parse_wikipedia_page():
+    """Страница Википедии -> карточка с описанием и картинкой."""
+    data = {
+        "query": {
+            "pages": {
+                "1": {
+                    "title": "Хроники Риддика",
+                    "extract": "Фантастический боевик 2004 года.",
+                    "thumbnail": {"source": "http://wiki-img"},
+                }
+            }
+        }
+    }
+    info = main.parse_wikipedia_page(data)
+    assert info is not None
+    assert info["title"] == "Хроники Риддика"
+    assert info["description"].startswith("Фантастический")
+    assert info["image"] == "http://wiki-img"
+    assert info["source"] == "Wikipedia"
+    assert (
+        main.parse_wikipedia_page({"query": {"pages": {"1": {"title": "X"}}}}) is None
+    )
+    assert main.parse_wikipedia_page({}) is None
+
+
 def test_parse_musicbrainz():
     """MusicBrainz: исполнитель -> страна, годы, теги, ссылка."""
     data = {
