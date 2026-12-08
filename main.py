@@ -34,6 +34,7 @@ from PyQt6.QtCore import (
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtGui import (
+    QCursor,
     QPixmap,
     QImage,
     QFont,
@@ -202,6 +203,28 @@ def remember_query(
     return [query, *fresh][:limit]
 
 
+def normalize_artist(text: str) -> str:
+    """Исполнитель в нормализованном виде: без feat., регистра и лишних знаков."""
+    import re
+
+    first = (text or "").split(",")[0]
+    first = re.split(r"\b(feat|ft)\b\.?", first, flags=re.IGNORECASE)[0]
+    first = first.casefold().strip()
+    return re.sub(r"[^a-zа-я0-9]+", " ", first).strip()
+
+
+def duration_to_ms(text: str) -> int:
+    """'3:45' или '1:02:03' -> миллисекунды."""
+    try:
+        parts = [int(p) for p in str(text or "").split(":") if p.strip()]
+    except ValueError:
+        return 0
+    seconds = 0
+    for part in parts:
+        seconds = seconds * 60 + part
+    return seconds * 1000
+
+
 @dataclass
 class Song:
     video_id: str
@@ -245,6 +268,37 @@ class Song:
             source=str(data.get("source", "youtube") or "youtube"),
             source_url=data.get("source_url"),
         )
+
+    @property
+    def track_id(self) -> str:
+        """Единый id трека: источник + идентификатор."""
+        return f"{self.source}:{self.video_id}"
+
+    @property
+    def kind(self) -> str:
+        """Тип содержимого: music | radio | tv."""
+        if self.source == "radio":
+            return "tv" if self.video_id.startswith("tv:") else "radio"
+        if self.video_id.startswith("tv:"):
+            return "tv"
+        return "music"
+
+    @property
+    def artist_norm(self) -> str:
+        return normalize_artist(self.artists)
+
+    @property
+    def tags(self) -> list[str]:
+        """Простые теги для рекомендаций."""
+        import re
+
+        out = [self.kind]
+        if self.album:
+            out.append(self.album.strip().casefold())
+        for word in re.findall(r"[a-zа-я0-9]+", self.title.casefold()):
+            if len(word) > 3 and word not in out:
+                out.append(word)
+        return out[:8]
 
 
 def song_from_yt_item(item: dict) -> Optional[Song]:
@@ -307,6 +361,147 @@ def mark_liked_songs(songs: list[Song], liked_ids: set[str]) -> list[Song]:
         copy.liked = song.video_id in liked_ids
         out.append(copy)
     return out
+
+
+class EventLog:
+    """Журнал прослушиваний в SQLite: сигналы для «Моей волны»."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.path = Path(db_path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    def _connect(self):
+        import sqlite3
+
+        connection = sqlite3.connect(self.path, timeout=5)
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    def _init_db(self) -> None:
+        with self._connect() as db:
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    track_id TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    artist TEXT NOT NULL DEFAULT '',
+                    tags TEXT NOT NULL DEFAULT '',
+                    action TEXT NOT NULL,
+                    played_ms INTEGER NOT NULL DEFAULT 0,
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_events_track ON events(track_id)"
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at)"
+            )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)"
+            )
+
+    @staticmethod
+    def now() -> str:
+        import datetime
+
+        return datetime.datetime.now().isoformat(timespec="seconds")
+
+    def _insert(
+        self,
+        db,
+        song: Song,
+        action: str,
+        played_ms: int,
+        duration_ms: int,
+        created_at: str,
+    ) -> int:
+        cursor = db.execute(
+            """
+            INSERT INTO events (track_id, source, kind, title, artist, tags,
+                                action, played_ms, duration_ms, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                song.track_id,
+                song.source,
+                song.kind,
+                song.title,
+                song.artist_norm,
+                ",".join(song.tags),
+                action,
+                int(played_ms),
+                int(duration_ms),
+                created_at,
+            ),
+        )
+        return int(cursor.lastrowid or 0)
+
+    def start(self, song: Song, duration_ms: int = 0) -> int:
+        """Начало прослушивания: возвращает id события для finish()."""
+        with self._connect() as db:
+            return self._insert(db, song, "play", 0, duration_ms, self.now())
+
+    def finish(self, event_id: int, played_ms: int, action: str = "") -> None:
+        """Итог прослушивания: сколько сыграно и чем закончилось."""
+        if not event_id:
+            return
+        played = max(0, int(played_ms))
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT duration_ms FROM events WHERE id = ?", (event_id,)
+            ).fetchone()
+            duration = int(row["duration_ms"] if row else 0)
+            if not action:
+                if duration and played >= duration * 0.9:
+                    action = "complete"
+                elif played < 30000:
+                    action = "skip"
+                else:
+                    action = "play"
+            db.execute(
+                "UPDATE events SET played_ms = ?, action = ? WHERE id = ?",
+                (played, action, event_id),
+            )
+
+    def add(
+        self, song: Song, action: str, played_ms: int = 0, duration_ms: int = 0
+    ) -> None:
+        """Отдельное событие: like, dislike, repeat и т.п."""
+        with self._connect() as db:
+            self._insert(db, song, action, played_ms, duration_ms, self.now())
+
+    def counts(self) -> dict[str, int]:
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT action, COUNT(*) AS n FROM events GROUP BY action"
+            ).fetchall()
+        return {str(row["action"]): int(row["n"]) for row in rows}
+
+    def import_seed(self, liked: list[Song], history: list[Song]) -> int:
+        """Один раз переносит старые лайки и историю в журнал."""
+        with self._connect() as db:
+            marker = db.execute(
+                "SELECT value FROM meta WHERE key = 'seeded'"
+            ).fetchone()
+            if marker is not None:
+                return 0
+            stamp = self.now()
+            added = 0
+            for song in liked:
+                self._insert(db, song, "like", 0, 0, stamp)
+                added += 1
+            for song in history:
+                self._insert(db, song, "play", 0, 0, stamp)
+                added += 1
+            db.execute("INSERT INTO meta (key, value) VALUES ('seeded', ?)", (stamp,))
+            return added
 
 
 def compute_energy_envelope(
@@ -3882,7 +4077,15 @@ class MpvAudioPlayer(QObject):
         )
 
 
-class SongListWidget(QListWidget):
+class NoChainList(QListWidget):
+    """Список, который не отдаёт колесо родительской прокрутке."""
+
+    def wheelEvent(self, event) -> None:  # type: ignore[override]
+        super().wheelEvent(event)
+        event.accept()
+
+
+class SongListWidget(NoChainList):
     song_clicked = pyqtSignal(Song)
 
     def __init__(self) -> None:
@@ -5854,13 +6057,23 @@ class LyricsScreen(QWidget):
             return
         self.lbl_video_status.hide()
 
+    def _pointer_over_controls(self) -> bool:
+        """Курсор над панелью управления (включая её дочерние элементы)."""
+        cursor = QCursor.pos()
+        for widget in (self.video_controls, self.lbl_video_status):
+            if not widget.isVisible():
+                continue
+            if widget.rect().contains(widget.mapFromGlobal(cursor)):
+                return True
+        return False
+
     def _hide_controls_if_fullscreen(self) -> None:
         """Прячет управление, когда видео идёт и мышь не рядом (как YouTube)."""
         if not self._video_active:
             return
         # видео в полном экране занимает всё, поэтому underMouse() у него
         # всегда True - учитываем только панель управления и строку статуса
-        if self.video_controls.underMouse() or self.lbl_video_status.underMouse():
+        if self._pointer_over_controls():
             self._controls_timer.start()
             return
         paused = False
@@ -6143,7 +6356,10 @@ class LyricsScreen(QWidget):
         if surface and event.type() == QEvent.Type.MouseButtonDblClick:
             self._toggle_fullscreen()
             return True
-        if surface and event.type() == QEvent.Type.MouseMove:
+        if surface and event.type() in (
+            QEvent.Type.MouseMove,
+            QEvent.Type.KeyPress,
+        ):
             self._show_controls_temp()
         if obj is self.video and event.type() == QEvent.Type.Resize:
             self._layout_video_overlays()
@@ -6662,6 +6878,11 @@ class MusicWidget(QMainWindow):
         self._play_history: list[Song] = self._load_play_history()
         self._liked_songs: list[Song] = self._load_liked_songs()
         self._disliked_songs: list[Song] = self._load_disliked_songs()
+        # журнал прослушиваний (SQLite): сигналы для будущей «Моей волны»
+        self._events = EventLog(_app_data_dir() / "events.db")
+        self._events.import_seed(self._liked_songs, self._play_history)
+        self._play_event_id = 0
+        self._play_log_song: Optional[Song] = None
         self._view = "search"
         self._library_category = "liked"
         self._home_loaded = False
@@ -7252,6 +7473,7 @@ class MusicWidget(QMainWindow):
         self.ed_archive.setPlaceholderText("Поиск на Internet Archive…")
         self.ed_archive.setFixedHeight(32)
         self.ed_archive.returnPressed.connect(self._search_archive)
+        self.ed_archive.textChanged.connect(self._on_archive_query_changed)
         self.btn_archive = QPushButton("Искать")
         self.btn_archive.setFixedHeight(32)
         self.btn_archive.setFixedWidth(90)
@@ -7259,7 +7481,7 @@ class MusicWidget(QMainWindow):
         archive_row.addWidget(self.ed_archive, 1)
         archive_row.addWidget(self.btn_archive)
         lib_lay.addLayout(archive_row)
-        self.archive_list = QListWidget()
+        self.archive_list = NoChainList()
         self.archive_list.setMaximumHeight(110)
         self.archive_list.setStyleSheet(list_style)
         self.archive_list.itemClicked.connect(self._on_archive_item)
@@ -7908,6 +8130,14 @@ class MusicWidget(QMainWindow):
         )
         self._play_song(song)
 
+    def _on_archive_query_changed(self, text: str) -> None:
+        """Подсказка исчезает сразу при вводе запроса."""
+        if text.strip():
+            self.lbl_archive_hint.hide()
+        elif self.archive_list.count() == 0:
+            self.lbl_archive_hint.setText("Введите запрос, например: jazz 1950")
+            self.lbl_archive_hint.show()
+
     def _search_archive(self) -> None:
         query = self.ed_archive.text().strip()
         if not query:
@@ -8146,6 +8376,7 @@ class MusicWidget(QMainWindow):
         self, song: Song, _push_back: bool = True, _from_radio: bool = False
     ) -> None:
         log_video(f"play_song id={song.video_id} title={song.title}")
+        self._finish_play_log()
         self._clear_prefetch()
         if not _from_radio and self._radio_enabled:
             # пользователь сам выбрал трек - радио не должно продолжать играть
@@ -8210,6 +8441,41 @@ class MusicWidget(QMainWindow):
             self._lyrics_screen.clear_envelope()
             self._load_screen_cover(song)
             self._load_lyrics(song.video_id if song.source == "youtube" else "")
+        self._begin_play_log(song)
+
+    def _begin_play_log(self, song: Song) -> None:
+        """Фиксирует начало прослушивания в журнале."""
+        self._finish_play_log()
+        self._play_event_id = self._events.start(song, duration_to_ms(song.duration))
+        self._play_log_song = song
+
+    def _finish_play_log(self, complete: bool = False) -> None:
+        """Закрывает запись журнала: сколько сыграно и чем закончилось."""
+        if not self._play_event_id:
+            return
+        if complete:
+            duration = (
+                duration_to_ms(self._play_log_song.duration)
+                if self._play_log_song
+                else 0
+            )
+            self._events.finish(self._play_event_id, duration, "complete")
+        else:
+            played = 0
+            try:
+                if (
+                    self._video_active
+                    and self._lyrics_screen is not None
+                    and self._lyrics_screen._mpv is not None
+                ):
+                    played = self._lyrics_screen._mpv.position_ms()
+                else:
+                    played = max(0, self.player.position_ms())
+            except Exception:
+                played = 0
+            self._events.finish(self._play_event_id, played)
+        self._play_event_id = 0
+        self._play_log_song = None
 
     def _track_worker(self, worker) -> None:
         """Держит ссылки на работающие потоки: иначе GC убьёт QThread на ходу."""
@@ -8333,6 +8599,7 @@ class MusicWidget(QMainWindow):
             if self.player.is_playing:
                 self._clear_prefetch()
                 self.player.stop()
+                self._finish_play_log()
                 self._set_play_icon(False)
                 self.lbl_status.setText("Радио на паузе")
             else:
@@ -8563,6 +8830,8 @@ class MusicWidget(QMainWindow):
                 self._start_envelope(song.video_id, path)
         if self._radio_enabled and len(self._radio_queue) < 5:
             self._refill_radio_queue_async()
+        self._finish_play_log(complete=True)
+        self._begin_play_log(song)
 
     def _on_stream_metadata(self, title: str) -> None:
         """Название текущего трека из потока радио (icy-title)."""
@@ -8614,6 +8883,7 @@ class MusicWidget(QMainWindow):
             self.btn_dislike.setChecked(False)
         self._liked_songs = set_liked_in_list(self._liked_songs, song, song.liked)
         self._save_liked_songs()
+        self._events.add(song, "like" if song.liked else "unlike")
         self._set_like_icon(song.liked)
         self.lbl_status.setText("В понравившихся" if song.liked else "")
         if getattr(self, "_showing_liked", False):
@@ -8639,6 +8909,7 @@ class MusicWidget(QMainWindow):
         if song.disliked:
             self._disliked_songs.insert(0, song)
         self._save_disliked_songs()
+        self._events.add(song, "dislike" if song.disliked else "undislike")
         self.btn_dislike.setChecked(song.disliked)
         self.lbl_status.setText("Больше не рекомендую" if song.disliked else "")
         if self._view == "library":
@@ -9483,6 +9754,7 @@ class MusicWidget(QMainWindow):
         self.lbl_status.setText(f"Громкость: {value}%")
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
+        self._finish_play_log()
         if not self.isFullScreen() and not self._compact:
             self.settings.setValue("window_geometry", self.saveGeometry())
         self._save_layout_state()
@@ -9562,6 +9834,15 @@ def _focus_existing_window() -> bool:
     user32.ShowWindow(hwnd, 9)  # SW_RESTORE
     user32.SetForegroundWindow(hwnd)
     return True
+
+
+def _app_data_dir() -> Path:
+    """Папка данных приложения (настройки, кэши, журнал)."""
+    folder = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / (
+        "SubQ/YouTubeMusicWidget"
+    )
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
 
 
 def _audio_cache_dir() -> Path:

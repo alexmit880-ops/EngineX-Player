@@ -1657,6 +1657,42 @@ def test_draw_icon_hidpi(qapp):
     assert main.draw_icon("play", 24, dpr=1.0) is not pixmap
 
 
+def test_song_track_model():
+    """Единое описание трека: id, тип, нормализованный исполнитель, теги."""
+    song = main.Song("abc", "Song", artists="The Weeknd feat. X")
+    assert song.track_id == "youtube:abc"
+    assert song.kind == "music"
+    assert song.artist_norm == "the weeknd"
+    assert "music" in song.tags
+    assert main.Song("radio:X", "Станция", source="radio").kind == "radio"
+    tv = main.Song("tv:http://x", "Канал", source="radio", source_url="http://x")
+    assert tv.kind == "tv"
+    assert main.normalize_artist("A, B") == "a"
+    assert main.duration_to_ms("3:45") == 225000
+    assert main.duration_to_ms("1:02:03") == 3723000
+    assert main.duration_to_ms("bad") == 0
+
+
+def test_event_log(tmp_path):
+    """Журнал: старт/итог, лайки, пропуски и однократный импорт истории."""
+    event_log = main.EventLog(tmp_path / "events.db")
+    song = main.Song("v1", "Song", artists="Artist", duration="3:00")
+    event_id = event_log.start(song, 180000)
+    assert event_id > 0
+    event_log.finish(event_id, 170000)
+    event_log.add(song, "like")
+    counts = event_log.counts()
+    assert counts.get("complete") == 1
+    assert counts.get("like") == 1
+    short = event_log.start(song, 180000)
+    event_log.finish(short, 5000)
+    assert event_log.counts().get("skip") == 1
+    liked = [main.Song("l1", "L")]
+    history = [main.Song("h1", "H")]
+    assert event_log.import_seed(liked, history) == 2
+    assert event_log.import_seed(liked, history) == 0
+
+
 def test_splitter_proportions_roundtrip():
     """Пропорции сплиттера сохраняются и восстанавливаются при другом размере."""
     props = main.splitter_proportions([600, 200])
