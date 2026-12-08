@@ -948,6 +948,14 @@ def draw_icon(
         p.setBrush(QBrush(col))
         p.setPen(Qt.PenStyle.NoPen)
         p.drawEllipse(QPointF(0.61 * u, 0.55 * u), 0.11 * u, 0.08 * u)
+    elif kind == "info":
+        p.drawEllipse(QPointF(0.5 * u, 0.5 * u), 0.32 * u, 0.32 * u)
+        p.setBrush(QBrush(col))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QPointF(0.5 * u, 0.3 * u), 0.045 * u, 0.045 * u)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawLine(pt(0.5, 0.44), pt(0.5, 0.68))
     elif kind == "dots":
         p.setBrush(QBrush(col))
         p.setPen(Qt.PenStyle.NoPen)
@@ -2101,6 +2109,193 @@ def apply_dark_palette(app) -> None:
     palette.setColor(QPalette.ColorRole.ToolTipText, QColor("#f4f4f7"))
     palette.setColor(QPalette.ColorRole.PlaceholderText, QColor("#70707d"))
     app.setPalette(palette)
+
+
+INFO_USER_AGENT = "EngineXPlayer/1.0 (alexmit880@gmail.com)"
+
+
+def http_get_json(url: str, headers: Optional[dict] = None):
+    """GET JSON с таймаутами (сеть - только в воркерах)."""
+    response = requests.get(url, headers=headers or {}, timeout=(8, 20))
+    response.raise_for_status()
+    return response.json()
+
+
+def strip_html(text: str) -> str:
+    """Убирает HTML-теги из описаний API."""
+    import re
+
+    cleaned = re.sub(r"<[^>]+>", " ", text or "")
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def parse_tvmaze_show(data) -> Optional[dict]:
+    """TVmaze: сериал -> карточка (описание, рейтинг, постер)."""
+    if isinstance(data, list):
+        data = next(
+            (entry.get("show") for entry in data if isinstance(entry, dict)),
+            None,
+        )
+    if not isinstance(data, dict) or not data.get("name"):
+        return None
+    image = (data.get("image") or {}).get("medium") or (data.get("image") or {}).get(
+        "original"
+    )
+    rating = (data.get("rating") or {}).get("average")
+    meta = " · ".join(
+        str(part)
+        for part in (
+            (data.get("premiered") or "")[:4],
+            ", ".join(data.get("genres") or []) or data.get("type") or "",
+            (data.get("network") or {}).get("name", ""),
+        )
+        if part
+    )
+    return {
+        "title": data["name"],
+        "subtitle": data.get("type") or "Сериал",
+        "description": strip_html(data.get("summary") or ""),
+        "image": image or "",
+        "rating": f"{rating}/10" if rating else "",
+        "meta": meta,
+        "url": data.get("url") or "",
+        "source": "TVmaze",
+    }
+
+
+def parse_itunes_result(data) -> Optional[dict]:
+    """iTunes Search: фильм -> карточка (жанр, описание, постер)."""
+    results = (data or {}).get("results") or []
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        title = item.get("trackName") or item.get("collectionName")
+        if not title:
+            continue
+        artwork = str(item.get("artworkUrl100") or "").replace("100x100", "300x300")
+        meta = " · ".join(
+            str(part)
+            for part in (
+                (item.get("releaseDate") or "")[:4],
+                item.get("primaryGenreName", ""),
+                item.get("artistName", ""),
+            )
+            if part
+        )
+        return {
+            "title": title,
+            "subtitle": item.get("kind") or item.get("wrapperType") or "Фильм",
+            "description": item.get("longDescription")
+            or item.get("shortDescription")
+            or "",
+            "image": artwork,
+            "rating": "",
+            "meta": meta,
+            "url": item.get("trackViewUrl") or item.get("collectionViewUrl") or "",
+            "source": "iTunes",
+        }
+    return None
+
+
+def parse_musicbrainz(data) -> Optional[dict]:
+    """MusicBrainz: исполнитель -> карточка (страна, годы, теги)."""
+    artists = (data or {}).get("artists") or []
+    artist = next((a for a in artists if isinstance(a, dict)), None)
+    if not artist or not artist.get("name"):
+        return None
+    life = artist.get("life-span") or {}
+    tags = [
+        str(tag.get("name"))
+        for tag in (artist.get("tags") or [])
+        if isinstance(tag, dict) and tag.get("name")
+    ]
+    meta = " · ".join(
+        str(part)
+        for part in (
+            artist.get("country", ""),
+            life.get("begin", ""),
+            ", ".join(tags[:3]),
+        )
+        if part
+    )
+    return {
+        "title": artist["name"],
+        "subtitle": ", ".join(tags[:2]) or artist.get("type") or "Музыкант",
+        "description": artist.get("disambiguation") or "",
+        "image": "",
+        "rating": "",
+        "meta": meta,
+        "url": f"https://musicbrainz.org/artist/{artist.get('id', '')}",
+        "source": "MusicBrainz",
+    }
+
+
+def lookup_tvmaze(query: str) -> Optional[dict]:
+    from urllib.parse import quote
+
+    data = http_get_json(f"https://api.tvmaze.com/search/shows?q={quote(query)}")
+    return parse_tvmaze_show(data)
+
+
+def lookup_itunes(query: str) -> Optional[dict]:
+    from urllib.parse import quote
+
+    data = http_get_json(
+        f"https://itunes.apple.com/search?term={quote(query)}"
+        "&media=movie&entity=movie&limit=3"
+    )
+    return parse_itunes_result(data)
+
+
+def lookup_musicbrainz(artist: str, title: str = "") -> Optional[dict]:
+    from urllib.parse import quote
+
+    query = f"artist:{artist}" if artist else f"recording:{title}"
+    data = http_get_json(
+        f"https://musicbrainz.org/ws/2/artist/?query={quote(query)}&fmt=json&limit=1",
+        headers={"User-Agent": INFO_USER_AGENT},
+    )
+    return parse_musicbrainz(data)
+
+
+def lookup_track_info(title: str, artist: str, kind: str) -> Optional[dict]:
+    """Описание трека: фильмы/сериалы - TVmaze или iTunes, музыка - MusicBrainz."""
+    if kind == "tv":
+        return lookup_tvmaze(title) or lookup_itunes(title)
+    if kind == "video":
+        return lookup_itunes(title) or lookup_tvmaze(title)
+    return lookup_musicbrainz(artist, title)
+
+
+class InfoLookup(QObject):
+    """Фоновый поиск описания (daemon-поток: закрытие диалога безопасно)."""
+
+    finished = pyqtSignal(object)  # dict | None | Exception
+
+    def lookup(self, title: str, artist: str, kind: str) -> None:
+        threading.Thread(
+            target=self._run, args=(title, artist, kind), daemon=True
+        ).start()
+
+    def _run(self, title: str, artist: str, kind: str) -> None:
+        try:
+            result = lookup_track_info(title, artist, kind)
+        except Exception as exc:
+            result = exc
+        try:
+            self.finished.emit(result)
+        except RuntimeError:
+            pass  # приложение закрывается
+
+
+_INFO_LOOKUP: Optional[InfoLookup] = None
+
+
+def info_lookup() -> InfoLookup:
+    global _INFO_LOOKUP
+    if _INFO_LOOKUP is None:
+        _INFO_LOOKUP = InfoLookup()
+    return _INFO_LOOKUP
 
 
 def has_network(timeout: float = 1.5) -> bool:
@@ -4605,6 +4800,7 @@ class SongRow(QFrame):
             "Убрать из понравившихся" if self.song.liked else "Нравится"
         )
         queue = menu.addAction("В очередь")
+        info = menu.addAction("Инфо…")
         download = menu.addAction("Скачать")
         copy = menu.addAction("Скопировать ссылку")
         menu.addSeparator()
@@ -4615,6 +4811,7 @@ class SongRow(QFrame):
         actions = {
             like: "like",
             queue: "queue",
+            info: "info",
             download: "download",
             copy: "copy",
             hide: "hide",
@@ -7284,6 +7481,103 @@ class HeroBanner(QFrame):
         painter.end()
 
 
+class InfoDialog(QDialog):
+    """Краткая информация о треке или фильме: описание, рейтинг, ссылка."""
+
+    def __init__(self, song: Song, parent=None) -> None:
+        super().__init__(parent)
+        self.song = song
+        self._url = ""
+        self._image_url = ""
+        self.setWindowTitle(f"Инфо · {song.title}")
+        self.resize(460, 400)
+        lay = QVBoxLayout(self)
+
+        head = QHBoxLayout()
+        self.cover = QLabel()
+        self.cover.setFixedSize(96, 96)
+        self.cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.cover.setStyleSheet(
+            "border-radius:10px; background:rgba(255,255,255,0.06);"
+        )
+        self.cover.setPixmap(draw_icon("note", 40, "#666"))
+        head.addWidget(self.cover)
+        text = QVBoxLayout()
+        self.lbl_title = QLabel(song.title)
+        self.lbl_title.setStyleSheet("color:#fff; font-size:16px; font-weight:700;")
+        self.lbl_title.setWordWrap(True)
+        self.lbl_sub = QLabel(song.artists or "")
+        self.lbl_sub.setStyleSheet("color:#a6a6b3; font-size:12px;")
+        self.lbl_meta = QLabel("")
+        self.lbl_meta.setStyleSheet("color:#70707d; font-size:11px;")
+        text.addWidget(self.lbl_title)
+        text.addWidget(self.lbl_sub)
+        text.addWidget(self.lbl_meta)
+        text.addStretch()
+        head.addLayout(text, 1)
+        lay.addLayout(head)
+
+        self.lbl_rating = QLabel("")
+        self.lbl_rating.setStyleSheet("color:#f4b400; font-size:12px; font-weight:700;")
+        lay.addWidget(self.lbl_rating)
+
+        self.lbl_desc = QLabel("Ищу описание…")
+        self.lbl_desc.setWordWrap(True)
+        self.lbl_desc.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.lbl_desc.setMinimumHeight(130)
+        self.lbl_desc.setStyleSheet("color:#cfcfd8; font-size:12px;")
+        lay.addWidget(self.lbl_desc, 1)
+
+        bottom = QHBoxLayout()
+        self.lbl_source = QLabel("")
+        self.lbl_source.setStyleSheet("color:#70707d; font-size:10px;")
+        self.btn_open = QPushButton("Открыть страницу")
+        self.btn_open.clicked.connect(self._open_page)
+        self.btn_open.hide()
+        close = QPushButton("Закрыть")
+        close.clicked.connect(self.reject)
+        bottom.addWidget(self.lbl_source, 1)
+        bottom.addWidget(self.btn_open)
+        bottom.addWidget(close)
+        lay.addLayout(bottom)
+
+        info_lookup().finished.connect(self._on_info)
+        info_lookup().lookup(song.title, song.artists or "", song.kind)
+
+    def _on_info(self, result) -> None:
+        if isinstance(result, Exception):
+            self.lbl_desc.setText(f"Не удалось получить описание: {result}")
+            return
+        if not result:
+            self.lbl_desc.setText("Описание не найдено.")
+            return
+        self.lbl_title.setText(result.get("title") or self.song.title)
+        self.lbl_sub.setText(result.get("subtitle") or self.song.artists)
+        self.lbl_meta.setText(result.get("meta") or "")
+        self.lbl_rating.setText(result.get("rating") or "")
+        self.lbl_desc.setText(result.get("description") or "Описание не найдено.")
+        self.lbl_source.setText(f"Источник: {result.get('source', '')}")
+        self._url = result.get("url") or ""
+        self.btn_open.setVisible(bool(self._url))
+        image = result.get("image") or ""
+        if image:
+            self._image_url = image
+            loader = thumbnail_loader()
+            loader.loaded.connect(self._on_image)
+            loader.request(image)
+
+    def _on_image(self, url: str, image) -> None:
+        if url != self._image_url or image is None:
+            return
+        pixmap = rounded_pixmap(image, 96, 10)
+        if not pixmap.isNull():
+            self.cover.setPixmap(pixmap)
+
+    def _open_page(self) -> None:
+        if self._url:
+            webbrowser.open(self._url)
+
+
 class IptvDialog(QDialog):
     """IPTV: M3U-плейлист из файла или ссылки, фильтр и запуск канала."""
 
@@ -7637,6 +7931,9 @@ class MusicWidget(QMainWindow):
         self._archive_item_worker: Optional[ArchiveItemWorker] = None
         self._resume_position_ms = 0
         # локальные папки: следующие/предыдущие идут только из выбранной папки
+        self._iptv_queue: list[Song] = []
+        self._iptv_index = 0
+        self._iptv_current_url = ""
         self._station_queue: list[Song] = []
         self._station_index = 0
         self._local_queue: list[Song] = []
@@ -7812,6 +8109,9 @@ class MusicWidget(QMainWindow):
         self.btn_stations.setFixedWidth(34)
         self.btn_stations.setToolTip("Интернет-радио (бесплатные станции)")
         self.btn_stations.clicked.connect(self._open_radio_stations)
+        self.btn_iptv = QPushButton()
+        self.btn_iptv.setToolTip("IPTV каналы")
+        self.btn_iptv.clicked.connect(self._open_iptv)
         self.btn_open_video = QPushButton()
         self.btn_open_video.setToolTip("Открыть локальное видео")
         self.btn_open_video.clicked.connect(self._open_local_video_file)
@@ -7823,16 +8123,17 @@ class MusicWidget(QMainWindow):
             (self.btn_radio_builder, "mix"),
             (self.btn_local, "folder"),
             (self.btn_stations, "radio"),
+            (self.btn_iptv, "film"),
             (self.btn_open_video, "film"),
         ):
             _button.setText("")
             set_button_icon(
                 _button,
                 _kind,
-                16,
+                18,
                 "#ff2d55" if _button is self.btn_liked else "#ffffff",
             )
-            style_round_button(_button, 32)
+            style_round_button(_button, 34)
         self.cmb_source = QComboBox()
         self.cmb_source.addItem("YouTube", "youtube")
         self.cmb_source.addItem("SoundCloud", "soundcloud")
@@ -7871,6 +8172,7 @@ class MusicWidget(QMainWindow):
         tools_lay.addWidget(self.btn_radio_builder)
         tools_lay.addWidget(self.btn_local)
         tools_lay.addWidget(self.btn_stations)
+        tools_lay.addWidget(self.btn_iptv)
         tools_lay.addWidget(self.btn_open_video)
         tools_lay.addStretch()
         lay.addLayout(tools_lay)
@@ -7983,6 +8285,11 @@ class MusicWidget(QMainWindow):
             else:
                 style_round_button(_button, _diameter)
         set_button_icon(self.btn_play, "play", 26, "#111111")
+        self.btn_info = QPushButton()
+        self.btn_info.setToolTip("Инфо о треке")
+        set_button_icon(self.btn_info, "info", 16)
+        style_round_button(self.btn_info, 34)
+        self.btn_info.clicked.connect(lambda: self._show_info())
         self.btn_shuffle = QPushButton()
         self.btn_shuffle.setCheckable(True)
         self.btn_shuffle.setToolTip("Перемешать")
@@ -8071,6 +8378,7 @@ class MusicWidget(QMainWindow):
             set_button_icon(_button, _kind, 16)
             style_round_button(_button, 34)
         ctrl_lay.addWidget(self.btn_save)
+        ctrl_lay.addWidget(self.btn_info)
         ctrl_lay.addWidget(self.btn_shuffle)
         ctrl_lay.addWidget(self.btn_prev)
         ctrl_lay.addWidget(self.btn_play)
@@ -8326,12 +8634,6 @@ class MusicWidget(QMainWindow):
                 self._request_station_logo(button, logo)
             quick_grid.addWidget(button, quick_row + index // 2, index % 2)
         quick_row += (len(QUICK_STATIONS) + 1) // 2
-        iptv_tile = self._make_tile(
-            "IPTV каналы", "film", "M3U-плейлист: файл или ссылка"
-        )
-        iptv_tile.clicked.connect(self._open_iptv)
-        quick_grid.addWidget(iptv_tile, quick_row, 0, 1, 2)
-        quick_row += 1
         services_head = QLabel("Сервисы: откройте и скопируйте ссылку")
         services_head.setStyleSheet(section_style)
         quick_grid.addWidget(services_head, quick_row, 0, 1, 2)
@@ -9135,18 +9437,14 @@ class MusicWidget(QMainWindow):
             button = QToolButton()
             button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
             button.setText(
-                button.fontMetrics().elidedText(
-                    title, Qt.TextElideMode.ElideRight, 150
-                )
+                button.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 150)
             )
             button.setToolTip(title)
             button.setFixedHeight(58)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             hue = (sum(ord(ch) for ch in title) * 37) % 360
             r1, g1, b1 = colorsys.hls_to_rgb(hue / 360.0, 0.30, 0.55)
-            r2, g2, b2 = colorsys.hls_to_rgb(
-                ((hue + 40) % 360) / 360.0, 0.20, 0.60
-            )
+            r2, g2, b2 = colorsys.hls_to_rgb(((hue + 40) % 360) / 360.0, 0.20, 0.60)
             button.setStyleSheet(
                 "QToolButton { color:#fff; border:none; border-radius:10px;"
                 " font-size:11px; font-weight:600;"
@@ -9157,9 +9455,7 @@ class MusicWidget(QMainWindow):
             )
             set_button_icon(button, "play", 14, "#ffffff")
             button.clicked.connect(
-                lambda _checked=False, pid=pick["id"]: self._load_home_playlist(
-                    pid
-                )
+                lambda _checked=False, pid=pick["id"]: self._load_home_playlist(pid)
             )
             self.home_picks_grid.addWidget(button, index // 2, index % 2)
 
@@ -9194,9 +9490,30 @@ class MusicWidget(QMainWindow):
         dialog = IptvDialog(self.settings, self)
         dialog.channel_selected.connect(self._play_iptv_channel)
         dialog.exec()
+        channels = dialog.channels()
+        self._iptv_queue = [
+            Song(
+                video_id=f"tv:{ch.get('url')}",
+                title=str(ch.get("name") or "Канал"),
+                artists=str(ch.get("group") or "IPTV"),
+                source="radio",
+                source_url=str(ch.get("url")),
+            )
+            for ch in channels
+            if ch.get("url")
+        ]
+        self._iptv_index = next(
+            (
+                index
+                for index, song in enumerate(self._iptv_queue)
+                if song.source_url == self._iptv_current_url
+            ),
+            0,
+        )
 
     def _play_iptv_channel(self, name: str, url: str) -> None:
         """Запускает IPTV-канал в видео-панели (HLS и др. играет mpv)."""
+        self._iptv_current_url = url
         song = Song(
             video_id=f"tv:{url}",
             title=name,
@@ -9273,6 +9590,19 @@ class MusicWidget(QMainWindow):
             0,
         )
 
+    def _iptv_step(self, delta: int) -> bool:
+        """Стрелки листают каналы текущего IPTV-плейлиста."""
+        if (
+            not self._iptv_queue
+            or self.current_song is None
+            or not self.current_song.video_id.startswith("tv:")
+        ):
+            return False
+        self._iptv_index = (self._iptv_index + delta) % len(self._iptv_queue)
+        song = self._iptv_queue[self._iptv_index]
+        self._play_iptv_channel(song.title, song.source_url or "")
+        return True
+
     def _station_step(self, delta: int) -> bool:
         if (
             not self._station_queue
@@ -9280,9 +9610,7 @@ class MusicWidget(QMainWindow):
             or self.current_song.source != "radio"
         ):
             return False
-        self._station_index = (self._station_index + delta) % len(
-            self._station_queue
-        )
+        self._station_index = (self._station_index + delta) % len(self._station_queue)
         self._play_song(self._station_queue[self._station_index], _push_back=False)
         return True
 
@@ -9967,6 +10295,8 @@ class MusicWidget(QMainWindow):
 
     def _prev(self) -> None:
         self._user_switched = True
+        if self._iptv_step(-1):
+            return
         if self._station_step(-1):
             return
         if self._local_step(-1):
@@ -9996,6 +10326,8 @@ class MusicWidget(QMainWindow):
         self._user_switched = True
         if self._repeat == 2 and self.current_song:
             self._replay_current()
+            return
+        if self._iptv_step(1):
             return
         if self._station_step(1):
             return
@@ -10394,6 +10726,8 @@ class MusicWidget(QMainWindow):
         elif action == "queue":
             self._radio_queue.insert(0, song)
             self.lbl_status.setText("Добавлено в очередь")
+        elif action == "info":
+            self._show_info(song)
         elif action == "copy":
             link = song.source_url or (
                 f"https://music.youtube.com/watch?v={song.video_id}"
@@ -10638,6 +10972,13 @@ class MusicWidget(QMainWindow):
     def _on_autoplay_toggled(self, enabled: bool) -> None:
         self._autoplay = enabled
         self.settings.setValue("autoplay", "true" if enabled else "false")
+
+    def _show_info(self, song: Optional[Song] = None) -> None:
+        target = song or self.current_song
+        if target is None:
+            return
+        dialog = InfoDialog(target, self)
+        dialog.exec()
 
     def _save_current_media(self) -> None:
         """Сохраняет текущий трек или видео в выбранную папку."""

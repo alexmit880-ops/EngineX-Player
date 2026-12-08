@@ -1455,6 +1455,87 @@ def test_prune_audio_cache_alias(tmp_path):
     assert new.exists() and not old.exists()
 
 
+def test_strip_html():
+    """Описания из API приходят с HTML - теги убираются."""
+    assert main.strip_html("<p>Hello <b>world</b></p>") == "Hello world"
+    assert main.strip_html("") == ""
+
+
+def test_parse_tvmaze_show():
+    """TVmaze: сериал превращается в карточку с рейтингом и постером."""
+    data = [
+        {
+            "show": {
+                "name": "Dark",
+                "type": "Scripted",
+                "genres": ["Drama", "Mystery"],
+                "summary": "<p>Time travel.</p>",
+                "rating": {"average": 8.5},
+                "premiered": "2017-12-01",
+                "network": {"name": "Netflix"},
+                "image": {"medium": "http://img"},
+                "url": "http://tvmaze",
+            }
+        }
+    ]
+    info = main.parse_tvmaze_show(data)
+    assert info is not None
+    assert info["title"] == "Dark"
+    assert info["rating"] == "8.5/10"
+    assert info["description"] == "Time travel."
+    assert info["image"] == "http://img"
+    assert "Netflix" in info["meta"]
+    assert main.parse_tvmaze_show({}) is None
+
+
+def test_parse_itunes_result():
+    """iTunes: фильм -> карточка, постер крупнее 100px."""
+    data = {
+        "results": [
+            {
+                "trackName": "Dune",
+                "kind": "feature-movie",
+                "primaryGenreName": "Sci-Fi",
+                "longDescription": "Desert.",
+                "artworkUrl100": "http://a/100x100bb.jpg",
+                "releaseDate": "2021-01-01",
+                "artistName": "Warner",
+                "trackViewUrl": "http://itunes",
+            }
+        ]
+    }
+    info = main.parse_itunes_result(data)
+    assert info is not None
+    assert info["title"] == "Dune"
+    assert info["image"] == "http://a/300x300bb.jpg"
+    assert info["url"] == "http://itunes"
+    assert info["description"] == "Desert."
+    assert main.parse_itunes_result({}) is None
+
+
+def test_parse_musicbrainz():
+    """MusicBrainz: исполнитель -> страна, годы, теги, ссылка."""
+    data = {
+        "artists": [
+            {
+                "id": "x",
+                "name": "Linkin Park",
+                "country": "US",
+                "life-span": {"begin": "1996"},
+                "tags": [{"name": "nu metal"}, {"name": "rock"}],
+                "disambiguation": "American rock band",
+            }
+        ]
+    }
+    info = main.parse_musicbrainz(data)
+    assert info is not None
+    assert info["title"] == "Linkin Park"
+    assert "US" in info["meta"] and "1996" in info["meta"]
+    assert info["description"] == "American rock band"
+    assert info["url"].endswith("/artist/x")
+    assert main.parse_musicbrainz({}) is None
+
+
 def test_has_network(monkeypatch):
     """Проверка сети не падает и различает доступность."""
     import socket
