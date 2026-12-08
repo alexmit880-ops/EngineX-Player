@@ -4416,7 +4416,7 @@ class SongListWidget(NoChainList):
     def _add_row(self, song: Song) -> None:
         self._clear_placeholder()
         item = QListWidgetItem(self)
-        w = SongRow(song)
+        w = SongRow(song, alt=bool(self.count() % 2))
         if self._playing_id:
             w.set_playing(w.song.video_id == self._playing_id)
         w.clicked.connect(lambda s=song: self.song_clicked.emit(s))
@@ -4475,10 +4475,11 @@ class SongRow(QFrame):
     clicked = pyqtSignal(Song)
     action_requested = pyqtSignal(Song, str)  # (трек, действие)
 
-    def __init__(self, song: Song) -> None:
+    def __init__(self, song: Song, alt: bool = False) -> None:
         super().__init__()
         self.song = song
         self._playing = False
+        self._alt = alt
         self.setFixedHeight(44)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._set_style(hover=False)
@@ -4573,8 +4574,12 @@ class SongRow(QFrame):
     def _set_style(self, hover: bool = False) -> None:
         if self._playing:
             bg = "rgba(244,63,94,0.18)"
+        elif hover:
+            bg = "rgba(255,255,255,0.10)"
+        elif getattr(self, "_alt", False):
+            bg = "rgba(255,255,255,0.03)"  # зебра: строки не сливаются
         else:
-            bg = "rgba(255,255,255,0.10)" if hover else "transparent"
+            bg = "transparent"
         self.setStyleSheet(
             f"""
             SongRow {{ background: {bg}; border-radius: 8px; }}
@@ -5926,6 +5931,7 @@ class LyricsScreen(QWidget):
         if not self._text_enabled:
             self.list_lyrics.hide()
             self.lbl_empty.hide()
+        self._sync_presence()
 
     def set_envelope(self, envelope: list[float]) -> None:
         self._envelope = list(envelope or [])
@@ -6064,6 +6070,7 @@ class LyricsScreen(QWidget):
             self.lbl_empty.hide()
         else:
             self.lbl_empty.show()
+        self._sync_presence()
         sizes = self.split_video.sizes()
         if len(sizes) == 2 and sizes[1] < 40:
             total = max(240, self.split_video.height())
@@ -6148,6 +6155,7 @@ class LyricsScreen(QWidget):
         self._ensure_mpv()
         assert self._mpv is not None
         self._engine = "mpv"
+        self.show()
         self._video_loading = True
         self.update()
         self.set_video_status("Загружаю видео…")
@@ -6212,6 +6220,7 @@ class LyricsScreen(QWidget):
         self.lbl_cover.hide()
         self.set_video_status("")
         self._fit_video_pane()
+        self._sync_presence()
         self._controls_timer.start()
 
     def _on_mpv_playing(self, playing: bool) -> None:
@@ -6273,6 +6282,7 @@ class LyricsScreen(QWidget):
         """Сразу показывает видео-область, пока файл качается."""
         if self._player is None:
             return
+        self.show()
         self.video.show()
         self.video.raise_()
         self._layout_video_overlays()
@@ -6310,6 +6320,7 @@ class LyricsScreen(QWidget):
         self.lbl_cover.show()
         self.split_video.setSizes([0, 1] if self._embedded else [300, 160])
         self.set_video_status("")
+        self._sync_presence()
 
     def toggle_video_pause(self) -> bool:
         """Пауза/продолжение видео. True, если теперь играет."""
@@ -6436,6 +6447,29 @@ class LyricsScreen(QWidget):
         value = max(0, min(100, self.slider_vol.value() + delta))
         self.slider_vol.setValue(value)  # valueChanged -> _set_video_volume
         self.set_video_status(f"Громкость {value}%")
+
+    def _sync_presence(self) -> None:
+        """Панель скрывается совсем, когда показывать нечего (нет видео и текста)."""
+        has_content = (
+            self._video_active or bool(self._timed) or self.list_lyrics.count() > 0
+        )
+        if has_content == self.isVisible():
+            return
+        self.setVisible(has_content)
+        main_split = getattr(self.window(), "main_split", None)
+        if main_split is None:
+            return
+        sizes = main_split.sizes()
+        total = sum(sizes)
+        if total <= 0:
+            return
+        if has_content:
+            if sizes[0] < 60:
+                share = int(total * 0.55)
+                main_split.setSizes([share, max(1, total - share)])
+        else:
+            # контент поднимается вверх, серой зоны не остаётся
+            main_split.setSizes([0, total])
 
     def _fit_video_pane(self) -> None:
         """Видео занимает 16:9, а не всю пустую область под ним."""
@@ -7406,6 +7440,8 @@ class MusicWidget(QMainWindow):
         # пропорции применяем после show(): до него у сплиттеров нет размера
         QTimer.singleShot(0, self._restore_splitter_proportions)
         self._log_ui_metrics()
+        # при запуске нет ни видео, ни текста - панель не должна занимать место
+        QTimer.singleShot(0, self._lyrics_screen._sync_presence)
         self._build_tray()
         self._check_dependencies()
         self._show_history()
@@ -7635,6 +7671,8 @@ class MusicWidget(QMainWindow):
 
         self.lbl_cover = QLabel()
         self.lbl_cover.setFixedSize(COVER_SIZE, COVER_SIZE)
+        self.lbl_cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_cover.setPixmap(draw_icon("note", 28, "#666"))
         self.lbl_cover.setStyleSheet("border-radius:8px; background:#222;")
         self.lbl_cover.setCursor(Qt.CursorShape.PointingHandCursor)
         self.lbl_cover.mousePressEvent = lambda e: self._open_current_in_browser()
@@ -7642,10 +7680,12 @@ class MusicWidget(QMainWindow):
 
         info_lay = QVBoxLayout()
         info_lay.setSpacing(2)
-        self.lbl_now_title = QLabel("—")
-        self.lbl_now_title.setStyleSheet("color:#fff; font-weight:700; font-size:14px;")
+        self.lbl_now_title = QLabel("Ничего не воспроизводится")
+        self.lbl_now_title.setStyleSheet(
+            "color:#a6a6b3; font-weight:600; font-size:14px;"
+        )
         self.lbl_now_title.setWordWrap(True)
-        self.lbl_now_artists = QLabel("—")
+        self.lbl_now_artists = QLabel("Выберите трек в списке")
         self.lbl_now_artists.setStyleSheet("color:#aaa; font-size:12px;")
         self.lbl_now_album = QLabel("")
         self.lbl_now_album.setStyleSheet("color:#888; font-size:11px;")
@@ -7835,6 +7875,7 @@ class MusicWidget(QMainWindow):
         self._filter_buttons: dict[str, QPushButton] = {}
         self._filter_labels = {"": "Все", **KIND_LABELS}
         self._results_filter = ""
+        self._filter_allowed = True
         for label, kind in (
             ("Все", ""),
             ("Музыка", "music"),
@@ -7975,6 +8016,8 @@ class MusicWidget(QMainWindow):
         quick_row += 1
         for index, (name, url) in enumerate(QUICK_STATIONS):
             button = self._make_tile(name, "radio", url)
+            button.setMinimumHeight(52)
+            set_button_icon(button, "radio", 24)
             button.clicked.connect(
                 lambda _=False, n=name, u=url: self._play_quick_station(n, u)
             )
@@ -8610,6 +8653,9 @@ class MusicWidget(QMainWindow):
         self.list_results.setVisible(not home and not library)
         self.lbl_similar.setVisible(name == "search")
         self.list_similar.setVisible(name == "search")
+        # строка фильтров относится только к результатам поиска
+        self._filter_allowed = not home and not library
+        self._update_filter_counts()
         if library:
             self._show_library(self._library_category)
         elif home:
@@ -8747,7 +8793,7 @@ class MusicWidget(QMainWindow):
     def _apply_station_logo(self, button, logo_url, url, image) -> None:
         if url != logo_url or image is None:
             return
-        pixmap = rounded_pixmap(image, 20, 5)
+        pixmap = rounded_pixmap(image, 24, 6)
         if not pixmap.isNull():
             button.setIcon(QIcon(pixmap))
 
@@ -8876,9 +8922,11 @@ class MusicWidget(QMainWindow):
         for song in songs:
             counts[song.kind] = counts.get(song.kind, 0) + 1
         total = len(songs)
-        # пока результатов нет, панель фильтров не должна «парить» в пустоте
+        # фильтры видны только в поиске и когда есть что фильтровать
         if hasattr(self, "filter_bar"):
-            self.filter_bar.setVisible(bool(songs))
+            self.filter_bar.setVisible(
+                getattr(self, "_filter_allowed", True) and bool(songs)
+            )
         for kind, button in self._filter_buttons.items():
             label = self._filter_labels[kind]
             number = total if kind == "" else counts.get(kind, 0)
@@ -9082,6 +9130,7 @@ class MusicWidget(QMainWindow):
             self._lyrics_screen.stop_video()
             self._video_active = False
         self._remember_played(song)
+        self.lbl_now_title.setStyleSheet("color:#fff; font-weight:700; font-size:14px;")
         self.lbl_now_title.setText(song.title)
         self.lbl_now_artists.setText(song.artists or "—")
         self.lbl_now_album.setText(song.album or "")
@@ -9648,6 +9697,7 @@ class MusicWidget(QMainWindow):
             _song_list.set_playing(song.video_id)
         song.liked = song.video_id in self._liked_ids()
         self._set_like_icon(song.liked)
+        self.lbl_now_title.setStyleSheet("color:#fff; font-weight:700; font-size:14px;")
         self.lbl_now_title.setText(song.title)
         self.lbl_now_artists.setText(song.artists or "—")
         self.lbl_now_album.setText(song.album or "")
