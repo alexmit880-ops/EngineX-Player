@@ -101,6 +101,14 @@ def norm_artist(name: str | None) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+def _diversity_key(c: "Candidate") -> str:
+    """Ключ для разнесения треков: артист, а без него - имя канала.
+
+    На вес вкуса и бан это не влияет: только на паузу между похожими.
+    """
+    return c.artist_norm or norm_artist(c.artist)
+
+
 def _split_tags(v) -> tuple[str, ...]:
     if not v:
         return ()
@@ -136,6 +144,7 @@ class Candidate:
     reason: str = ""  # заполняется Wave: почему этот трек в волне
     score: float = 0.0
     artist_confident: bool = True  # False, если исполнитель угадан по каналу
+    via: str = ""  # каким запросом найден: mix:/artist:/tag:
 
     def __post_init__(self):
         self.tags = _split_tags(self.tags)
@@ -314,6 +323,15 @@ class YouTubeMixSource:
     ):
         self._extract = extractor or self._yt_dlp_extract
         self.max_duration_s = max_duration_s
+        self._turn = 0  # ротация запросов между сборами
+
+    def _rotate(self, items, k: int) -> list:
+        """Разные элементы на каждый сбор: пул не должен иссякать."""
+        items = list(items)
+        if not items:
+            return []
+        start = (self._turn - 1) % len(items)
+        return [items[(start + i) % len(items)] for i in range(min(k, len(items)))]
 
     @staticmethod
     def _yt_dlp_extract(url: str, limit: int) -> list:
@@ -331,28 +349,33 @@ class YouTubeMixSource:
         return list((info or {}).get("entries") or [])
 
     def fetch(self, seeds: Seeds, n: int) -> list:
-        # (url, дополнительные теги): по ним видно, каким запросом найден трек
-        queries: list[tuple[str, tuple]] = []
-        for tid in seeds.track_ids[-2:]:
-            if tid.startswith("youtube:"):
-                vid = tid.split(":", 1)[1]
-                queries.append(
-                    (f"https://www.youtube.com/watch?v={vid}&list=RD{vid}", ())
+        self._turn += 1
+        # (url, дополнительные теги, откуда пришёл): ротация между сборами
+        queries: list[tuple[str, tuple, str]] = []
+        track_pool = [t for t in seeds.track_ids[-6:] if t.startswith("youtube:")]
+        for tid in self._rotate(track_pool, 2):
+            vid = tid.split(":", 1)[1]
+            queries.append(
+                (
+                    f"https://www.youtube.com/watch?v={vid}&list=RD{vid}",
+                    (),
+                    f"mix:{vid}",
                 )
-        queries += [(f"ytsearch{n}:{a}", ()) for a in seeds.artists[:2]]
-        queries += [
-            (f"ytsearch{n}:{t} music", (t,)) for t in (seeds.mood_tags + seeds.tags)[:2]
-        ]
+            )
+        for artist in self._rotate(seeds.artists, 2):
+            queries.append((f"ytsearch{n}:{artist}", (), f"artist:{artist}"))
+        for tag in self._rotate(seeds.mood_tags + seeds.tags, 2):
+            queries.append((f"ytsearch{n}:{tag} music", (tag,), f"tag:{tag}"))
         if not queries:
             return []
         per_query = max(5, min(int(n), 12))
         out = []
         with ThreadPoolExecutor(max_workers=min(4, len(queries))) as ex:
             futures = {
-                ex.submit(self._cached_extract, url, per_query): extra
-                for url, extra in queries
+                ex.submit(self._cached_extract, url, per_query): (extra, via)
+                for url, extra, via in queries
             }
-            for future, extra in futures.items():
+            for future, (extra, via) in futures.items():
                 try:
                     entries = future.result()
                 except Exception as e:  # один плохой запрос не ломает остальные
@@ -363,6 +386,7 @@ class YouTubeMixSource:
                     if cand:
                         if extra:
                             cand.tags = _split_tags(tuple(cand.tags) + tuple(extra))
+                        cand.via = via
                         out.append(cand)
         return out
 
@@ -547,6 +571,11 @@ class Wave:
             return f"Вы часто слушаете {c.artist}"
         if any(m in c.tags for m in self.settings.mood_tags):
             return "Под настроение"
+        via = getattr(c, "via", "")
+        if via.startswith("artist:"):
+            return "Похоже на " + via.split(":", 1)[1]
+        if via.startswith("mix:"):
+            return "Из микса по вашему треку"
         hits = sorted(
             (t for t in c.tags if t not in IGNORED_TAGS and p.tags.get(t, 0.0) > 0),
             key=lambda t: -p.tags[t],
@@ -564,8 +593,9 @@ class Wave:
         return last is None or now - last >= TRACK_COOLDOWN_S
 
     def _choose(self, group: list, blocked) -> Candidate | None:
+        blocked = blocked or ()
         eligible = [
-            c for c in group if not (c.artist_norm and c.artist_norm in blocked)
+            c for c in group if not (_diversity_key(c) and _diversity_key(c) in blocked)
         ][:5]
         if not eligible:
             return None
@@ -615,10 +645,11 @@ class Wave:
                 if chosen in group:
                     group.remove(chosen)
             out.append(chosen)
-            if chosen.artist_norm:
-                artist_counts[chosen.artist_norm] += 1
+            key = _diversity_key(chosen)
+            if key:
+                artist_counts[key] += 1
             self._served[chosen.track_id] = now
-            gap.append(chosen.artist_norm)
+            gap.append(key)
         self._recent_artists = gap
         return out
 

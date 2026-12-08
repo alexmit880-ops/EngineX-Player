@@ -248,6 +248,71 @@ def test_mood_query_tags_candidates():
     assert out and any("chill" in c.tags for c in out)
 
 
+def test_wave_soak_long_session():
+    """Долгая сессия: без повторов, пул иссякает - пустой список, не зацикливание."""
+
+    class Bounded:
+        name, kind = "bounded", "music"
+
+        def __init__(self, total):
+            self.total = total
+            self.i = 0
+
+        def fetch(self, seeds, n):
+            take = min(n, 10)  # небольшими порциями, чтобы пул кончался
+            chunk = [
+                Candidate(f"yt:{i}", f"song {i}", f"Artist {i % 15}")
+                for i in range(self.i, min(self.total, self.i + take))
+            ]
+            self.i += take
+            return chunk
+
+    w = Wave(TasteProfile(NOW), [Bounded(25)], WaveSettings(), rng=random.Random(3), now=lambda: NOW)
+    sizes, seen = [], []
+    for _ in range(4):
+        batch = w.next_batch(10)
+        sizes.append(len(batch))
+        seen += [c.track_id for c in batch]
+    assert sizes[:2] == [10, 10]
+    assert sizes[-1] == 0
+    assert len(seen) == len(set(seen))  # без повторов
+    assert len({c.split(":")[1] for c in seen}) == 25
+
+
+def test_query_rotation_changes_artists():
+    """Каждый сбор использует другие запросы - пул не иссякает."""
+    urls = []
+
+    def fake_extract(url, limit):
+        urls.append(url)
+        return [{"id": f"v{len(urls)}", "title": "t", "channel": "c", "duration": 60}]
+
+    src = YouTubeMixSource(extractor=fake_extract)
+    seeds = W.Seeds(artists=["A", "B", "C"])
+    src.fetch(seeds, 2)
+    src.fetch(seeds, 2)
+    artist_urls = [u for u in urls if u.startswith("ytsearch") and "music" not in u]
+    assert any("A" in u for u in artist_urls[:2])
+    assert any("C" in u for u in artist_urls[2:])
+
+
+def test_unconfident_artist_still_spaced():
+    """Без artist_norm разнообразие считает по имени канала."""
+    cands = [
+        Candidate(f"yt:{i}", f"song {i}", "Same Channel", artist_confident=False)
+        for i in range(6)
+    ]
+    batch = wave_for([], cands).pick(cands, 4)
+    assert sum(1 for c in batch if c.artist == "Same Channel") <= 2
+
+
+def test_via_reason():
+    """Подпись говорит, каким запросом найден трек."""
+    w = wave_for([], [])
+    assert w.explain(Candidate("yt:1", "song", "Someone", via="artist:Someone")) == "Похоже на Someone"
+    assert w.explain(Candidate("yt:2", "song", "X", via="mix:abc")) == "Из микса по вашему треку"
+
+
 def test_artist_cap_per_batch():
     """Не больше двух треков одного исполнителя в пачке."""
     cands = [cand(i, "Same") for i in range(6)] + [cand(10, "Other")]

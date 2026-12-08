@@ -6966,6 +6966,11 @@ class MusicWidget(QMainWindow):
         self._play_event_id = 0
         self._play_log_song: Optional[Song] = None
         self._user_switched = False
+        self._undo_action = None
+        self._undo_timer = QTimer(self)
+        self._undo_timer.setSingleShot(True)
+        self._undo_timer.setInterval(6000)
+        self._undo_timer.timeout.connect(self._hide_undo)
         self._view = "search"
         self._library_category = "liked"
         self._home_loaded = False
@@ -7430,6 +7435,16 @@ class MusicWidget(QMainWindow):
         self.lbl_status = QLabel("")
         self.lbl_status.setStyleSheet("color:#a6a6b3; font-size:11px;")
         now_lay.addWidget(self.lbl_status, 0, Qt.AlignmentFlag.AlignBottom)
+        self.btn_undo = QPushButton("Отменить")
+        self.btn_undo.setFixedHeight(22)
+        self.btn_undo.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.10); color:#e8e8ef;"
+            " border:none; border-radius:11px; font-size:11px; padding: 0 10px; }"
+            "QPushButton:hover { background: rgba(244,63,94,0.30); }"
+        )
+        self.btn_undo.clicked.connect(self._run_undo)
+        self.btn_undo.hide()
+        now_lay.addWidget(self.btn_undo, 0, Qt.AlignmentFlag.AlignBottom)
 
         # === похожие треки ===
         self.lbl_similar = QLabel("Похожие треки")
@@ -8912,8 +8927,9 @@ class MusicWidget(QMainWindow):
         self._wave_worker.start()
 
     def _on_wave_ready(self, result) -> None:
-        if isinstance(result, Exception):
-            self.lbl_status.setText(f"Волна: {result}")
+        if isinstance(result, Exception) or not result:
+            self.lbl_status.setText("Не удалось собрать волну — играю из понравившихся")
+            self._wave_fallback()
             return
         added = 0
         for candidate in result:
@@ -8923,12 +8939,29 @@ class MusicWidget(QMainWindow):
             self._wave_candidates[song.video_id] = candidate
             self._radio_queue.append(song)
             added += 1
+            # отладочный лог: потом по нему видно, какие запросы дают пропуски
+            log_video(
+                f"wave pick {candidate.track_id} via={getattr(candidate, 'via', '')} "
+                f"score={candidate.score:.2f} reason={candidate.reason}"
+            )
         log_video(f"wave: added {added} tracks")
         if self._radio_waiting and not self._video_active and self._radio_queue:
             self._radio_waiting = False
             self._play_next_radio(refetch=False)
         elif added == 0 and not self._radio_queue:
             self.lbl_status.setText("Волна: пока нет новых треков")
+
+    def _wave_fallback(self) -> None:
+        """Волна не собралась: играем перемешанное из понравившихся."""
+        if not self._liked_songs:
+            self.lbl_status.setText("Волна: нет данных для подбора")
+            return
+        import random
+
+        song = random.choice(list(self._liked_songs))
+        self._radio_queue.append(song)
+        if not self._video_active:
+            self._play_next_radio(refetch=False)
 
     def _show_wave_reason(self, song: Song) -> None:
         """Показывает, почему волна выбрала этот трек."""
@@ -9160,6 +9193,33 @@ class MusicWidget(QMainWindow):
         if self._view == "library":
             self._show_library(self._library_category)
 
+    def _show_undo(self, label: str, action) -> None:
+        self._undo_action = action
+        self.btn_undo.setText(f"Отменить: {label}")
+        self.btn_undo.show()
+        self._undo_timer.start()
+
+    def _hide_undo(self) -> None:
+        self._undo_action = None
+        self.btn_undo.hide()
+
+    def _run_undo(self) -> None:
+        action = self._undo_action
+        self._undo_timer.stop()
+        self._hide_undo()
+        if action is not None:
+            action()
+
+    def _undo_dislike(self, song: Song) -> None:
+        song.disliked = False
+        self._disliked_songs = [
+            s for s in self._disliked_songs if s.video_id != song.video_id
+        ]
+        self._save_disliked_songs()
+        self._events.add(song, "undislike")
+        self._wave_feedback("undislike")
+        self._play_song(song, _push_back=False)
+
     def _toggle_dislike(self) -> None:
         if not self.current_song:
             return
@@ -9182,6 +9242,10 @@ class MusicWidget(QMainWindow):
         self._wave_feedback("dislike" if song.disliked else "undislike")
         self.btn_dislike.setChecked(song.disliked)
         self.lbl_status.setText("Больше не рекомендую" if song.disliked else "")
+        if song.disliked and (self.player.is_playing or self._video_active):
+            # сразу переключаем, но даём шанс передумать
+            self._next()
+            self._show_undo("дизлайк", lambda s=song: self._undo_dislike(s))
         if self._view == "library":
             self._show_library(self._library_category)
 
