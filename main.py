@@ -6397,11 +6397,10 @@ class LyricsScreen(QWidget):
         self.video_controls.hide()
         self.lbl_subtitle.hide()
         self.lbl_cover.show()
-        self.split_video.setSizes([0, 1] if self._embedded else [300, 160])
         self.set_video_status("")
+        self._fit_video_pane()
         self._sync_presence()
         if getattr(self.window(), "_compact", False):
-            self._fit_video_pane()
             update_size = getattr(self.window(), "_update_compact_size", None)
             if update_size is not None:
                 update_size()
@@ -6578,19 +6577,14 @@ class LyricsScreen(QWidget):
             main_split.setSizes([0, total])
 
     def _fit_video_pane(self) -> None:
-        """Видео занимает 16:9, а не всю пустую область под ним."""
-        if getattr(self.window(), "_compact", False):
-            # мини-плеер: только видео, без панели текста
+        """Видео занимает всю панель; без видео - текст или обложка."""
+        if self._video_active:
+            # мини-обложка под видео не нужна: она есть в нижней панели
             self.list_lyrics.hide()
-            self.split_video.setSizes([1, 0] if self._video_active else [0, 1])
+            self.split_video.setSizes([1, 0])
             return
-        total = self.split_video.height()
-        width = self.split_video.width()
-        if total <= 0 or width <= 0:
-            return
-        ideal = int(width * 9 / 16)
-        ideal = max(140, min(ideal, int(total * 0.75)))
-        self.split_video.setSizes([ideal, max(0, total - ideal)])
+        self.list_lyrics.show()
+        self.split_video.setSizes([0, 1])
 
     def _normal_video_height(self) -> int:
         return 120 if self._embedded else 220
@@ -8232,7 +8226,7 @@ class MusicWidget(QMainWindow):
         recent_head.setStyleSheet(
             "color:#cfcfd8; font-size:12px; font-weight:600; letter-spacing:1px;"
         )
-        recent_head.setContentsMargins(0, 0, 0, 4)
+        recent_head.setContentsMargins(0, 0, 0, 10)
         lib_lay.addWidget(recent_head)
         self.recent_scroll = QScrollArea()
         self.recent_scroll.setWidgetResizable(True)
@@ -8252,7 +8246,7 @@ class MusicWidget(QMainWindow):
         self.recent_scroll.setWidget(recent_inner)
         lib_lay.addWidget(self.recent_scroll)
 
-        lib_lay.addSpacing(12)
+        lib_lay.addSpacing(16)
         self.lbl_lib_title = QLabel("")
         self.lbl_lib_title.setStyleSheet(
             "color:#cfcfd8; font-size:12px; font-weight:600; letter-spacing:1px;"
@@ -8390,6 +8384,7 @@ class MusicWidget(QMainWindow):
         self.hero.play_clicked.connect(self._hero_play)
         wave_lay.addWidget(self.hero)
         wave_row = QHBoxLayout()
+        wave_row.setContentsMargins(0, 10, 0, 0)
         wave_row.addStretch(1)
         self.btn_wave = QPushButton(" Моя волна")
         set_button_icon(self.btn_wave, "play", 12, "#ffffff")
@@ -9447,7 +9442,7 @@ class MusicWidget(QMainWindow):
                 headers,
                 live=song.source == "radio",
             )
-            self.lbl_status.setText("Видео-поток")
+            self.lbl_status.setText("")
             return True
         source = audio_url or video_url
         if source and self.player.play_stream(source, headers):
@@ -10619,7 +10614,7 @@ class MusicWidget(QMainWindow):
             if self._resume_position_ms:
                 self._lyrics_screen._pending_seek_ms = self._resume_position_ms
                 self._resume_position_ms = 0
-        self.lbl_status.setText("Видео-поток")
+        self.lbl_status.setText("")
 
     def _on_video_downloaded(self, result) -> None:
         video_id, path, error, height, clip_id = result
