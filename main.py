@@ -4321,6 +4321,9 @@ class MpvAudioPlayer(QObject):
         engine = self._ensure_engine()
         if engine is None:
             return False
+        # страховка от «тихого старта»: явно снимаем паузу и mute
+        engine.set_property("pause", False)
+        engine.set_property("mute", False)
         engine.set_volume(self._volume)
         self.apply_audio_settings()
         engine.load(path)
@@ -4337,6 +4340,8 @@ class MpvAudioPlayer(QObject):
             "stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5"
         )
         engine.set_property("cache-secs", 10)
+        engine.set_property("pause", False)
+        engine.set_property("mute", False)
         engine.set_volume(self._volume)
         self.apply_audio_settings()
         engine.load(url, headers=headers)
@@ -5190,6 +5195,8 @@ class MpvEngine(QObject):
         self._duration_ms = 0
         self._position_ms = 0
         self._source_channels = 0
+        self._video_w = 0
+        self._video_h = 0
         self._requested_channels = ""
         self._paused = False
         self._muted = False
@@ -5389,6 +5396,12 @@ class MpvEngine(QObject):
     def audio_source_channels(self) -> int:
         return self._source_channels
 
+    def video_aspect(self) -> float:
+        """Ширина/высота картинки (для вертикальных видео тоже)."""
+        if self._video_w > 0 and self._video_h > 0:
+            return self._video_w / self._video_h
+        return 16 / 9
+
     def duration_ms(self) -> int:
         return self._duration_ms
 
@@ -5472,6 +5485,8 @@ class MpvEngine(QObject):
             self.audio_params_changed.emit(channels)
         elif request == 6 and isinstance(payload.get("data"), dict):
             params = payload["data"]
+            self._video_w = int(params.get("w") or 0)
+            self._video_h = int(params.get("h") or 0)
             log_video(
                 "mpv video-params "
                 f"codec={params.get('codec')} {params.get('w')}x{params.get('h')} "
@@ -6246,6 +6261,7 @@ class LyricsScreen(QWidget):
             self._mpv.set_property("cache-secs", 15)
             self._mpv.set_property("demuxer-readahead-secs", 10)
         self._apply_mpv_audio()
+        self._mpv.set_property("pause", False)
         self._mpv.set_volume(self.slider_vol.value())
         if self._speed != 1.0:
             self._mpv.set_speed(self._speed)
@@ -9514,6 +9530,15 @@ class MusicWidget(QMainWindow):
     ) -> None:
         log_video(f"play_song id={song.video_id} title={song.title}")
         self._finish_play_log()
+        if song.video_id.startswith("localvideo:"):
+            video_path = song.source_url or song.video_id.split(":", 1)[1]
+            if video_path in self._local_video_queue:
+                index = self._local_video_queue.index(video_path)
+            else:
+                self._local_video_queue = [video_path]
+                index = 0
+            self._play_local_video_at(index)
+            return
         self._clear_prefetch()
         if not _from_radio and self._radio_enabled:
             # пользователь сам выбрал трек - радио не должно продолжать играть
@@ -9828,13 +9853,22 @@ class MusicWidget(QMainWindow):
         index %= len(self._local_video_queue)
         self._local_video_index = index
         path = self._local_video_queue[index]
-        self.current_song = Song(
+        song = Song(
             video_id=f"localvideo:{path}",
             title=Path(path).stem,
-            artists="Локальное видео",
+            artists=Path(path).parent.name or "Локальное видео",
             source="local",
             source_url=path,
         )
+        self.current_song = song
+        self.lbl_now_title.setStyleSheet("color:#fff; font-weight:700; font-size:14px;")
+        self.lbl_now_title.setText(song.title)
+        self.lbl_now_artists.setText(song.artists or "Локальное видео")
+        self.lbl_now_album.setText("")
+        self.lbl_cover.setPixmap(draw_icon("note", 28, "#666"))
+        self._set_play_icon(True)
+        self._remember_played(song)
+        self.list_results.set_playing(song.video_id)
         self._prepare_local_video(path)
 
     def _replay_current(self) -> None:
@@ -10682,6 +10716,19 @@ class MusicWidget(QMainWindow):
         if path not in self._local_video_queue:
             self._local_video_queue.insert(0, path)
         self._local_video_index = self._local_video_queue.index(path)
+        # список видео этой папки - в результатах, чтобы было видно, что есть
+        self.list_results.clear()
+        for video_path in self._local_video_queue:
+            self.list_results.add_song(
+                Song(
+                    video_id=f"localvideo:{video_path}",
+                    title=Path(video_path).stem,
+                    artists=folder.name,
+                    source="local",
+                    source_url=video_path,
+                )
+            )
+        self._set_results_filter("")
         self._play_local_video_at(self._local_video_index)
 
     def _prepare_local_video(self, path: str) -> None:
@@ -11168,7 +11215,11 @@ class MusicWidget(QMainWindow):
         if not self._lyrics_screen._video_active:
             return
         height = max(120, self._lyrics_screen.video.height())
-        width = int(height * 16 / 9) + 2
+        aspect = 16 / 9
+        engine = self._lyrics_screen._mpv
+        if engine is not None:
+            aspect = engine.video_aspect()
+        width = int(height * aspect) + 2
         if 0 < width < self.width():
             self.resize(width, self.height())
 
@@ -11227,6 +11278,20 @@ class MusicWidget(QMainWindow):
                 _panel_lay.setContentsMargins(0, 0, 0, 0)
                 _panel_lay.setSpacing(0)
             self._lyrics_screen.lbl_video_status.hide()
+            self.setMinimumWidth(300)
+            # в мини-плеере оставляем только главное
+            for _button in (
+                self.btn_save,
+                self.btn_shuffle,
+                self.btn_repeat,
+                self.btn_radio,
+                self.btn_lyrics,
+                self.btn_video_main,
+                self.btn_like,
+                self.btn_dislike,
+                self.btn_main_mute,
+            ):
+                _button.hide()
             self._lyrics_screen.setMinimumHeight(120)
             self._lyrics_screen.setMaximumHeight(180)
             self._lyrics_screen.split_video.setHandleWidth(0)
@@ -11243,6 +11308,19 @@ class MusicWidget(QMainWindow):
                 _panel_lay.setContentsMargins(self._compact_panel_margins)
                 _panel_lay.setSpacing(10)
             self._lyrics_screen.lbl_video_status.show()
+            self.setMinimumWidth(360)
+            for _button in (
+                self.btn_save,
+                self.btn_shuffle,
+                self.btn_repeat,
+                self.btn_radio,
+                self.btn_lyrics,
+                self.btn_video_main,
+                self.btn_like,
+                self.btn_dislike,
+                self.btn_main_mute,
+            ):
+                _button.show()
             self._lyrics_screen.set_text_enabled(self._text_enabled)
             self._lyrics_screen.video_controls.show()
             self._lyrics_screen._fit_video_pane()
@@ -11266,6 +11344,8 @@ class MusicWidget(QMainWindow):
             width, _height = self._compact_target_size()
             if 0 < width < self.width():
                 self.resize(width, self.height())
+            else:
+                QTimer.singleShot(150, self._fit_compact_width)
 
     def _on_compact_value(self, value) -> None:
         # maximumHeight сам окно не растягивает обратно — меняем размер явно
