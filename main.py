@@ -4233,6 +4233,23 @@ def archive_cover_url(identifier: str) -> str:
     )
 
 
+def song_from_archive_entry(entry: dict) -> Optional[Song]:
+    """Элемент поиска Internet Archive -> Song для общего списка."""
+    if not isinstance(entry, dict):
+        return None
+    identifier = str(entry.get("identifier") or "")
+    if not identifier:
+        return None
+    return Song(
+        video_id=f"archive:{identifier}",
+        title=str(entry.get("title") or identifier),
+        artists=str(entry.get("creator") or "Internet Archive"),
+        source="archive",
+        source_url=f"https://archive.org/details/{identifier}",
+        thumbnail=archive_cover_url(identifier) or None,
+    )
+
+
 def archive_item_audio_url(identifier: str) -> Optional[str]:
     """Прямая ссылка на аудиофайл элемента Internet Archive."""
     from urllib.parse import quote
@@ -4784,6 +4801,24 @@ class ArchiveSearchWorker(QThread):
             self.finished.emit((self.query, exc))
 
 
+def archive_audio_error(url: str) -> str:
+    """Проверяет доступность файла Archive: 401/403 = нужно войти в аккаунт."""
+    try:
+        response = requests.get(
+            url, headers={"Range": "bytes=0-0"}, timeout=(5, 10), stream=True
+        )
+    except Exception:
+        return ""  # сеть подведёт - пусть mpv попробует сам
+    try:
+        if response.status_code in (401, 403):
+            return f"файл недоступен ({response.status_code}): нужен вход в Archive"
+        if response.status_code >= 400:
+            return f"файл недоступен ({response.status_code})"
+    finally:
+        response.close()
+    return ""
+
+
 class ArchiveItemWorker(QThread):
     """Прямая аудио-ссылка для элемента Internet Archive."""
 
@@ -4797,12 +4832,16 @@ class ArchiveItemWorker(QThread):
     def run(self) -> None:
         try:
             url = archive_item_audio_url(self.identifier)
-            if url:
-                self.finished.emit((self.identifier, self.title, url, None))
-            else:
+            if not url:
                 self.finished.emit(
                     (self.identifier, self.title, None, "нет аудиофайлов")
                 )
+                return
+            error = archive_audio_error(url)
+            if error:
+                self.finished.emit((self.identifier, self.title, None, error))
+                return
+            self.finished.emit((self.identifier, self.title, url, None))
         except Exception as exc:
             self.finished.emit((self.identifier, self.title, None, str(exc)))
 
@@ -9333,6 +9372,8 @@ class MusicWidget(QMainWindow):
         self._url_worker: Optional[UrlResolveWorker] = None
         self._rutube_video_worker: Optional[UrlResolveWorker] = None
         self._archive_worker: Optional[ArchiveSearchWorker] = None
+        self._archive_search_worker: Optional[ArchiveSearchWorker] = None
+        self._archive_play_worker: Optional[ArchiveItemWorker] = None
         self._archive_item_worker: Optional[ArchiveItemWorker] = None
         self._resume_position_ms = 0
         # локальные папки: следующие/предыдущие идут только из выбранной папки
@@ -9546,6 +9587,7 @@ class MusicWidget(QMainWindow):
         self.cmb_source.addItem("YouTube", "youtube")
         self.cmb_source.addItem("SoundCloud", "soundcloud")
         self.cmb_source.addItem("Rutube", "rutube")
+        self.cmb_source.addItem("Internet Archive", "archive")
         self.cmb_source.setFixedWidth(96)
         self.cmb_source.setFixedHeight(32)
         self.cmb_source.setStyleSheet(
@@ -11323,6 +11365,27 @@ class MusicWidget(QMainWindow):
             media.get("headers") or [],
         )
 
+    def _start_archive_play(self, song: Song) -> None:
+        """Internet Archive: находим аудиофайл элемента и играем его."""
+        identifier = song.video_id.split(":", 1)[1]
+        self.lbl_status.setText(f"Открываю {identifier}…")
+        self._archive_play_worker = ArchiveItemWorker(identifier, song.title)
+        self._archive_play_worker.finished.connect(
+            lambda result, s=song: self._on_archive_play_ready(result, s)
+        )
+        self._track_worker(self._archive_play_worker)
+        self._archive_play_worker.start()
+
+    def _on_archive_play_ready(self, result, song: Song) -> None:
+        identifier, title, url, error = result
+        if self.current_song is not song:
+            return  # пользователь уже переключил трек
+        if error or not url:
+            self.lbl_status.setText(f"Internet Archive: {error or 'нет аудио'}")
+            self._set_play_icon(False)
+            return
+        self._play_url_media(song, None, url, [])
+
     def _start_rutube_video(self, song: Song) -> None:
         """Rutube: достаём прямой поток через yt-dlp, минуя рекламу веб-плеера."""
         self.lbl_status.setText("Открываю Rutube…")
@@ -11438,6 +11501,17 @@ class MusicWidget(QMainWindow):
             self._track_worker(self._rutube_worker)
             self._rutube_worker.start()
             return
+        if source == "archive":
+            self._remember_search(q)
+            self._showing_liked = False
+            self.lbl_results.setText("Результаты поиска Internet Archive")
+            self.list_results.clear()
+            self.lbl_status.setText("Ищу на Internet Archive…")
+            self._archive_search_worker = ArchiveSearchWorker(q)
+            self._archive_search_worker.finished.connect(self._on_archive_search_done)
+            self._track_worker(self._archive_search_worker)
+            self._archive_search_worker.start()
+            return
         if not self.service.available():
             QMessageBox.warning(
                 self, "ytmusicapi", "Установите ytmusicapi: uv add ytmusicapi"
@@ -11464,6 +11538,22 @@ class MusicWidget(QMainWindow):
         self.list_results.clear()
         for s in payload:
             self.list_results.add_song(s)
+
+    def _on_archive_search_done(self, result) -> None:
+        query, payload = result
+        if query != self._last_search_query:
+            return  # ответ на старый запрос
+        self.lbl_status.setText("")
+        if isinstance(payload, Exception):
+            QMessageBox.critical(self, "Internet Archive", str(payload))
+            return
+        self.list_results.clear()
+        for entry in payload:
+            song = song_from_archive_entry(entry)
+            if song is not None:
+                self.list_results.add_song(song)
+        if not payload:
+            self.lbl_status.setText("Internet Archive: ничего не найдено")
 
     def _play_song(
         self, song: Song, _push_back: bool = True, _from_radio: bool = False
@@ -11561,7 +11651,9 @@ class MusicWidget(QMainWindow):
 
         # скачиваем и конвертируем аудио в фоне; Rutube из поиска/истории
         # открываем как видео (прямой поток yt-dlp обходит рекламу плеера)
-        if (
+        if song.source == "archive" and song.video_id.startswith("archive:"):
+            self._start_archive_play(song)
+        elif (
             song.source == "rutube"
             and song.source_url
             and not _from_radio

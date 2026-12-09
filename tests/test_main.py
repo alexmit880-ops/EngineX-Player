@@ -2103,6 +2103,37 @@ def test_archive_cover_url():
     assert main.archive_cover_url("") == ""
 
 
+def test_archive_audio_error(monkeypatch):
+    class Response:
+        status_code = 401
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(main.requests, "get", lambda *a, **k: Response())
+    assert "401" in main.archive_audio_error("http://x")
+    Response.status_code = 200
+    assert main.archive_audio_error("http://x") == ""
+
+    def boom(*a, **k):
+        raise OSError("no net")
+
+    monkeypatch.setattr(main.requests, "get", boom)
+    assert main.archive_audio_error("http://x") == ""
+
+
+def test_song_from_archive_entry():
+    song = main.song_from_archive_entry(
+        {"identifier": "jazz", "title": "Jazz", "creator": "Someone"}
+    )
+    assert song is not None
+    assert song.video_id == "archive:jazz"
+    assert song.source == "archive"
+    assert song.source_url == "https://archive.org/details/jazz"
+    assert song.thumbnail == "https://archive.org/services/img/jazz"
+    assert main.song_from_archive_entry({}) is None
+
+
 def test_local_thumb_url():
     local = Song("local:x", "T", source="local", source_url="C:/music/a.mp3")
     assert main.local_thumb_url(local).startswith("file:")
