@@ -1,5 +1,0 @@
-PASS  IPTV: 403 without required header  active=False pos=0 seen=['libmpv', 'libmpv', 'libmpv']
-PASS  IPTV: M3U header reaches mpv  active=True pos=375 seen=['AuditUA/1.0', 'AuditUA/1.0', 'AuditUA/1.0']
-PASS  IPTV: eof auto-reconnects  eof=True reloaded=True restarted=True active=True pos=208
-PASS  IPTV: stall watchdog reconnects  retries=[4321] counter=1
-PASS  IPTV: mpv crash restarts channel  pid 21344->5068 playing=True
