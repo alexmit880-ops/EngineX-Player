@@ -59,6 +59,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QGraphicsOpacityEffect,
     QListWidget,
     QListWidgetItem,
     QAbstractItemView,
@@ -6429,6 +6430,12 @@ class LyricsScreen(QWidget):
         )
         self.lbl_subtitle.hide()
         self.lbl_subtitle.setParent(self)
+        self._subtitle_effect = QGraphicsOpacityEffect(self.lbl_subtitle)
+        self.lbl_subtitle.setGraphicsEffect(self._subtitle_effect)
+        self._subtitle_anim = QPropertyAnimation(
+            self._subtitle_effect, b"opacity", self
+        )
+        self._subtitle_anim.setDuration(180)
         lay.addLayout(head)
 
         self.lbl_cover = QLabel("🎵")
@@ -6594,7 +6601,8 @@ class LyricsScreen(QWidget):
             self.lbl_empty.setText(message or "")
             self.lbl_empty.hide()
         self.list_lyrics.scrollToTop()
-        if not self._text_enabled:
+        if not self._text_enabled or self._video_active:
+            # во время видео - только субтитр одной строкой
             self.list_lyrics.hide()
             self.lbl_empty.hide()
         self._sync_presence()
@@ -6622,7 +6630,14 @@ class LyricsScreen(QWidget):
                 self._set_active(index)
             if self._video_active and self._text_enabled:
                 if 0 <= index < len(self._timed):
-                    self.lbl_subtitle.setText(self._timed[index][1])
+                    line = self._timed[index][1]
+                    if line != self.lbl_subtitle.text():
+                        # строка выплывает, а не появляется рывком
+                        self.lbl_subtitle.setText(line)
+                        self._subtitle_anim.stop()
+                        self._subtitle_anim.setStartValue(0.0)
+                        self._subtitle_anim.setEndValue(1.0)
+                        self._subtitle_anim.start()
                     self.lbl_subtitle.show()
                 else:
                     self.lbl_subtitle.hide()
