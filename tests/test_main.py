@@ -2073,6 +2073,12 @@ def test_thumbnail_url_prefers_saved():
     )
     assert main.thumbnail_url(Song("abc", "T", thumbnail="http://t")) == "http://t"
     assert main.thumbnail_url(Song("tv:x", "T", source="radio")) == ""
+    assert (
+        main.youtube_thumb_url(Song("abc", "T"))
+        == "https://img.youtube.com/vi/abc/mqdefault.jpg"
+    )
+    assert main.youtube_thumb_url(Song("tv:x", "T", source="radio")) == ""
+    assert main.youtube_thumb_url(Song("localvideo:x", "T", source="local")) == ""
 
 
 def test_song_from_wave_candidate():

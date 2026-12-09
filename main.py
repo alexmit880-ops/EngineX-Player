@@ -1084,18 +1084,21 @@ def cover_letter(title: str) -> str:
     return ((title or "?")[:1].upper()) or "?"
 
 
-def thumbnail_url(song: Song) -> str:
-    """Ссылка на превью: сохранённая у трека или стандартная у YouTube."""
-    if song.thumbnail:
-        return song.thumbnail
+def youtube_thumb_url(song: Song) -> str:
+    """Стандартное превью YouTube по id ролика (есть почти всегда)."""
     vid = song.video_id
     if (
         song.source == "youtube"
         and vid
-        and not vid.startswith(("url:", "tv:", "radio:"))
+        and not vid.startswith(("url:", "tv:", "radio:", "localvideo:"))
     ):
         return f"https://img.youtube.com/vi/{vid}/mqdefault.jpg"
     return ""
+
+
+def thumbnail_url(song: Song) -> str:
+    """Ссылка на превью: сохранённая у трека или стандартная у YouTube."""
+    return song.thumbnail or youtube_thumb_url(song)
 
 
 def rounded_pixmap(image, size: int, radius: int = 8) -> QPixmap:
@@ -1155,20 +1158,26 @@ class ThumbnailLoader(QObject):
                 time.sleep(0.05)
                 continue
             image = None
-            try:
-                name = hashlib.sha1(url.encode("utf-8")).hexdigest() + ".png"
-                cached = _thumb_cache_dir() / name
-                if cached.exists():
-                    image = QImage(str(cached))
-                else:
-                    response = requests.get(url, timeout=(5, 10))
-                    response.raise_for_status()
-                    image = QImage.fromData(response.content)
-                    if not image.isNull():
-                        # формат задаём явно: по суффиксу Qt его не угадает
-                        image.save(str(cached), "PNG")
-            except Exception:
-                image = None
+            name = hashlib.sha1(url.encode("utf-8")).hexdigest() + ".png"
+            cached = _thumb_cache_dir() / name
+            if cached.exists():
+                image = QImage(str(cached))
+                if image.isNull():
+                    cached.unlink(missing_ok=True)  # битый кэш - качаем заново
+            if image is None or image.isNull():
+                # сеть бывает нестабильной: несколько попыток вместо одной
+                for attempt in range(3):
+                    try:
+                        response = requests.get(url, timeout=(5, 10))
+                        response.raise_for_status()
+                        image = QImage.fromData(response.content)
+                        if not image.isNull():
+                            # формат задаём явно: по суффиксу Qt его не угадает
+                            image.save(str(cached), "PNG")
+                            break
+                    except Exception:
+                        image = None
+                    time.sleep(0.4 * (attempt + 1))
             with self._lock:
                 self._queued.discard(url)
             try:
@@ -1996,14 +2005,21 @@ class CoverLoader(QThread):
         self.service = service
 
     def run(self) -> None:
-        url = self.song.thumbnail
-        if not url and self.service is not None:
+        urls: list[str] = []
+        if self.song.thumbnail:
+            urls.append(self.song.thumbnail)
+        if not urls and self.service is not None:
             try:
-                url = self.service.find_thumbnail(self.song.title, self.song.artists)
+                found = self.service.find_thumbnail(self.song.title, self.song.artists)
+                if found:
+                    urls.append(found)
             except Exception:  # нет сети и т.п.
-                url = None
+                pass
+        fallback = youtube_thumb_url(self.song)
+        if fallback and fallback not in urls:
+            urls.append(fallback)  # сохранённая ссылка могла устареть
         image = None
-        if url:
+        for url in urls:
             try:
                 resp = requests.get(url, timeout=8)
                 resp.raise_for_status()
@@ -2014,6 +2030,7 @@ class CoverLoader(QThread):
                 image = QImage(
                     data, img.width, img.height, QImage.Format.Format_RGB888
                 ).copy()
+                break
             except Exception:  # pragma: no cover
                 image = None
         self.finished.emit((self.song.video_id, image))
@@ -5449,7 +5466,9 @@ class SongRow(QFrame):
         self._thumb_url = thumbnail_url(song)
         if self._thumb_url:
             loader = thumbnail_loader()
-            loader.loaded.connect(self._on_thumb_loaded)
+            loader.loaded.connect(
+                self._on_thumb_loaded, Qt.ConnectionType.QueuedConnection
+            )
             loader.request(self._thumb_url)
 
         self.title = QLabel(song.title)
@@ -5532,7 +5551,14 @@ class SongRow(QFrame):
         )
 
     def _on_thumb_loaded(self, url: str, image) -> None:
-        if url != self._thumb_url or image is None:
+        if url != self._thumb_url:
+            return
+        if image is None:
+            # сохранённая ссылка могла устареть - пробуем стандартное превью YouTube
+            fallback = youtube_thumb_url(self.song)
+            if fallback and fallback != self._thumb_url:
+                self._thumb_url = fallback
+                thumbnail_loader().request(fallback)
             return
         pixmap = rounded_pixmap(image, self.tile.width())
         if not pixmap.isNull():
@@ -8495,7 +8521,7 @@ class HeroBanner(QFrame):
         if url and url != self._thumb_url:
             self._thumb_url = url
             loader = thumbnail_loader()
-            loader.loaded.connect(self._on_image)
+            loader.loaded.connect(self._on_image, Qt.ConnectionType.QueuedConnection)
             loader.request(url)
 
     def set_description(self, text: str) -> None:
@@ -8644,7 +8670,7 @@ class InfoDialog(QDialog):
         if image:
             self._image_url = image
             loader = thumbnail_loader()
-            loader.loaded.connect(self._on_image)
+            loader.loaded.connect(self._on_image, Qt.ConnectionType.QueuedConnection)
             loader.request(image)
         self._fill_similar(result.get("similar") or [])
 
@@ -8679,7 +8705,8 @@ class InfoDialog(QDialog):
                 loader.loaded.connect(
                     lambda url, image, b=button, wanted=image_url: (
                         self._on_similar_image(b, wanted, url, image)
-                    )
+                    ),
+                    Qt.ConnectionType.QueuedConnection,
                 )
                 loader.request(image_url)
             button.clicked.connect(lambda _checked=False, t=title: self._relookup(t))
@@ -10682,7 +10709,7 @@ class MusicWidget(QMainWindow):
                     label.setPixmap(pixmap)
                     label.setText("")
 
-            loader.loaded.connect(apply_cover)
+            loader.loaded.connect(apply_cover, Qt.ConnectionType.QueuedConnection)
             loader.request(url)
         card.mousePressEvent = lambda event, s=song: (
             self._play_song(s) if event.button() == Qt.MouseButton.LeftButton else None
@@ -10833,7 +10860,8 @@ class MusicWidget(QMainWindow):
         loader.loaded.connect(
             lambda url, image, b=button, lu=logo_url: self._apply_station_logo(
                 b, lu, url, image
-            )
+            ),
+            Qt.ConnectionType.QueuedConnection,
         )
         loader.request(logo_url)
 
