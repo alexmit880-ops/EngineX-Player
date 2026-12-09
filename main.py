@@ -2525,6 +2525,51 @@ def parse_wikipedia_page(data) -> Optional[dict]:
     }
 
 
+_STOP_WORDS = frozenset(
+    {
+        "the",
+        "and",
+        "of",
+        "an",
+        "in",
+        "on",
+        "for",
+        "with",
+        "и",
+        "в",
+        "на",
+        "с",
+        "по",
+        "из",
+        "о",
+    }
+)
+
+
+def _title_matches_query(query: str, title: str) -> bool:
+    """Похожа ли найденная страница на запрос (а не случайная тема)."""
+    import re
+
+    def words(text: str) -> list[str]:
+        return [
+            word
+            for word in re.findall(r"[\w]+", (text or "").casefold())
+            if len(word) > 2 and word not in _STOP_WORDS
+        ]
+
+    query_words = words(query)
+    title_words = words(title)
+    if not query_words or not title_words:
+        return False
+    for q in query_words:
+        for t in title_words:
+            if q == t:
+                return True
+            if len(q) >= 5 and len(t) >= 5 and q[:5] == t[:5]:
+                return True
+    return False
+
+
 def lookup_wikipedia(query: str, lang: str = "ru") -> Optional[dict]:
     """Поиск в Википедии: знает и русские названия фильмов."""
     from urllib.parse import quote
@@ -2535,7 +2580,14 @@ def lookup_wikipedia(query: str, lang: str = "ru") -> Optional[dict]:
         headers={"User-Agent": INFO_USER_AGENT},
     )
     hits = ((search or {}).get("query") or {}).get("search") or []
-    title = (hits[0] or {}).get("title") if hits else ""
+    title = ""
+    for hit in hits:
+        if not isinstance(hit, dict):
+            continue
+        candidate = str(hit.get("title") or "")
+        if _title_matches_query(query, candidate):
+            title = candidate
+            break
     if not title:
         return None
     page = http_get_json(
@@ -11445,6 +11497,7 @@ class MusicWidget(QMainWindow):
         self.lbl_now_title.setText(song.title)
         self.lbl_now_artists.setText(song.artists or "—")
         self.lbl_now_album.setText(song.album or "")
+        self.lbl_now_album.setToolTip("")
         self.btn_save.setVisible(song.source not in ("local", "radio"))
         self._show_wave_reason(song)
         self._show_inline_info(song)
@@ -12150,6 +12203,7 @@ class MusicWidget(QMainWindow):
         self.lbl_now_title.setText(song.title)
         self.lbl_now_artists.setText(song.artists or "—")
         self.lbl_now_album.setText(song.album or "")
+        self.lbl_now_album.setToolTip("")
         self._set_play_icon(True)
         self._show_wave_reason(song)
         self._show_inline_info(song)
@@ -12478,7 +12532,7 @@ class MusicWidget(QMainWindow):
         key = self._inline_key(song)
         cached = self._inline_desc.get(key)
         if cached:
-            self.lbl_now_album.setText(cached)
+            self.lbl_now_album.setToolTip(cached)
             return
         self._inline_pending = key
         self._inline_info.lookup(
@@ -12497,13 +12551,8 @@ class MusicWidget(QMainWindow):
             text = text[:80].rsplit(" ", 1)[0] + "…"
         self._inline_desc[key] = text
         if self.current_song is not None and self._inline_key(self.current_song) == key:
-            self.lbl_now_album.setText(text)
-            found_title = str(result.get("title") or "").strip()
-            if found_title:
-                # настоящее название вместо имени файла
-                self.lbl_now_title.setText(found_title)
-                if hasattr(self, "hero"):
-                    self.hero.lbl_title.setText(found_title)
+            # название и альбом остаются из источника: описание - только подсказка
+            self.lbl_now_album.setToolTip(text)
             if hasattr(self, "hero"):
                 self.hero.set_description(text)
 

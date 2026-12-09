@@ -1780,6 +1780,49 @@ def test_parse_wikipedia_page():
     assert main.parse_wikipedia_page({}) is None
 
 
+def test_title_matches_query():
+    """Случайная страница Википедии не должна считаться описанием трека."""
+    assert not main._title_matches_query("Spirits Burning SPIRITS", "Winona Ryder")
+    assert main._title_matches_query("Васильковым Небом", "Васильковое небо")
+    assert main._title_matches_query("Хроники Риддика", "Хроники Риддика (фильм)")
+    assert main._title_matches_query("Кино", "Кино (группа)")
+    assert not main._title_matches_query("Кино", "Кинопоиск")
+    assert not main._title_matches_query("", "Что угодно")
+
+
+def test_lookup_wikipedia_skips_irrelevant_hits(monkeypatch):
+    """Берётся первая страница, похожая на запрос, а не просто первый хит."""
+    calls = []
+
+    def fake_get(url, headers=None):
+        calls.append(url)
+        if "list=search" in url:
+            return {
+                "query": {
+                    "search": [
+                        {"title": "Winona Ryder"},
+                        {"title": "Spirits Burning"},
+                    ]
+                }
+            }
+        return {
+            "query": {
+                "pages": {
+                    "1": {
+                        "title": "Spirits Burning",
+                        "extract": "Психоделическая группа.",
+                    }
+                }
+            }
+        }
+
+    monkeypatch.setattr(main, "http_get_json", fake_get)
+    info = main.lookup_wikipedia("Spirits Burning")
+    assert info is not None and info["title"] == "Spirits Burning"
+    assert any("titles=Spirits%20Burning" in url for url in calls)
+    assert main.lookup_wikipedia("Winona Ryder") is not None
+
+
 def test_parse_musicbrainz():
     """MusicBrainz: исполнитель -> страна, годы, теги, ссылка."""
     data = {
