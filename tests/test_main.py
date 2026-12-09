@@ -2098,6 +2098,23 @@ def test_draw_icon_hidpi(qapp):
     assert main.draw_icon("play", 24, dpr=1.0) is not pixmap
 
 
+def test_archive_cover_url():
+    assert main.archive_cover_url("jazz") == "https://archive.org/services/img/jazz"
+    assert main.archive_cover_url("") == ""
+
+
+def test_local_thumb_url():
+    local = Song("local:x", "T", source="local", source_url="C:/music/a.mp3")
+    assert main.local_thumb_url(local).startswith("file:")
+    assert main.local_thumb_url(Song("abc", "T")) == ""
+    assert (
+        main.local_thumb_url(
+            Song("local:x", "T", source="local", source_url="C:/a.txt")
+        )
+        == ""
+    )
+
+
 def test_thumbnail_url_prefers_saved():
     """Превью берётся из данных трека, у YouTube - по шаблону, у радио - нет."""
     assert (

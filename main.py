@@ -1126,6 +1126,28 @@ def thumbnail_url(song: Song) -> str:
     return song.thumbnail or youtube_thumb_url(song)
 
 
+LOCAL_COVER_EXTS = (
+    ".mp3",
+    ".m4a",
+    ".flac",
+    ".ogg",
+    ".opus",
+    ".wav",
+    ".webm",
+    ".mp4",
+    ".mkv",
+)
+
+
+def local_thumb_url(song: Song) -> str:
+    """Псевдо-URL обложки, вшитой в локальный файл (её достанет ThumbnailLoader)."""
+    if song.source != "local" or not song.source_url:
+        return ""
+    if Path(song.source_url).suffix.lower() not in LOCAL_COVER_EXTS:
+        return ""
+    return f"file:{song.source_url}"
+
+
 def rounded_pixmap(image, size: int, radius: int = 8) -> QPixmap:
     """Квадратная обложка со скруглёнными углами."""
     if image is None or image.isNull():
@@ -1148,6 +1170,40 @@ def rounded_pixmap(image, size: int, radius: int = 8) -> QPixmap:
     )
     painter.end()
     return out
+
+
+def _extract_embedded_cover(source: str, target: Path) -> QImage:
+    """Достаёт вшитую обложку (или первый кадр) локального файла через ffmpeg."""
+    exe = _ffmpeg_exe()
+    if not exe or not Path(source).exists():
+        return QImage()
+    temp = target.with_name(target.stem + ".cover.jpg")
+    try:
+        subprocess.run(
+            [
+                exe,
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                source,
+                "-map",
+                "0:v:0",
+                "-frames:v",
+                "1",
+                str(temp),
+            ],
+            check=True,
+            creationflags=_hidden_process_flags(),
+        )
+    except Exception:
+        return QImage()
+    image = QImage(str(temp)) if temp.exists() else QImage()
+    if not image.isNull():
+        image.save(str(target), "PNG")
+    with contextlib.suppress(OSError):
+        temp.unlink()
+    return image
 
 
 class ThumbnailLoader(QObject):
@@ -1190,19 +1246,23 @@ class ThumbnailLoader(QObject):
                 if image.isNull():
                     cached.unlink(missing_ok=True)  # битый кэш - качаем заново
             if image is None or image.isNull():
-                # сеть бывает нестабильной: несколько попыток вместо одной
-                for attempt in range(3):
-                    try:
-                        response = requests.get(url, timeout=(5, 10))
-                        response.raise_for_status()
-                        image = QImage.fromData(response.content)
-                        if not image.isNull():
-                            # формат задаём явно: по суффиксу Qt его не угадает
-                            image.save(str(cached), "PNG")
-                            break
-                    except Exception:
-                        image = None
-                    time.sleep(0.4 * (attempt + 1))
+                if url.startswith("file:"):
+                    # обложка вшита в локальный файл - достаём её ffmpeg
+                    image = _extract_embedded_cover(url[5:], cached)
+                else:
+                    # сеть бывает нестабильной: несколько попыток вместо одной
+                    for attempt in range(3):
+                        try:
+                            response = requests.get(url, timeout=(5, 10))
+                            response.raise_for_status()
+                            image = QImage.fromData(response.content)
+                            if not image.isNull():
+                                # формат задаём явно: по суффиксу Qt его не угадает
+                                image.save(str(cached), "PNG")
+                                break
+                        except Exception:
+                            image = None
+                        time.sleep(0.4 * (attempt + 1))
             with self._lock:
                 self._queued.discard(url)
             try:
@@ -4162,6 +4222,17 @@ def archive_best_audio(files: list[dict]) -> Optional[str]:
     return best[1] or None
 
 
+def archive_cover_url(identifier: str) -> str:
+    """Обложка элемента Internet Archive: сервис отдаёт готовое превью."""
+    from urllib.parse import quote
+
+    return (
+        f"https://archive.org/services/img/{quote(str(identifier))}"
+        if identifier
+        else ""
+    )
+
+
 def archive_item_audio_url(identifier: str) -> Optional[str]:
     """Прямая ссылка на аудиофайл элемента Internet Archive."""
     from urllib.parse import quote
@@ -5549,7 +5620,7 @@ class SongRow(QFrame):
             f"stop:1 rgb({int(r2 * 255)},{int(g2 * 255)},{int(b2 * 255)}));"
         )
         lay.addWidget(self.tile)
-        self._thumb_url = thumbnail_url(song)
+        self._thumb_url = thumbnail_url(song) or local_thumb_url(song)
         if self._thumb_url:
             loader = thumbnail_loader()
             loader.loaded.connect(
@@ -11086,6 +11157,7 @@ class MusicWidget(QMainWindow):
             artists="Internet Archive",
             source="url",
             source_url=url,
+            thumbnail=archive_cover_url(identifier) or None,
         )
         self._play_url_media(song, None, url, [])
 
