@@ -9475,6 +9475,12 @@ class MusicWidget(QMainWindow):
         lay.setContentsMargins(14, 14, 14, 14)
         lay.setSpacing(10)
 
+        # шапка целиком (заголовок, поиск, инструменты): в театре скрывается
+        self.header_box = QWidget()
+        header_lay = QVBoxLayout(self.header_box)
+        header_lay.setContentsMargins(0, 0, 0, 0)
+        header_lay.setSpacing(10)
+
         # заголовок
         head = QHBoxLayout()
         self.lbl_title = QLabel(APP_TITLE)
@@ -9510,7 +9516,7 @@ class MusicWidget(QMainWindow):
             _button.setText("")
             set_button_icon(_button, _kind, 13)
             _button.setToolTip(_tip)
-        lay.addLayout(head)
+        header_lay.addLayout(head)
 
         # поиск
         search_lay = QHBoxLayout()
@@ -9610,7 +9616,7 @@ class MusicWidget(QMainWindow):
         self.btn_search.setFixedHeight(32)
         search_lay.addWidget(self.ed_search)
         search_lay.addWidget(self.btn_search)
-        lay.addLayout(search_lay)
+        header_lay.addLayout(search_lay)
 
         tools_lay = QHBoxLayout()
         tools_lay.setSpacing(6)
@@ -9624,7 +9630,8 @@ class MusicWidget(QMainWindow):
         tools_lay.addWidget(self.btn_iptv)
         tools_lay.addWidget(self.btn_open_video)
         tools_lay.addStretch()
-        lay.addLayout(tools_lay)
+        header_lay.addLayout(tools_lay)
+        lay.addWidget(self.header_box)
 
         # постоянная панель видео/текста - без отдельного окна
         self._lyrics_screen = LyricsScreen(self.player.position_ms, self)
@@ -10258,6 +10265,9 @@ class MusicWidget(QMainWindow):
 
         self._compact = False
         self._theater_pending = False
+        self._theater = False
+        self._theater_split_sizes = None
+        self._theater_screen_visible = True
         self._narrow = False
         self._wide_layout = False
         self._full_height = 700
@@ -11089,29 +11099,36 @@ class MusicWidget(QMainWindow):
     def eventFilter(self, obj, event) -> bool:  # type: ignore[override]
         if (
             event.type() == QEvent.Type.KeyPress
-            and not self._video_active
             and QApplication.activeModalWidget() is None
         ):
             focus = QApplication.focusWidget()
-            # T не отбираем только у текстовых полей
+            # T не отбираем только у текстовых полей: театр работает и с видео
             if (
                 not isinstance(focus, (QLineEdit, QTextEdit))
                 and event.key() == Qt.Key.Key_T
             ):
                 self._toggle_theater()
                 return True
-            # стрелки не отбираем у полей ввода, слайдеров и спинбоксов
-            blocked = isinstance(
-                focus,
-                (QLineEdit, QComboBox, QSlider, QDoubleSpinBox, QTextEdit),
-            )
-            if not blocked and not self._video_active:
-                if event.key() == Qt.Key.Key_Right:
-                    self._next()
-                    return True
-                if event.key() == Qt.Key.Key_Left:
-                    self._prev()
-                    return True
+            if (
+                event.key() == Qt.Key.Key_Escape
+                and self._theater
+                and not self.isFullScreen()
+            ):
+                self._exit_theater()
+                return True
+            if not self._video_active:
+                # стрелки не отбираем у полей ввода, слайдеров и спинбоксов
+                blocked = isinstance(
+                    focus,
+                    (QLineEdit, QComboBox, QSlider, QDoubleSpinBox, QTextEdit),
+                )
+                if not blocked:
+                    if event.key() == Qt.Key.Key_Right:
+                        self._next()
+                        return True
+                    if event.key() == Qt.Key.Key_Left:
+                        self._prev()
+                        return True
         # показываем историю поиска по клику в пустое поле
         if (
             obj is self.ed_search
@@ -13352,23 +13369,19 @@ class MusicWidget(QMainWindow):
         QTimer.singleShot(0, apply)
 
     def _toggle_theater(self) -> None:
-        """T / кнопка: войти в театральный режим или выйти из него."""
-        if self.isFullScreen():
-            if self._lyrics_screen is not None:
-                self._lyrics_screen._exit_fullscreen()
+        """T / кнопка: театр в текущем окне, без полноэкранного режима."""
+        if self._theater:
+            self._exit_theater()
         else:
             self._enter_theater()
 
     def _enter_theater(self) -> None:
-        """Театральный режим: полноэкранное видео, управление по наведению."""
-        if self._lyrics_screen is None or not self._lyrics_screen._video_active:
-            self.lbl_status.setText("Театральный режим: сначала включите видео")
-            return
-        if self._theater_pending:
+        """Оставляет экран и нижнюю панель, убирая шапку, списки и навигацию."""
+        if self._theater_pending or self._theater:
             return
         if self._compact:
-            # сначала полностью разворачиваемся: полноэкранный режим
-            # и анимация высоты вместе ломают геометрию окна
+            # сначала полностью разворачиваемся: компакт и театр вместе
+            # ломают геометрию окна
             self._theater_pending = True
             if getattr(self, "_compact_anim", None) is not None:
                 self._compact_anim.stop()
@@ -13379,9 +13392,41 @@ class MusicWidget(QMainWindow):
 
     def _enter_theater_now(self) -> None:
         self._theater_pending = False
-        if self._lyrics_screen is None or not self._lyrics_screen._video_active:
+        if self._theater:
             return
-        self._lyrics_screen._enter_fullscreen()
+        self._theater = True
+        self._theater_split_sizes = self.main_split.sizes()
+        self._theater_screen_visible = self._lyrics_screen.isVisible()
+        self._lyrics_screen.show()  # в театре экран обязателен
+        self.main_split.setHandleWidth(0)
+        self.main_split.setSizes([1, 0])
+        self.lower_panel.hide()
+        self.nav_bar.hide()
+        self.header_box.hide()
+        set_button_icon(self.btn_theater, "compress", 13)
+        self.btn_theater.setToolTip("Выйти из театрального режима (T)")
+        self.lbl_status.setText("Театральный режим · T/Esc — выйти")
+        if self._lyrics_screen is not None:
+            self._lyrics_screen._fit_video_pane()
+
+    def _exit_theater(self) -> None:
+        if not self._theater:
+            return
+        self._theater = False
+        self.main_split.setHandleWidth(4)
+        if self._theater_split_sizes:
+            self.main_split.setSizes(self._theater_split_sizes)
+        self.header_box.show()
+        self.lower_panel.setVisible(not self._compact)
+        self.nav_bar.setVisible(not self._compact)
+        set_button_icon(self.btn_theater, "expand", 13)
+        self.btn_theater.setToolTip("Театральный режим (T)")
+        self.lbl_status.setText("")
+        if self._lyrics_screen is not None:
+            self._lyrics_screen.setVisible(
+                getattr(self, "_theater_screen_visible", True)
+            )
+            self._lyrics_screen._fit_video_pane()
 
     def _toggle_compact(self) -> None:
         # при быстрых переключениях окно может быть посередине анимации:
