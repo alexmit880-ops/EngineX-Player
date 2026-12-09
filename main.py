@@ -6761,6 +6761,11 @@ class LyricsScreen(QWidget):
             self.list_lyrics.hide()
             self.lbl_empty.hide()
             return
+        if self._video_active:
+            # во время видео - только субтитр одной строкой
+            self.list_lyrics.hide()
+            self.lbl_empty.hide()
+            return
         self.list_lyrics.show()
         if self._timed or self.list_lyrics.count():
             self.lbl_empty.hide()
