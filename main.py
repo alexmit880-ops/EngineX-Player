@@ -418,6 +418,14 @@ def song_from_wave_candidate(candidate) -> Optional[Song]:
             source="radio",
             source_url=url,
         )
+    elif source == "rutube":
+        song = Song(
+            media_id,
+            title,
+            artists=artist,
+            source="rutube",
+            source_url=url,
+        )
     else:
         song = Song(
             media_id,
@@ -426,6 +434,9 @@ def song_from_wave_candidate(candidate) -> Optional[Song]:
             source="url",
             source_url=url,
         )
+    thumb = getattr(candidate, "thumbnail", None)
+    if thumb:
+        song.thumbnail = str(thumb)
     if duration_ms:
         song.duration = format_ms(int(duration_ms))
     return song
@@ -9847,6 +9858,7 @@ class MusicWidget(QMainWindow):
             ("Любимые", "heart_filled", "#ff2d55", "liked"),
             ("История", "clock", "#22d3ee", "history"),
             ("Replay", "repeat", "#7cfc5a", "replay"),
+            ("Волна Rutube", "play", "#f97316", "rutube_wave"),
         )
         self._library_tiles: dict[str, QToolButton] = {}
         for index, (text, kind, color, category) in enumerate(tile_defs):
@@ -10047,7 +10059,7 @@ class MusicWidget(QMainWindow):
             " border-radius:15px; font-weight:700; font-size:12px; }"
             "QPushButton:hover { background:#fb5873; }"
         )
-        self.btn_wave.clicked.connect(self._start_wave)
+        self.btn_wave.clicked.connect(lambda: self._start_wave())
         wave_row.addWidget(self.btn_wave)
         wave_row.addStretch(1)
         wave_lay.addLayout(wave_row)
@@ -11062,6 +11074,9 @@ class MusicWidget(QMainWindow):
         self._play_url_media(song, None, url, [])
 
     def _show_library(self, category: str) -> None:
+        if category == "rutube_wave":
+            self._start_wave({"rutube"})
+            return
         self._library_category = category
         self.lib_list.clear()
         titles = {
@@ -11085,7 +11100,12 @@ class MusicWidget(QMainWindow):
             "history": len(self._play_history),
             "replay": len(songs) if category == "replay" else len(self._replay_mix),
         }
-        labels = {"liked": "Любимые", "history": "История", "replay": "Replay"}
+        labels = {
+            "liked": "Любимые",
+            "history": "История",
+            "replay": "Replay",
+            "rutube_wave": "Волна Rutube",
+        }
         for cat, button in getattr(self, "_library_tiles", {}).items():
             number = counts.get(cat, 0)
             button.setText(
@@ -11800,6 +11820,7 @@ class MusicWidget(QMainWindow):
                 profile,
                 [
                     WaveSourceWrapper(wave_engine.YouTubeMixSource(), normalize_artist),
+                    WaveSourceWrapper(wave_engine.RutubeSource(), normalize_artist),
                     WaveSourceWrapper(
                         wave_engine.RadioBrowserSource(), normalize_artist
                     ),
@@ -11844,8 +11865,13 @@ class MusicWidget(QMainWindow):
         else:
             self._start_wave()
 
-    def _start_wave(self) -> None:
-        """Включает «Мою волну»: очередь наполняется из wave_engine."""
+    def _start_wave(self, sources: Optional[set] = None) -> None:
+        """Включает «Мою волну»: очередь наполняется из wave_engine.
+
+        sources ограничивает источники (например, {"rutube"}).
+        """
+        wave = self._ensure_wave()
+        wave.settings.sources = frozenset(sources) if sources else None
         self._wave_enabled = True
         self._radio_enabled = True
         self.btn_radio.blockSignals(True)
@@ -11854,7 +11880,9 @@ class MusicWidget(QMainWindow):
         self._radio_queue.clear()
         self._radio_waiting = True  # первый готовый трек запустится сам
         self._clear_prefetch()
-        self.lbl_status.setText("Моя волна: собираю треки…")
+        self.lbl_status.setText(
+            "Волна Rutube: собираю треки…" if sources else "Моя волна: собираю треки…"
+        )
         self._refill_wave_async()
 
     def _refill_wave_async(self) -> None:
@@ -11893,6 +11921,13 @@ class MusicWidget(QMainWindow):
 
     def _wave_fallback(self) -> None:
         """Волна не собралась: играем перемешанное из понравившихся."""
+        if self._wave is not None and self._wave.settings.sources == frozenset(
+            {"rutube"}
+        ):
+            self.lbl_status.setText(
+                "Волна Rutube: ничего не нашлось, попробуйте ещё раз"
+            )
+            return
         if not self._liked_songs:
             self.lbl_status.setText("Волна: нет данных для подбора")
             return

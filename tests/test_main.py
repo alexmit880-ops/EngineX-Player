@@ -2128,6 +2128,19 @@ def test_song_from_wave_candidate():
     assert radio is not None
     assert radio.source == "radio" and radio.source_url == "http://s"
     assert radio.artists == "Интернет-радио"
+    rutube = main.song_from_wave_candidate(
+        Candidate(
+            track_id="rutube:vid",
+            title="RT",
+            artist="A",
+            url="https://rutube.ru/video/vid/",
+            thumbnail="http://thumb",
+        )
+    )
+    assert rutube is not None
+    assert rutube.source == "rutube"
+    assert rutube.source_url == "https://rutube.ru/video/vid/"
+    assert rutube.thumbnail == "http://thumb"
     assert main.song_from_wave_candidate(Candidate(track_id="bad")) is None
 
 

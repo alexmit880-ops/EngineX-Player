@@ -470,6 +470,38 @@ def test_youtube_source_survives_extractor_errors():
     assert YouTubeMixSource(extractor=bad).fetch(W.Seeds(artists=["a"]), 5) == []
 
 
+def test_rutube_source_maps_items():
+    items = [
+        {
+            "id": "abc",
+            "title": "Трек",
+            "duration": 200,
+            "author": {"name": "Артист"},
+            "video_url": "https://rutube.ru/video/abc/",
+            "thumbnail_url": "http://thumb",
+        },
+        {"id": "", "title": "no id"},
+        {"id": "del", "is_deleted": True},
+        {"id": "long", "duration": 3000},
+    ]
+    queries = []
+    src = W.RutubeSource(search=lambda q, n: queries.append(q) or items)
+    out = src.fetch(W.Seeds(artists=["artist"], tags=["rock"], mood_tags=["chill"]), 5)
+    assert {c.track_id for c in out} == {"rutube:abc"}
+    assert out[0].artist == "Артист"
+    assert out[0].duration_ms == 200000
+    assert out[0].url == "https://rutube.ru/video/abc/"
+    assert out[0].thumbnail == "http://thumb"
+    assert len(queries) >= 2 and any("artist" in q for q in queries)
+
+
+def test_rutube_source_survives_search_errors():
+    def bad(query, n):
+        raise RuntimeError("boom")
+
+    assert W.RutubeSource(search=bad).fetch(W.Seeds(artists=["a"]), 5) == []
+
+
 def test_radio_source_parses_stations():
     data = [
         {

@@ -423,6 +423,10 @@ class YouTubeMixSource:
                 flags=re.I,
             )
             confident = False
+        thumbs = e.get("thumbnails") or []
+        thumb = e.get("thumbnail") or (
+            thumbs[-1].get("url") if thumbs and isinstance(thumbs[-1], dict) else None
+        )
         return Candidate(
             track_id=f"youtube:{vid}",
             title=title,
@@ -433,6 +437,85 @@ class YouTubeMixSource:
             source="youtube",
             duration_ms=int(dur * 1000) if dur else None,
             url=e.get("url") or f"https://www.youtube.com/watch?v={vid}",
+            thumbnail=thumb,
+        )
+
+
+class RutubeSource:
+    """Поиск на Rutube по исполнителям и тегам через открытый API (без ключей)."""
+
+    name = "rutube"
+    kind = "music"
+
+    def __init__(
+        self,
+        search: Callable[[str, int], list] | None = None,
+        max_duration_s: int = 900,
+    ):
+        self._search = search or self._api_search
+        self.max_duration_s = max_duration_s
+        self._turn = 0
+
+    @staticmethod
+    def _api_search(query: str, limit: int) -> list:
+        import json
+        import urllib.parse
+        import urllib.request
+
+        url = "https://rutube.ru/api/search/video/?" + urllib.parse.urlencode(
+            {"query": query, "limit": limit}
+        )
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "EngineX-Player/1.0"}
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        return list((data or {}).get("results") or [])
+
+    def fetch(self, seeds: Seeds, n: int) -> list:
+        self._turn += 1
+        queries: list[tuple[str, str]] = []
+        for artist in seeds.artists[:2]:
+            queries.append((artist, f"artist:{artist}"))
+        for tag in (seeds.mood_tags + seeds.tags)[:2]:
+            queries.append((f"{tag} music", f"tag:{tag}"))
+        if not queries:
+            queries.append(("музыка", "cold"))
+        per_query = max(5, min(int(n), 12))
+        out = []
+        for query, via in queries:
+            try:
+                items = self._search(query, per_query)
+            except Exception as e:  # один запрос не ломает остальные
+                log.warning("rutube source: %s -> %s", query, e)
+                continue
+            for item in items:
+                candidate = self._to_candidate(item, via)
+                if candidate is not None:
+                    out.append(candidate)
+        return out
+
+    def _to_candidate(self, item: dict, via: str = "") -> Candidate | None:
+        if not isinstance(item, dict):
+            return None
+        vid = str(item.get("id") or "")
+        if not vid or item.get("is_deleted"):
+            return None
+        duration = item.get("duration")
+        if duration and duration > self.max_duration_s:
+            return None
+        author = item.get("author")
+        artist = str(author.get("name") or "") if isinstance(author, dict) else ""
+        return Candidate(
+            track_id=f"rutube:{vid}",
+            title=str(item.get("title") or ""),
+            artist=artist,
+            kind="music",
+            source="rutube",
+            duration_ms=int(duration * 1000) if duration else None,
+            url=item.get("video_url") or f"https://rutube.ru/video/{vid}/",
+            via=via,
+            thumbnail=item.get("thumbnail_url"),
         )
 
 
