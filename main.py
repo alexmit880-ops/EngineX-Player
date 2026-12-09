@@ -273,6 +273,7 @@ class Song:
     source: str = "youtube"  # youtube | soundcloud | local | radio
     source_url: Optional[str] = None
     http_headers: list[str] = field(default_factory=list)  # IPTV: UA/Referer и др.
+    tvg_id: str = ""  # IPTV: id канала для группировки зеркал
 
     def to_dict(self) -> dict:
         """Данные трека для истории (без одноразовой ссылки на поток)."""
@@ -289,6 +290,7 @@ class Song:
             "source": self.source,
             "source_url": self.source_url,
             "http_headers": list(self.http_headers),
+            "tvg_id": self.tvg_id,
         }
 
     @classmethod
@@ -308,6 +310,7 @@ class Song:
             http_headers=[
                 str(header) for header in (data.get("http_headers") or []) if header
             ],
+            tvg_id=str(data.get("tvg_id") or ""),
         )
 
     @property
@@ -4299,6 +4302,59 @@ ARCHIVE_AUDIO_EXTS = (".mp3", ".flac", ".ogg", ".m4a", ".opus", ".wav")
 IPTV_SHOW_LIMIT = 500
 
 
+def iptv_channel_key(title: str, tvg_id: str = "") -> str:
+    """Ключ группировки зеркал одного канала: tvg-id или нормализованное имя."""
+    tid = str(tvg_id or "").strip().casefold()
+    if tid:
+        return f"id:{tid}"
+    return "name:" + " ".join(str(title or "").casefold().split())
+
+
+def find_iptv_mirror(songs, current, tried_urls=()) -> Optional["Song"]:
+    """Следующий рабочий вариант того же канала (зеркало) или None."""
+    if current is None:
+        return None
+    key = iptv_channel_key(
+        getattr(current, "title", ""), getattr(current, "tvg_id", "")
+    )
+    tried = {str(url) for url in (tried_urls or ())}
+    current_url = str(getattr(current, "source_url", "") or "")
+    for song in songs or []:
+        if song is current:
+            continue
+        url = str(getattr(song, "source_url", "") or "")
+        if not url or url == current_url or url in tried:
+            continue
+        if iptv_channel_key(song.title, getattr(song, "tvg_id", "")) == key:
+            return song
+    return None
+
+
+def probe_stream_url(url: str, headers=None, timeout=(3, 6)) -> bool:
+    """Живой ли поток: первые килобайты с коротким таймаутом (без скачивания)."""
+    if not url or not str(url).startswith(("http://", "https://")):
+        return False
+    hdrs: dict[str, str] = {}
+    for header in headers or []:
+        name, _, value = str(header).partition(":")
+        if name.strip() and value.strip():
+            hdrs[name.strip()] = value.strip()
+    response = None
+    try:
+        response = requests.get(url, headers=hdrs, timeout=timeout, stream=True)
+        if response.status_code not in (200, 206):
+            return False
+        for _chunk in response.iter_content(chunk_size=2048):
+            return True
+        return response.status_code == 206
+    except Exception:
+        return False
+    finally:
+        if response is not None:
+            with contextlib.suppress(Exception):
+                response.close()
+
+
 def parse_m3u(text: str) -> list[dict]:
     """Разбирает IPTV-плейлист (M3U/M3U8 с #EXTINF) в список каналов."""
     import re
@@ -4317,6 +4373,7 @@ def parse_m3u(text: str) -> list[dict]:
                 "name": name or attrs.get("tvg-name") or "Канал",
                 "group": attrs.get("group-title") or "",
                 "logo": attrs.get("tvg-logo") or "",
+                "tvg_id": attrs.get("tvg-id") or attrs.get("tvg_id") or "",
             }
             if headers:
                 pending["headers"] = headers
@@ -4404,6 +4461,26 @@ def archive_best_audio(files: list[dict]) -> Optional[str]:
     return best[1] or None
 
 
+def archive_audio_candidates(files: list[dict]) -> list[str]:
+    """Аудиофайлы элемента от крупного к мелкому (запасные, если первый закрыт)."""
+    found: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for entry in files:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "")
+        if not name or name in seen or not name.lower().endswith(ARCHIVE_AUDIO_EXTS):
+            continue
+        seen.add(name)
+        try:
+            size = int(entry.get("size") or 0)
+        except (TypeError, ValueError):
+            size = 0
+        found.append((size, name))
+    found.sort(reverse=True)
+    return [name for _size, name in found]
+
+
 def archive_cover_url(identifier: str) -> str:
     """Обложка элемента Internet Archive: сервис отдаёт готовое превью."""
     from urllib.parse import quote
@@ -4432,8 +4509,8 @@ def song_from_archive_entry(entry: dict) -> Optional[Song]:
     )
 
 
-def archive_item_audio_url(identifier: str) -> Optional[str]:
-    """Прямая ссылка на аудиофайл элемента Internet Archive."""
+def archive_item_audio_urls(identifier: str) -> list[str]:
+    """Все кандидаты-audio элемента Internet Archive (от крупного к мелкому)."""
     from urllib.parse import quote
 
     response = requests.get(
@@ -4441,10 +4518,16 @@ def archive_item_audio_url(identifier: str) -> Optional[str]:
     )
     response.raise_for_status()
     data = response.json() or {}
-    name = archive_best_audio(list(data.get("files") or []))
-    if not name:
-        return None
-    return f"https://archive.org/download/{identifier}/{quote(name)}"
+    return [
+        f"https://archive.org/download/{identifier}/{quote(name)}"
+        for name in archive_audio_candidates(list(data.get("files") or []))
+    ]
+
+
+def archive_item_audio_url(identifier: str) -> Optional[str]:
+    """Прямая ссылка на аудиофайл элемента Internet Archive."""
+    urls = archive_item_audio_urls(identifier)
+    return urls[0] if urls else None
 
 
 def download_video(
@@ -4967,6 +5050,48 @@ class IptvLoadWorker(QThread):
             self.finished.emit((self.source, None, str(exc)))
 
 
+class IptvCheckWorker(QThread):
+    """Фоновая проверка каналов ограниченным пулом (первые килобайты потока)."""
+
+    progress = pyqtSignal(int, int, int)  # проверено, всего, живых
+    finished = pyqtSignal(object)  # {url: bool}
+
+    def __init__(self, channels: list[dict]) -> None:
+        super().__init__()
+        self._targets: list[tuple[str, list]] = []
+        seen: set[str] = set()
+        for channel in channels:
+            url = str(channel.get("url") or "")
+            if url and url not in seen:
+                seen.add(url)
+                self._targets.append((url, list(channel.get("headers") or [])))
+        self._targets = self._targets[:600]
+
+    def run(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        results: dict[str, bool] = {}
+        total = len(self._targets)
+        alive = 0
+        done = 0
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futures = {
+                pool.submit(probe_stream_url, url, headers): url
+                for url, headers in self._targets
+            }
+            for future in as_completed(futures):
+                url = futures[future]
+                try:
+                    ok = bool(future.result())
+                except Exception:
+                    ok = False
+                results[url] = ok
+                done += 1
+                alive += int(ok)
+                self.progress.emit(done, total, alive)
+        self.finished.emit(results)
+
+
 class ArchiveSearchWorker(QThread):
     """Поиск аудио на Internet Archive."""
 
@@ -5013,17 +5138,20 @@ class ArchiveItemWorker(QThread):
 
     def run(self) -> None:
         try:
-            url = archive_item_audio_url(self.identifier)
-            if not url:
+            urls = archive_item_audio_urls(self.identifier)
+            if not urls:
                 self.finished.emit(
                     (self.identifier, self.title, None, "нет аудиофайлов")
                 )
                 return
-            error = archive_audio_error(url)
-            if error:
-                self.finished.emit((self.identifier, self.title, None, error))
-                return
-            self.finished.emit((self.identifier, self.title, url, None))
+            last_error = ""
+            for url in urls[:4]:
+                error = archive_audio_error(url)
+                if not error:
+                    self.finished.emit((self.identifier, self.title, url, None))
+                    return
+                last_error = error
+            self.finished.emit((self.identifier, self.title, None, last_error))
         except Exception as exc:
             self.finished.emit((self.identifier, self.title, None, str(exc)))
 
@@ -9010,7 +9138,9 @@ class InfoDialog(QDialog):
 class IptvDialog(QDialog):
     """IPTV: M3U-плейлист из файла или ссылки, фильтр и запуск канала."""
 
-    channel_selected = pyqtSignal(str, str, list)  # (название, url, http-заголовки)
+    channel_selected = pyqtSignal(
+        str, str, list, str
+    )  # название, url, заголовки, tvg-id
 
     def __init__(self, settings, parent=None) -> None:
         super().__init__(parent)
@@ -9063,11 +9193,17 @@ class IptvDialog(QDialog):
         bottom = QHBoxLayout()
         self.lbl_info = QLabel("Плейлист не загружен")
         self.lbl_info.setStyleSheet("color:#a6a6b3; font-size:11px;")
+        self.btn_check = QPushButton("Проверить каналы")
+        self.btn_check.setToolTip(
+            "Фоновая проверка: жив ли каждый канал (первые килобайты потока)"
+        )
+        self.btn_check.clicked.connect(self._check_channels)
         play = QPushButton("Смотреть")
         play.clicked.connect(lambda: self._play_item(self.list.currentItem()))
         close = QPushButton("Закрыть")
         close.clicked.connect(self.reject)
         bottom.addWidget(self.lbl_info, 1)
+        bottom.addWidget(self.btn_check)
         bottom.addWidget(play)
         bottom.addWidget(close)
         lay.addLayout(bottom)
@@ -9198,11 +9334,20 @@ class IptvDialog(QDialog):
                 continue
             if shown >= IPTV_SHOW_LIMIT:
                 break
-            item = QListWidgetItem(name + (f"  ·  {group}" if group else ""))
+            text = name + (f"  ·  {group}" if group else "")
+            if "alive" in channel:
+                stamp = str(channel.get("checked_at") or "")
+                text += f"  ·  {'живой' if channel['alive'] else 'нет сигнала'}"
+                if stamp:
+                    text += f" {stamp}"
+            item = QListWidgetItem(text)
+            if channel.get("alive") is False:
+                item.setForeground(QColor("#70707d"))
             item.setData(Qt.ItemDataRole.UserRole, channel.get("url"))
             item.setData(
                 Qt.ItemDataRole.UserRole + 1, list(channel.get("headers") or [])
             )
+            item.setData(Qt.ItemDataRole.UserRole + 2, str(channel.get("tvg_id") or ""))
             self.list.addItem(item)
             shown += 1
         total = len(self._channels)
@@ -9221,10 +9366,51 @@ class IptvDialog(QDialog):
         if not url:
             return
         headers = item.data(Qt.ItemDataRole.UserRole + 1) or []
+        tvg_id = str(item.data(Qt.ItemDataRole.UserRole + 2) or "")
         self.channel_selected.emit(
-            item.text().split("  ·  ")[0], url, [str(h) for h in headers]
+            item.text().split("  ·  ")[0],
+            url,
+            [str(h) for h in headers],
+            tvg_id,
         )
         self.accept()
+
+    def _check_channels(self) -> None:
+        if not self._channels:
+            self.lbl_info.setText("Сначала загрузите плейлист")
+            return
+        if (
+            getattr(self, "_check_worker", None) is not None
+            and self._check_worker.isRunning()
+        ):
+            return
+        self.btn_check.setEnabled(False)
+        self._check_worker = IptvCheckWorker(self._channels)
+        self._check_worker.progress.connect(self._on_check_progress)
+        self._check_worker.finished.connect(self._on_check_finished)
+        self._check_worker.start()
+
+    def _on_check_progress(self, done: int, total: int, alive: int) -> None:
+        self.lbl_info.setText(f"Проверка каналов: {done}/{total} · живых {alive}…")
+
+    def _on_check_finished(self, results: dict) -> None:
+        import datetime
+
+        stamp = datetime.datetime.now().strftime("%H:%M")
+        alive_count = 0
+        for channel in self._channels:
+            url = str(channel.get("url") or "")
+            if url in results:
+                channel["alive"] = bool(results[url])
+                channel["checked_at"] = stamp
+                alive_count += int(bool(results[url]))
+        if self._source:
+            self._save_cache(self._source)
+        self.btn_check.setEnabled(True)
+        self._fill_list()
+        self.lbl_info.setText(
+            f"Проверка завершена: живых {alive_count} из {len(results)}"
+        )
 
 
 class MpvCalibrationDialog(QDialog):
@@ -9445,6 +9631,18 @@ class MusicWidget(QMainWindow):
         self._iptv_queue: list[Song] = []
         self._iptv_index = 0
         self._iptv_current_url = ""
+        self._iptv_tried: set[str] = set()
+        self._dl_retry_tried: set[str] = set()
+        self._direct_fallback_tried: set[str] = set()
+        try:
+            _working = json.loads(str(self.settings.value("iptv_working", "") or ""))
+        except ValueError:
+            _working = {}
+        self._iptv_working: dict[str, str] = (
+            {str(k): str(v) for k, v in _working.items() if v}
+            if isinstance(_working, dict)
+            else {}
+        )
         self._station_queue: list[Song] = []
         self._station_index = 0
         self._local_queue: list[Song] = []
@@ -10970,6 +11168,7 @@ class MusicWidget(QMainWindow):
                 source="radio",
                 source_url=str(ch.get("url")),
                 http_headers=list(ch.get("headers") or []),
+                tvg_id=str(ch.get("tvg_id") or ""),
             )
             for ch in channels
             if ch.get("url")
@@ -10984,13 +11183,36 @@ class MusicWidget(QMainWindow):
         )
 
     def _play_iptv_channel(
-        self, name: str, url: str, headers: Optional[list] = None
+        self,
+        name: str,
+        url: str,
+        headers: Optional[list] = None,
+        tvg_id: str = "",
+        _auto: bool = False,
     ) -> None:
         """Запускает IPTV-канал в видео-панели (HLS и др. играет mpv)."""
+        header_list = [str(header) for header in (headers or [])]
+        # сначала пробуем источник, который раньше работал
+        key = iptv_channel_key(name, tvg_id)
+        working = getattr(self, "_iptv_working", {}).get(key, "")
+        if working and working != url:
+            for known in [*self._iptv_queue, *self._play_history]:
+                if (
+                    str(getattr(known, "source_url", "") or "") == working
+                    and iptv_channel_key(known.title, getattr(known, "tvg_id", ""))
+                    == key
+                ):
+                    url = working
+                    header_list = list(known.http_headers or [])
+                    tvg_id = tvg_id or getattr(known, "tvg_id", "")
+                    break
         self._iptv_current_url = url
+        if not _auto:
+            self._iptv_tried = {url}  # ручной выбор: заново пробуем зеркала
+        else:
+            self._iptv_tried.add(url)
         if self._lyrics_screen is not None:
             self._lyrics_screen._stream_retries = 0  # новый канал - новый счётчик
-        header_list = [str(header) for header in (headers or [])]
         song = Song(
             video_id=f"tv:{url}",
             title=name,
@@ -10998,8 +11220,33 @@ class MusicWidget(QMainWindow):
             source="radio",
             source_url=url,
             http_headers=header_list,
+            tvg_id=str(tvg_id or ""),
         )
         self._play_url_media(song, url, None, header_list)
+        if song.video_id.startswith("tv:"):
+            QTimer.singleShot(6000, lambda s=song: self._note_iptv_working(s))
+
+    def _note_iptv_working(self, song: Song) -> None:
+        """Канал отыграл несколько секунд: запоминаем источник рабочим."""
+        screen = self._lyrics_screen
+        if (
+            self.current_song is not song
+            or screen is None
+            or not screen._video_active
+            or screen._mpv is None
+            or screen._mpv.position_ms() <= 0
+        ):
+            return
+        key = iptv_channel_key(song.title, song.tvg_id)
+        working = getattr(self, "_iptv_working", None)
+        if working is None:
+            self._iptv_working = {}
+            working = self._iptv_working
+        if working.get(key) != song.source_url:
+            working[key] = song.source_url or ""
+            self.settings.setValue(
+                "iptv_working", json.dumps(working, ensure_ascii=False)
+            )
 
     def _open_service(self, url: str) -> None:
         """Открывает сайт сервиса: оттуда копируется ссылка на трек."""
@@ -11079,7 +11326,9 @@ class MusicWidget(QMainWindow):
             return False
         self._iptv_index = (self._iptv_index + delta) % len(self._iptv_queue)
         song = self._iptv_queue[self._iptv_index]
-        self._play_iptv_channel(song.title, song.source_url or "", song.http_headers)
+        self._play_iptv_channel(
+            song.title, song.source_url or "", song.http_headers, song.tvg_id
+        )
         return True
 
     def _station_step(self, delta: int) -> bool:
@@ -11300,8 +11549,11 @@ class MusicWidget(QMainWindow):
         self._play_url_media(song, None, url, [])
 
     def _start_rutube_video(self, song: Song) -> None:
-        """Rutube: достаём прямой поток через yt-dlp, минуя рекламу веб-плеера."""
-        self.lbl_status.setText("Открываю Rutube…")
+        """Прямой поток через yt-dlp (мимо веб-плеера и рекламы)."""
+        label = {"rutube": "Rutube", "soundcloud": "SoundCloud"}.get(
+            song.source, "поток"
+        )
+        self.lbl_status.setText(f"Открываю {label}…")
         self._set_play_icon(True)
         if self._lyrics_screen is not None:
             self._lyrics_screen.begin_video_load()
@@ -11317,16 +11569,16 @@ class MusicWidget(QMainWindow):
         if self.current_song is not song:
             return  # пользователь уже переключил трек
         if error or not info:
-            log_video(f"rutube resolve failed: {error}")
-            self.lbl_status.setText("Rutube не открылся — играю звук")
+            log_video(f"direct stream resolve failed: {error}")
+            self.lbl_status.setText("Поток не открылся — играю звук")
             self._start_download(song)
             return
         media = pick_url_media(info)
         if not media:
-            self.lbl_status.setText("Rutube: нет потока — играю звук")
+            self.lbl_status.setText("Поток недоступен — играю звук")
             self._start_download(song)
             return
-        log_video(f"rutube direct stream: {str(media.get('video_url'))[:100]}")
+        log_video(f"direct stream: {str(media.get('video_url'))[:100]}")
         # прямой поток вместо веб-плеера: реклама сайта в него не попадает
         self._play_url_media(
             song,
@@ -11468,6 +11720,9 @@ class MusicWidget(QMainWindow):
         self, song: Song, _push_back: bool = True, _from_radio: bool = False
     ) -> None:
         log_video(f"play_song id={song.video_id} title={song.title}")
+        # ручной запуск: даём загрузке и потоку ещё один шанс
+        self._dl_retry_tried.discard(song.video_id)
+        self._direct_fallback_tried.discard(song.video_id)
         self._finish_play_log()
         if song.video_id.startswith("localvideo:"):
             video_path = song.source_url or song.video_id.split(":", 1)[1]
@@ -11495,7 +11750,9 @@ class MusicWidget(QMainWindow):
                     ),
                     0,
                 )
-            self._play_iptv_channel(song.title, song.source_url, song.http_headers)
+            self._play_iptv_channel(
+                song.title, song.source_url, song.http_headers, song.tvg_id
+            )
             return
         self._clear_prefetch()
         if not _from_radio and self._radio_enabled:
@@ -11672,6 +11929,29 @@ class MusicWidget(QMainWindow):
         if not self.current_song or self.current_song.video_id != video_id:
             return
         if error or not path:
+            song = self.current_song
+            # 1) одна повторная загрузка при сетевом сбое
+            if video_id not in self._dl_retry_tried and song.source in (
+                "youtube",
+                "soundcloud",
+                "rutube",
+            ):
+                self._dl_retry_tried.add(video_id)
+                self.lbl_status.setText("Загрузка не удалась — пробую ещё раз…")
+                log_video(f"download retry once: {video_id}")
+                self._start_download(song)
+                return
+            # 2) прямой поток вместо загрузки (Rutube/SoundCloud)
+            if (
+                song.source in ("rutube", "soundcloud")
+                and song.source_url
+                and video_id not in self._direct_fallback_tried
+                and self._lyrics_screen is not None
+            ):
+                self._direct_fallback_tried.add(video_id)
+                log_video(f"download failed -> direct stream: {video_id}")
+                self._start_rutube_video(song)
+                return
             self.lbl_status.setText("Не удалось загрузить — откройте в браузере")
             self._set_play_icon(False)
             return
@@ -12930,7 +13210,33 @@ class MusicWidget(QMainWindow):
                     return
             self._start_audio(self.current_song)
 
+    def _try_iptv_mirror(self) -> bool:
+        """Пробует следующий зеркальный источник того же канала."""
+        song = self.current_song
+        if song is None or not song.video_id.startswith("tv:"):
+            return False
+        tried = getattr(self, "_iptv_tried", set())
+        tried.add(str(song.source_url or ""))
+        mirror = find_iptv_mirror(self._iptv_queue, song, tried)
+        if mirror is None:
+            # очередь могла не собраться (канал из истории): ищем там
+            mirror = find_iptv_mirror(self._play_history, song, tried)
+        if mirror is None:
+            return False
+        log_video(f"iptv mirror switch -> {mirror.source_url}")
+        self.lbl_status.setText("Канал недоступен — другой источник…")
+        self._play_iptv_channel(
+            mirror.title,
+            mirror.source_url or "",
+            mirror.http_headers,
+            mirror.tvg_id,
+            _auto=True,
+        )
+        return True
+
     def _on_video_failed(self) -> None:
+        if self._try_iptv_mirror():
+            return
         log_video("video_failed -> fallback to audio")
         self._video_active = False
         self._video_enabled = False
@@ -12949,6 +13255,8 @@ class MusicWidget(QMainWindow):
         self._video_active = False
 
     def _on_video_finished(self) -> None:
+        if self._try_iptv_mirror():
+            return
         self._video_active = False
         if self._lyrics_screen is not None:
             self._lyrics_screen.stop_video()

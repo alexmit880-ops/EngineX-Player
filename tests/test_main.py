@@ -1881,6 +1881,7 @@ def test_parse_m3u():
         "name": "Первый канал",
         "group": "Кино",
         "logo": "http://logo.png",
+        "tvg_id": "",
         "url": "http://example.com/stream1",
     }
     assert channels[1]["group"] == "Музыка"
@@ -2162,6 +2163,58 @@ def test_theme_transform_css():
     assert main.theme_transform_css(dark, False) == dark
     gradient = "QLabel { color:#fff; background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #123, stop:1 #456); }"
     assert "color:#fff" in main.theme_transform_css(gradient, True)
+
+
+def test_probe_stream_url(monkeypatch):
+    class Response:
+        status_code = 206
+
+        def iter_content(self, chunk_size=2048):
+            yield b"x" * 10
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(main.requests, "get", lambda *a, **k: Response())
+    assert main.probe_stream_url("http://x/stream") is True
+    assert main.probe_stream_url("udp://239.0.0.1:1234") is False
+    Response.status_code = 403
+    assert main.probe_stream_url("http://x/stream") is False
+
+    def boom(*a, **k):
+        raise OSError("network")
+
+    monkeypatch.setattr(main.requests, "get", boom)
+    assert main.probe_stream_url("http://x/stream") is False
+
+
+def test_iptv_mirror_grouping():
+    a1 = Song("tv:u1", "Канал", source="radio", source_url="u1", tvg_id="id1")
+    a2 = Song("tv:u2", "Канал HD", source="radio", source_url="u2", tvg_id="id1")
+    b = Song("tv:u3", "Другой", source="radio", source_url="u3", tvg_id="id2")
+    assert main.find_iptv_mirror([a1, a2, b], a1) is a2
+    assert main.find_iptv_mirror([a1, a2, b], a1, tried_urls={"u2"}) is None
+    by_name1 = Song("tv:v1", "Новости", source="radio", source_url="v1")
+    by_name2 = Song("tv:v2", "Новости", source="radio", source_url="v2")
+    assert main.find_iptv_mirror([by_name1, by_name2], by_name1) is by_name2
+    assert main.iptv_channel_key("X", "ID9") == "id:id9"
+
+
+def test_parse_m3u_tvg_id():
+    text = '#EXTM3U\n#EXTINF:-1 tvg-id="ch1" tvg-logo="l",Канал\nhttp://x/1\n'
+    channels = main.parse_m3u(text)
+    assert channels[0]["tvg_id"] == "ch1"
+
+
+def test_archive_audio_candidates_sorted():
+    files = [
+        {"name": "small.mp3", "size": "10"},
+        {"name": "big.flac", "size": "999"},
+        {"name": "mid.mp3", "size": "100"},
+        {"name": "small.mp3", "size": "10"},
+        {"name": "notes.txt", "size": "5000"},
+    ]
+    assert main.archive_audio_candidates(files) == ["big.flac", "mid.mp3", "small.mp3"]
 
 
 def test_archive_cover_url():
