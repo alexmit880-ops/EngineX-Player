@@ -6270,6 +6270,7 @@ class VideoCanvas(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self.setStyleSheet("VideoCanvas { border: 1px solid rgba(255,255,255,0.12); }")
         self._mpv_target: Optional[QWidget] = None
         self._resize_timer = QTimer(self)
         self._resize_timer.setSingleShot(True)
@@ -10040,7 +10041,7 @@ class MusicWidget(QMainWindow):
         home_head.addStretch()
         home_head.addWidget(self.btn_home_refresh)
         home_lay.addLayout(home_head)
-        
+
         self.wave_box = QFrame()
         self.wave_box.setObjectName("waveBox")
         self.wave_box.setStyleSheet(
@@ -10057,15 +10058,15 @@ class MusicWidget(QMainWindow):
         wave_row.addWidget(mood_title)
         wave_row.addStretch(1)
         self.btn_wave = QPushButton(" Моя волна")
-        set_button_icon(self.btn_wave, "play", 12, "#ffffff")
-        self.btn_wave.setFixedSize(34, 34)
+        set_button_icon(self.btn_wave, "play", 18, "#ffffff")
+        self.btn_wave.setFixedSize(44, 44)
         self.btn_wave.setText("")
         self.btn_wave.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_wave.setToolTip("Моя волна — бесконечный поток по вашим вкусам")
         self.btn_wave.setStyleSheet(
             "QPushButton { background: qlineargradient(x1:0,y1:0,x2:1,y2:1,"
             " stop:0 #f43f5e, stop:1 #7c3aed); color:#fff; border:none;"
-            " border-radius:17px; font-weight:700; font-size:12px; }"
+            " border-radius:22px; font-weight:700; font-size:12px; }"
             "QPushButton:hover { background:#fb5873; }"
         )
         self.btn_wave.clicked.connect(lambda: self._start_wave())
