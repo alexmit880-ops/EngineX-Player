@@ -13618,16 +13618,10 @@ class MusicWidget(QMainWindow):
         """Перетаскивание окна только за пустую шапку/фон, не за экран и списки."""
         widget = obj
         while isinstance(widget, QWidget):
-            if widget is self._lyrics_screen or widget is self._lyrics_screen.video:
-                return False
-            if isinstance(widget, QPushButton):
-                return False
-            if isinstance(widget, (QLineEdit, QTextEdit, QComboBox)):
-                return False
-            if isinstance(widget, QListWidget):
-                return False
+            if widget is self.header_box:
+                return True  # окно можно двигать только за шапку
             if widget is self:
-                return True
+                return False
             widget = widget.parentWidget()
         return False
 
