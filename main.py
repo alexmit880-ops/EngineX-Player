@@ -10110,6 +10110,25 @@ class MusicWidget(QMainWindow):
         wave_lay.addLayout(mood_row)
         home_lay.addWidget(self.wave_box)
 
+        # список подборок: компактная кнопка-меню над списком
+        picks_row = QHBoxLayout()
+        picks_row.setContentsMargins(0, 0, 0, 0)
+        picks_row.addWidget(QLabel("Подборки"))
+        self.btn_home_picks = QPushButton("Выбрать подборку ▾")
+        self.btn_home_picks.setFixedHeight(26)
+        self.btn_home_picks.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_home_picks.setToolTip("Список подборок YouTube Music")
+        self.btn_home_picks.setStyleSheet(
+            "QPushButton { color:#f4f4f7; background:rgba(255,255,255,0.07);"
+            " border:1px solid rgba(255,255,255,0.12); border-radius:13px;"
+            " font-size:11px; font-weight:600; padding: 0 12px; }"
+            "QPushButton:hover { background:rgba(255,255,255,0.14); }"
+        )
+        self.btn_home_picks.clicked.connect(self._show_home_picks_menu)
+        picks_row.addWidget(self.btn_home_picks)
+        picks_row.addStretch()
+        home_lay.addLayout(picks_row)
+
         # топ-треки: список ниже волны, без линии-разделителя
         self.lbl_home_top = QLabel("Топ треки")
         self.lbl_home_top.setStyleSheet(
@@ -10120,14 +10139,6 @@ class MusicWidget(QMainWindow):
         self.home_list.song_clicked.connect(self._play_song)
         self.home_list.setMinimumHeight(400)
         home_lay.addWidget(self.home_list, 1)
-        self.lbl_home_picks = QLabel("Подборки")
-        self.lbl_home_picks.setStyleSheet(
-            "color:#cfcfd8; font-size:12px; font-weight:600; letter-spacing:1px;"
-        )
-        home_lay.addWidget(self.lbl_home_picks)
-        self.home_picks_grid = QGridLayout()
-        self.home_picks_grid.setSpacing(6)
-        home_lay.addLayout(self.home_picks_grid)
         # Главная прокручивается: блоки больше не наезжают друг на друга
         self.home_scroll = QScrollArea()
         self.home_scroll.setWidgetResizable(True)
@@ -10727,89 +10738,37 @@ class MusicWidget(QMainWindow):
         line.setStyleSheet("background: rgba(255,255,255,0.08); border: none;")
         return line
 
-    def _rebuild_picks(self, playlists: list[dict]) -> None:
-        """Подборки: плитка с обложкой слева, название и подпись справа."""
-        while self.home_picks_grid.count():
-            entry = self.home_picks_grid.takeAt(0)
-            widget = entry.widget()
-            if widget is not None:
-                widget.deleteLater()
-        import colorsys
-
-        for index, pick in enumerate(playlists[:16]):
+    def _show_home_picks_menu(self) -> None:
+        """Меню подборок: карточки с обложками всплывают над кнопкой."""
+        picks = getattr(self, "_home_playlists", [])[:16]
+        if not picks:
+            self.lbl_status.setText("Подборки ещё загружаются…")
+            return
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background:#1a1a20; color:#f4f4f7; border:1px solid rgba(255,255,255,0.12);"
+            " border-radius:10px; padding:6px; }"
+            "QMenu::item { padding:5px 10px; border-radius:6px; }"
+            "QMenu::item:selected { background:rgba(244,63,94,0.25); }"
+        )
+        for pick in picks:
             title = str(pick.get("title") or "Подборка")
             byline = str(pick.get("byline") or "")
-            card = QFrame()
-            card.setCursor(Qt.CursorShape.PointingHandCursor)
-            card.setToolTip(title)
-            card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            card.setMinimumHeight(64)
-            hue = (sum(ord(ch) for ch in title) * 37) % 360
-            r1, g1, b1 = colorsys.hls_to_rgb(hue / 360.0, 0.28, 0.50)
-            r2, g2, b2 = colorsys.hls_to_rgb(((hue + 40) % 360) / 360.0, 0.18, 0.55)
-            card.setStyleSheet(
-                "QFrame { border-radius:10px; border:1px solid rgba(255,255,255,0.07);"
-                " background: qlineargradient(x1:0,y1:0,x2:1,y2:1,"
-                f"stop:0 rgb({int(r1 * 255)},{int(g1 * 255)},{int(b1 * 255)}),"
-                f"stop:1 rgb({int(r2 * 255)},{int(g2 * 255)},{int(b2 * 255)})); }}"
-                "QFrame:hover { border:1px solid #f43f5e; }"
-            )
-            lay = QHBoxLayout(card)
-            lay.setContentsMargins(8, 8, 10, 8)
-            lay.setSpacing(10)
-            cover = QLabel()
-            cover.setFixedSize(48, 48)
-            cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            cover.setStyleSheet(
-                "border-radius:6px; background:rgba(255,255,255,0.14); color:#fff;"
-            )
-            cover.setPixmap(draw_icon("youtube", 24, "#ffffff"))
-            lay.addWidget(cover)
-            info = QVBoxLayout()
-            info.setSpacing(2)
-            name = QLabel()
-            name.setStyleSheet(
-                "color:#fff; font-size:12px; font-weight:600; background:transparent;"
-            )
-            name.setText(
-                name.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 170)
-            )
-            name.setToolTip(title)
-            info.addWidget(name)
-            if byline:
-                sub = QLabel()
-                sub.setStyleSheet(
-                    "color:rgba(255,255,255,0.75); font-size:10px; background:transparent;"
-                )
-                sub.setText(
-                    sub.fontMetrics().elidedText(
-                        byline, Qt.TextElideMode.ElideRight, 170
-                    )
-                )
-                sub.setToolTip(byline)
-                info.addWidget(sub)
-            info.addStretch(1)
-            lay.addLayout(info, 1)
+            action = menu.addAction(f"{title}  ·  {byline}" if byline else title)
             thumb_url = str(pick.get("thumbnail") or "")
             if thumb_url:
-                loader = thumbnail_loader()
-
-                def apply_thumb(found, image, wanted=thumb_url, label=cover) -> None:
+                def apply_icon(found, image, wanted=thumb_url, act=action) -> None:
                     if found != wanted or image is None:
                         return
-                    pixmap = rounded_pixmap(image, 48, 6)
+                    pixmap = rounded_pixmap(image, 32, 6)
                     if not pixmap.isNull():
-                        label.setPixmap(pixmap)
+                        act.setIcon(QIcon(pixmap))
 
-                loader.loaded.connect(apply_thumb, Qt.ConnectionType.QueuedConnection)
+                loader = thumbnail_loader()
+                loader.loaded.connect(apply_icon, Qt.ConnectionType.QueuedConnection)
                 loader.request(thumb_url)
-            card.mousePressEvent = lambda event, pid=pick["id"]: (
-                self._load_home_playlist(pid)
-                if event.button() == Qt.MouseButton.LeftButton
-                else None
-            )
-            self.home_picks_grid.setColumnStretch(index % 2, 1)
-            self.home_picks_grid.addWidget(card, index // 2, index % 2)
+            action.triggered.connect(lambda _=False, pid=str(pick["id"]): self._load_home_playlist(pid))
+        menu.exec(self.btn_home_picks.mapToGlobal(self.btn_home_picks.rect().bottomLeft()))
 
     def _load_home_playlist(self, playlist_id: str) -> None:
         if (
