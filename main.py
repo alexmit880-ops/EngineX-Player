@@ -1042,7 +1042,12 @@ def set_button_icon(
     except Exception:
         pass
     button.setIconSize(QSize(size, size))
-    button.setIcon(QIcon(draw_icon(kind, size, color, dpr)))
+    effective_color = color
+    if _THEME_LIGHT and color.lower() in ("#ffffff", "#fff", "white"):
+        css = button.styleSheet()
+        if "qlineargradient" not in css and "#f43f5e" not in css:
+            effective_color = "#26262e"
+    button.setIcon(QIcon(draw_icon(kind, size, effective_color, dpr)))
     _ICON_BUTTONS[id(button)] = (button, kind, size, color)
 
 
@@ -2266,23 +2271,137 @@ def _find_mpv() -> Optional[str]:
 
 
 def apply_dark_palette(app) -> None:
-    """Тёмная палитра для всего приложения.
+    """Тёмная палитра для всего приложения (совместимый алиас)."""
+    apply_palette_theme(app, light=False)
 
-    Без неё контейнеры без собственного стиля (QScrollArea, диалоги и т.п.)
-    рисуются светлыми из системной темы Windows.
-    """
+
+LIGHT_START_HOUR = 7
+LIGHT_END_HOUR = 19
+
+
+def resolve_theme(mode: str, hour: Optional[int] = None) -> bool:
+    """True - светлая тема. auto: светлая с 07:00 до 19:00."""
+    mode = str(mode or "auto").lower()
+    if mode == "light":
+        return True
+    if mode == "dark":
+        return False
+    if hour is None:
+        import datetime
+
+        hour = datetime.datetime.now().hour
+    return LIGHT_START_HOUR <= int(hour) < LIGHT_END_HOUR
+
+
+def apply_palette_theme(app, light: bool) -> None:
+    """Палитра приложения: тёмная или светлая (без неё виджеты светятся системным)."""
     palette = app.palette()
-    palette.setColor(QPalette.ColorRole.Window, QColor("#0f0f11"))
-    palette.setColor(QPalette.ColorRole.WindowText, QColor("#f4f4f7"))
-    palette.setColor(QPalette.ColorRole.Base, QColor("#1a1a20"))
-    palette.setColor(QPalette.ColorRole.AlternateBase, QColor("#23232b"))
-    palette.setColor(QPalette.ColorRole.Text, QColor("#f4f4f7"))
-    palette.setColor(QPalette.ColorRole.Button, QColor("#23232b"))
-    palette.setColor(QPalette.ColorRole.ButtonText, QColor("#f4f4f7"))
-    palette.setColor(QPalette.ColorRole.ToolTipBase, QColor("#2d2d38"))
-    palette.setColor(QPalette.ColorRole.ToolTipText, QColor("#f4f4f7"))
-    palette.setColor(QPalette.ColorRole.PlaceholderText, QColor("#70707d"))
+    if light:
+        colors = {
+            QPalette.ColorRole.Window: "#f5f5f7",
+            QPalette.ColorRole.WindowText: "#17171c",
+            QPalette.ColorRole.Base: "#ffffff",
+            QPalette.ColorRole.AlternateBase: "#ececf0",
+            QPalette.ColorRole.Text: "#17171c",
+            QPalette.ColorRole.Button: "#e7e7ee",
+            QPalette.ColorRole.ButtonText: "#17171c",
+            QPalette.ColorRole.ToolTipBase: "#ffffff",
+            QPalette.ColorRole.ToolTipText: "#17171c",
+            QPalette.ColorRole.PlaceholderText: "#8a8a96",
+        }
+    else:
+        colors = {
+            QPalette.ColorRole.Window: "#0f0f11",
+            QPalette.ColorRole.WindowText: "#f4f4f7",
+            QPalette.ColorRole.Base: "#1a1a20",
+            QPalette.ColorRole.AlternateBase: "#23232b",
+            QPalette.ColorRole.Text: "#f4f4f7",
+            QPalette.ColorRole.Button: "#23232b",
+            QPalette.ColorRole.ButtonText: "#f4f4f7",
+            QPalette.ColorRole.ToolTipBase: "#2d2d38",
+            QPalette.ColorRole.ToolTipText: "#f4f4f7",
+            QPalette.ColorRole.PlaceholderText: "#70707d",
+        }
+    for role, value in colors.items():
+        palette.setColor(role, QColor(value))
     app.setPalette(palette)
+
+
+_THEME_ORIGINALS: dict[int, str] = {}
+_THEME_LIGHT = False
+
+
+def theme_transform_css(css: str, light: bool) -> str:
+    """Тёмный QSS -> светлый. Белый текст на градиентах/акцентах не трогаем."""
+    if not css or not light:
+        return css
+    keep_white = any(
+        token in css for token in ("qlineargradient", "#f43f5e", "#ff2d55")
+    )
+    replacements = [
+        ("#0f0f11", "#f5f5f7"),
+        ("#121216", "#f5f5f7"),
+        ("#1a1a1e", "#ececf0"),
+        ("#1a1a20", "#ffffff"),
+        ("#23232b", "#e4e4ea"),
+        ("#2d2d38", "#dcdce4"),
+        ("#2e2e39", "#d4d4dc"),
+        ("#3a3a47", "#c9c9d4"),
+        ("#f4f4f7", "#17171c"),
+        ("#e8e8ef", "#17171c"),
+        ("#cfcfd8", "#26262e"),
+        ("#a6a6b3", "#5a5a66"),
+        ("#70707d", "#6a6a76"),
+        ("#aaaaaa", "#5a5a66"),
+        ("#888888", "#5a5a66"),
+        ("#808080", "#55555f"),
+        ("#222222", "#e8e8ee"),
+        ("#222", "#e8e8ee"),
+        ("#333", "#dcdce4"),
+        ("#666", "#6a6a76"),
+        ("#777", "#6a6a76"),
+        ("#888", "#6a6a76"),
+        ("#aaa", "#5a5a66"),
+        ("#bbb", "#3a3a44"),
+        ("rgba(255,255,255,", "rgba(0,0,0,"),
+    ]
+    out = css
+    for old, new in replacements:
+        out = out.replace(old, new)
+    if not keep_white:
+        out = out.replace("color:#ffffff", "color:#17171c")
+        out = out.replace("color: #ffffff", "color: #17171c")
+        out = out.replace("color:#fff", "color:#17171c")
+        out = out.replace("color: #fff", "color: #17171c")
+        out = out.replace("color:white", "color:#17171c")
+    return out
+
+
+def apply_theme_to_tree(root, light: bool) -> None:
+    """Применяет тему ко всем виджетам дерева (оригиналы - тёмные стили)."""
+    global _THEME_LIGHT
+    _THEME_LIGHT = bool(light)
+    widgets = [root, *root.findChildren(QWidget)]
+    for widget in widgets:
+        try:
+            current = widget.styleSheet()
+        except RuntimeError:
+            continue
+        if not current:
+            continue
+        key = id(widget)
+        original = _THEME_ORIGINALS.get(key)
+        if original is None or (
+            current != original and current != theme_transform_css(original, True)
+        ):
+            original = current
+            _THEME_ORIGINALS[key] = original
+        transformed = theme_transform_css(original, light)
+        if current != transformed:
+            try:
+                widget.setStyleSheet(transformed)
+            except RuntimeError:
+                pass
 
 
 INFO_USER_AGENT = "EngineXPlayer/1.0 (alexmit880@gmail.com)"
@@ -5767,6 +5886,8 @@ class SongRow(QFrame):
         self.btn_more.clicked.connect(self._show_actions)
         self.btn_more.hide()
         lay.addWidget(self.btn_more)
+        if _THEME_LIGHT:
+            apply_theme_to_tree(self, True)
 
     def _show_actions(self) -> None:
         menu = QMenu(self)
@@ -5803,11 +5924,10 @@ class SongRow(QFrame):
             bg = "rgba(255,255,255,0.03)"  # зебра: строки не сливаются
         else:
             bg = "transparent"
-        self.setStyleSheet(
-            f"""
+        css = f"""
             SongRow {{ background: {bg}; border-radius: 8px; }}
         """
-        )
+        self.setStyleSheet(theme_transform_css(css, _THEME_LIGHT))
 
     def _on_thumb_loaded(self, url: str, image) -> None:
         if url != self._thumb_url:
@@ -8763,7 +8883,7 @@ class InfoDialog(QDialog):
         lay.addWidget(self.lbl_desc, 1)
         self.lbl_similar = QLabel("Похожие")
         self.lbl_similar.setStyleSheet(
-            "color:#a6a6b3; font-size:11px; font-weight:600;"
+            "color:#cfcfd8; font-size:13px; font-weight:700;"
         )
         self.lbl_similar.hide()
         lay.addWidget(self.lbl_similar)
@@ -9367,7 +9487,17 @@ class MusicWidget(QMainWindow):
         if hasattr(self.player, "track_started"):
             self.player.track_started.connect(self._on_mpv_track_started)
         self._lyrics_screen.slider_vol.setValue(self._volume)
-        self._apply_style()
+        self._theme_mode = str(
+            self.settings.value("theme_mode", "auto") or "auto"
+        ).lower()
+        if self._theme_mode not in ("auto", "dark", "light"):
+            self._theme_mode = "auto"
+        self._theme_light = resolve_theme(self._theme_mode)
+        self._apply_theme(self._theme_light)
+        self._theme_timer = QTimer(self)
+        self._theme_timer.setInterval(60_000)
+        self._theme_timer.timeout.connect(self._check_theme_auto)
+        self._theme_timer.start()
         saved_geometry = self.settings.value("window_geometry")
         if saved_geometry is not None:
             self.restoreGeometry(saved_geometry)
@@ -9614,7 +9744,7 @@ class MusicWidget(QMainWindow):
         # результаты поиска
         self.lbl_results = QLabel("Результаты поиска")
         self.lbl_results.setStyleSheet(
-            "color:#cfcfd8; font-size:12px; font-weight:600; letter-spacing:1px;"
+            "color:#cfcfd8; font-size:13px; font-weight:700;"
         )
         self.lbl_results.setContentsMargins(0, 6, 0, 2)
         self.lbl_results.setText("Результаты поиска")
@@ -9825,7 +9955,7 @@ class MusicWidget(QMainWindow):
         # === похожие треки ===
         self.lbl_similar = QLabel("Похожие треки")
         self.lbl_similar.setStyleSheet(
-            "color:#cfcfd8; font-size:12px; font-weight:600; letter-spacing:1px;"
+            "color:#cfcfd8; font-size:13px; font-weight:700;"
         )
 
         self.list_similar = SongListWidget()
@@ -9967,7 +10097,7 @@ class MusicWidget(QMainWindow):
         lib_lay.addSpacing(8)
         self.lbl_lib_title = QLabel("")
         self.lbl_lib_title.setStyleSheet(
-            "color:#cfcfd8; font-size:12px; font-weight:600; letter-spacing:1px;"
+            "color:#cfcfd8; font-size:13px; font-weight:700;"
         )
         lib_lay.addWidget(self.lbl_lib_title)
         self.lib_list = SongListWidget()
@@ -9976,9 +10106,7 @@ class MusicWidget(QMainWindow):
         lib_lay.addWidget(self.lib_list, 1)
 
         # радио и сервисы: крупные плитки, удобно нажимать
-        section_style = (
-            "color:#cfcfd8; font-size:12px; font-weight:600; letter-spacing:1px;"
-        )
+        section_style = "color:#cfcfd8; font-size:13px; font-weight:700;"
         self.quick_scroll = QScrollArea()
         self.quick_scroll.setWidgetResizable(True)
         self.quick_scroll.setFixedHeight(150)
@@ -10133,7 +10261,7 @@ class MusicWidget(QMainWindow):
         # топ-треки: список ниже волны, без линии-разделителя
         self.lbl_home_top = QLabel("Топ треки")
         self.lbl_home_top.setStyleSheet(
-            "color:#cfcfd8; font-size:12px; font-weight:600; letter-spacing:1px;"
+            "color:#cfcfd8; font-size:13px; font-weight:700;"
         )
         home_lay.addWidget(self.lbl_home_top)
         self.home_list = SongListWidget()
@@ -10355,6 +10483,32 @@ class MusicWidget(QMainWindow):
         log_video(
             f"ui dpr={dpr} logical_dpi={dpi} window={self.width()}x{self.height()}"
         )
+
+    def _apply_theme(self, light: bool) -> None:
+        """Применяет тёмную/светлую тему ко всему окну."""
+        self._theme_light = bool(light)
+        app = QApplication.instance()
+        if app is not None:
+            apply_palette_theme(app, self._theme_light)
+        self._apply_style()
+        apply_theme_to_tree(self, self._theme_light)
+        refresh_all_icons()
+
+    def _check_theme_auto(self) -> None:
+        """Раз в минуту: авто-тема по часу + дорисовка новых виджетов."""
+        desired = resolve_theme(getattr(self, "_theme_mode", "auto"))
+        if desired != getattr(self, "_theme_light", False):
+            self._apply_theme(desired)
+            self.lbl_status.setText("Светлая тема" if desired else "Тёмная тема")
+        else:
+            apply_theme_to_tree(self, self._theme_light)
+
+    def _set_theme_mode(self, mode: str) -> None:
+        self._theme_mode = mode
+        self.settings.setValue("theme_mode", mode)
+        self._apply_theme(resolve_theme(mode))
+        labels = {"auto": "Авто (07–19 светлая)", "dark": "Тёмная", "light": "Светлая"}
+        self.lbl_status.setText(f"Тема: {labels.get(mode, mode)}")
 
     def _apply_style(self) -> None:
         self.setStyleSheet(
@@ -13130,6 +13284,18 @@ class MusicWidget(QMainWindow):
         stream.setCheckable(True)
         stream.setChecked(self._stream_video)
         stream.toggled.connect(self._set_stream_video)
+        theme_menu = menu.addMenu("Тема")
+        for key, label in (
+            ("auto", "Авто (07–19 светлая)"),
+            ("dark", "Тёмная"),
+            ("light", "Светлая"),
+        ):
+            action = theme_menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(getattr(self, "_theme_mode", "auto") == key)
+            action.triggered.connect(
+                lambda _checked=False, k=key: self._set_theme_mode(k)
+            )
         menu.addSeparator()
         disliked = menu.addAction("Дизлайки…")
         disliked.triggered.connect(self._show_disliked)

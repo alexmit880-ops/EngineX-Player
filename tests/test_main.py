@@ -2141,6 +2141,29 @@ def test_draw_icon_hidpi(qapp):
     assert main.draw_icon("play", 24, dpr=1.0) is not pixmap
 
 
+def test_resolve_theme_auto_hours():
+    """Авто: светлая 07:00–19:00, тёмная ночью; ручные режимы важнее."""
+    assert main.resolve_theme("auto", 7) is True
+    assert main.resolve_theme("auto", 12) is True
+    assert main.resolve_theme("auto", 18) is True
+    assert main.resolve_theme("auto", 19) is False
+    assert main.resolve_theme("auto", 0) is False
+    assert main.resolve_theme("auto", 23) is False
+    assert main.resolve_theme("dark", 12) is False
+    assert main.resolve_theme("light", 0) is True
+    assert main.resolve_theme("bogus", 12) is True
+
+
+def test_theme_transform_css():
+    """Светлая тема: фон/текст меняются, белый на градиенте остаётся."""
+    dark = "QLabel { color:#fff; background:#1a1a20; }"
+    light = main.theme_transform_css(dark, True)
+    assert "#17171c" in light and "#ffffff" in light
+    assert main.theme_transform_css(dark, False) == dark
+    gradient = "QLabel { color:#fff; background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #123, stop:1 #456); }"
+    assert "color:#fff" in main.theme_transform_css(gradient, True)
+
+
 def test_archive_cover_url():
     assert main.archive_cover_url("jazz") == "https://archive.org/services/img/jazz"
     assert main.archive_cover_url("") == ""
