@@ -1182,6 +1182,36 @@ def test_soundcloud_search_requires_ytdlp(monkeypatch):
         soundcloud_search("lofi")
 
 
+def test_parse_rutube_results():
+    """Rutube API: удалённые и без id пропускаются, поля переносятся."""
+    data = {
+        "results": [
+            {
+                "id": "abc",
+                "title": "Трек",
+                "duration": 245,
+                "thumbnail_url": "http://thumb",
+                "video_url": "https://rutube.ru/video/abc/",
+                "author": {"name": "Автор"},
+            },
+            {"id": "", "title": "Без id"},
+            {"id": "del", "is_deleted": True},
+            {"id": "def", "title": "Второй"},
+        ]
+    }
+    songs = main.parse_rutube_results(data)
+    assert [s.video_id for s in songs] == ["abc", "def"]
+    assert songs[0].title == "Трек"
+    assert songs[0].artists == "Автор"
+    assert songs[0].duration == "4:05"
+    assert songs[0].thumbnail == "http://thumb"
+    assert songs[0].source == "rutube"
+    assert songs[0].source_url == "https://rutube.ru/video/abc/"
+    assert songs[1].source_url == "https://rutube.ru/video/def/"
+    assert main.parse_rutube_results(data, limit=1)[0].video_id == "abc"
+    assert main.parse_rutube_results({}) == []
+
+
 def test_download_audio_uses_source_url(tmp_path, monkeypatch):
     """Для SoundCloud yt-dlp получает ссылку трека, а не YouTube."""
     calls = {}

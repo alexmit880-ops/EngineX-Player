@@ -1371,6 +1371,49 @@ def soundcloud_search(query: str, limit: int = 15) -> list["Song"]:
     return songs
 
 
+def parse_rutube_results(data, limit: int = 15) -> list["Song"]:
+    """Ответ открытого API Rutube -> список треков."""
+    songs: list[Song] = []
+    items = data.get("results") if isinstance(data, dict) else None
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        vid = str(item.get("id") or "")
+        if not vid or item.get("is_deleted"):
+            continue
+        author = item.get("author")
+        songs.append(
+            Song(
+                video_id=vid,
+                title=str(item.get("title") or "?"),
+                artists=(
+                    str(author.get("name") or "")
+                    if isinstance(author, dict)
+                    else "Rutube"
+                ),
+                duration=format_duration(item.get("duration")),
+                thumbnail=item.get("thumbnail_url"),
+                source="rutube",
+                source_url=item.get("video_url") or f"https://rutube.ru/video/{vid}/",
+            )
+        )
+        if len(songs) >= limit:
+            break
+    return songs
+
+
+def rutube_search(query: str, limit: int = 15) -> list["Song"]:
+    """Поиск на Rutube через открытый API (без ключей и аккаунта)."""
+    response = requests.get(
+        "https://rutube.ru/api/search/video/",
+        params={"query": query, "limit": int(limit)},
+        headers={"User-Agent": "Mozilla/5.0"},
+        timeout=(8, 15),
+    )
+    response.raise_for_status()
+    return parse_rutube_results(response.json(), limit)
+
+
 def today_key(now: Optional[object] = None) -> str:
     """Ключ дня для кэша дневного микса (YYYY-MM-DD)."""
     import datetime as _dt
@@ -4500,6 +4543,23 @@ class SoundCloudSearchWorker(QThread):
     def run(self) -> None:
         try:
             self.finished.emit((self.query, soundcloud_search(self.query, self.limit)))
+        except Exception as exc:  # pragma: no cover
+            self.finished.emit((self.query, exc))
+
+
+class RutubeSearchWorker(QThread):
+    """Поиск на Rutube через открытый API."""
+
+    finished = pyqtSignal(object)  # (query, list[Song] | Exception)
+
+    def __init__(self, query: str, limit: int = 15) -> None:
+        super().__init__()
+        self.query = query
+        self.limit = limit
+
+    def run(self) -> None:
+        try:
+            self.finished.emit((self.query, rutube_search(self.query, self.limit)))
         except Exception as exc:  # pragma: no cover
             self.finished.emit((self.query, exc))
 
@@ -9387,6 +9447,7 @@ class MusicWidget(QMainWindow):
         self.cmb_source = QComboBox()
         self.cmb_source.addItem("YouTube", "youtube")
         self.cmb_source.addItem("SoundCloud", "soundcloud")
+        self.cmb_source.addItem("Rutube", "rutube")
         self.cmb_source.setFixedWidth(96)
         self.cmb_source.setFixedHeight(32)
         self.cmb_source.setStyleSheet(
@@ -11219,6 +11280,17 @@ class MusicWidget(QMainWindow):
             self._soundcloud_worker.finished.connect(self._on_search_done)
             self._track_worker(self._soundcloud_worker)
             self._soundcloud_worker.start()
+            return
+        if source == "rutube":
+            self._remember_search(q)
+            self._showing_liked = False
+            self.lbl_results.setText("Результаты поиска Rutube")
+            self.list_results.clear()
+            self.lbl_status.setText("Ищу на Rutube…")
+            self._rutube_worker = RutubeSearchWorker(q)
+            self._rutube_worker.finished.connect(self._on_search_done)
+            self._track_worker(self._rutube_worker)
+            self._rutube_worker.start()
             return
         if not self.service.available():
             QMessageBox.warning(

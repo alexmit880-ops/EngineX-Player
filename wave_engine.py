@@ -145,6 +145,7 @@ class Candidate:
     score: float = 0.0
     artist_confident: bool = True  # False, если исполнитель угадан по каналу
     via: str = ""  # каким запросом найден: mix:/artist:/tag:
+    thumbnail: str | None = None  # обложка для списка и плеера
 
     def __post_init__(self):
         self.tags = _split_tags(self.tags)
