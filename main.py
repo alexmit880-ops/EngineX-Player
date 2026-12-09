@@ -32,6 +32,7 @@ from PyQt6.QtCore import (
     QRectF,
     QPropertyAnimation,
     QEasingCurve,
+    QAbstractAnimation,
 )
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtGui import QKeySequence, QShortcut
@@ -174,12 +175,15 @@ def build_audio_filters(
 
 
 def format_ms(ms: int) -> str:
-    """Миллисекунды -> "м:сс"."""
+    """Миллисекунды -> "м:сс" (или "ч:мм:сс" для длинных роликов)."""
     try:
         total = max(0, int(ms)) // 1000
     except (TypeError, ValueError):
         return "0:00"
-    return f"{total // 60}:{total % 60:02d}"
+    hours, rest = divmod(total, 3600)
+    if hours:
+        return f"{hours}:{rest // 60:02d}:{rest % 60:02d}"
+    return f"{rest // 60}:{rest % 60:02d}"
 
 
 def compute_side_position(main_rect: QRect, size: QSize, avail: QRect) -> QPoint:
@@ -2916,7 +2920,7 @@ def parse_lrc(text: str) -> list[tuple[float, str]]:
     """[mm:ss.xx] строка -> [(секунды, текст)] (синхронизированный текст)."""
     import re
 
-    stamp = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\]")
+    stamp = re.compile(r"\[(\d+):(\d{1,2})(?:[.:](\d+))?\]")
     out: list[tuple[float, str]] = []
     for raw in (text or "").splitlines():
         stamps = list(stamp.finditer(raw))
@@ -2926,7 +2930,9 @@ def parse_lrc(text: str) -> list[tuple[float, str]]:
         if not line:
             continue
         for match in stamps:
-            out.append((int(match.group(1)) * 60 + float(match.group(2)), line))
+            fraction = match.group(3) or ""
+            extra = float(f"0.{fraction}") if fraction else 0.0
+            out.append((int(match.group(1)) * 60 + int(match.group(2)) + extra, line))
     out.sort()
     return out
 
@@ -2945,21 +2951,28 @@ def _wrap_ass(text: str, max_chars: int = 42) -> str:
             current = word
     if current:
         lines.append(current)
-    return "\\N".join(lines[:2])
+    return "\\N".join(lines)
 
 
 def normalize_cues(
     lines: list[tuple[float, str]],
 ) -> list[tuple[float, float, str]]:
-    """Тайминги -> реплики: без дублей, конец - начало следующей."""
+    """Тайминги -> реплики: по порядку, без дублей, конец - начало следующей."""
+
+    def start_of(item: tuple[float, str]) -> float:
+        try:
+            return float(item[0])
+        except (TypeError, ValueError):
+            return 0.0
+
     cleaned: list[tuple[float, str]] = []
-    for start, text in lines:
+    for start, text in sorted(lines, key=start_of):
         text = " ".join(str(text or "").split())
         if not text:
             continue
         if cleaned and cleaned[-1][1].casefold() == text.casefold():
             continue  # дубль от «накатывающихся» автосубтитров
-        cleaned.append((float(start), text))
+        cleaned.append((start_of((start, text)), text))
     cues: list[tuple[float, float, str]] = []
     for index, (start, text) in enumerate(cleaned):
         end = cleaned[index + 1][0] if index + 1 < len(cleaned) else start + 4.0
@@ -3023,10 +3036,17 @@ def pick_subtitle(info: dict) -> Optional[dict]:
 def parse_vtt(text: str) -> list[tuple[float, float, str]]:
     """WebVTT ролика -> [(начало, конец, текст)] без тегов."""
     import re
+    from html import unescape
 
     def to_seconds(stamp: str) -> float:
-        hours, minutes, rest = stamp.split(":")
-        return int(hours) * 3600 + int(minutes) * 60 + float(rest.replace(",", "."))
+        parts = stamp.replace(",", ".").split(":")
+        if len(parts) == 2:  # MM:SS.mmm
+            hours, (minutes, rest) = 0, parts
+        elif len(parts) == 3:
+            hours, minutes, rest = parts
+        else:
+            raise ValueError(stamp)
+        return int(hours) * 3600 + int(minutes) * 60 + float(rest)
 
     cues: list[tuple[float, float, str]] = []
     block: list[str] = []
@@ -3035,8 +3055,11 @@ def parse_vtt(text: str) -> list[tuple[float, float, str]]:
         if line:
             block.append(line)
             continue
-        timing = next((entry for entry in block if "-->" in entry), "")
-        if timing:
+        timing_index = next(
+            (index for index, entry in enumerate(block) if "-->" in entry), -1
+        )
+        if timing_index >= 0 and not block[0].startswith(("NOTE", "STYLE", "REGION")):
+            timing = block[timing_index]
             try:
                 start_s, end_s = [
                     part.strip().split(" ")[0] for part in timing.split("-->")[:2]
@@ -3045,14 +3068,10 @@ def parse_vtt(text: str) -> list[tuple[float, float, str]]:
             except (ValueError, IndexError):
                 block = []
                 continue
-            body = [
-                entry
-                for entry in block
-                if "-->" not in entry
-                and not entry.startswith(("WEBVTT", "NOTE", "Kind:", "Language:"))
-            ]
+            # только строки после тайминга: номер реплики и служебные строки не текст
+            body = block[timing_index + 1 :]
             text_line = " ".join(
-                re.sub(r"<[^>]+>", "", entry).strip() for entry in body
+                unescape(re.sub(r"<[^>]+>", "", entry)).strip() for entry in body
             ).strip()
             if text_line and end > start:
                 cues.append((start, end, text_line))
@@ -6424,6 +6443,7 @@ class LyricsScreen(QWidget):
     video_disabled = pyqtSignal()
     video_finished = pyqtSignal()
     video_failed = pyqtSignal()
+    video_stopped = pyqtSignal()  # видео выгружено (смена трека, ручной stop)
     local_video_requested = pyqtSignal(str)
     stream_retry = pyqtSignal(int)  # позиция, с которой продолжить
     quality_changed = pyqtSignal(str)
@@ -6441,6 +6461,7 @@ class LyricsScreen(QWidget):
         self._timed: list[tuple[float, str]] = []
         self._active = -1
         self._video_active = False
+        self._video_stopping = False
         self._video_loading = False
         self._text_enabled = True
         self._art_mode = False
@@ -7186,6 +7207,7 @@ class LyricsScreen(QWidget):
         captions: str = "",
     ) -> bool:
         log_video(f"play_video(mpv) path={path[:120]}")
+        self._video_stopping = False  # новый запуск отменяет предыдущий stop
         self._stream_live = live
         self._stream_subtitle_path = captions
         self._stream_source = bool(audio_source) or path.startswith(
@@ -7262,6 +7284,11 @@ class LyricsScreen(QWidget):
             self._apply_mpv_audio()
 
     def _on_mpv_loaded(self) -> None:
+        if self._video_stopping:
+            # stop пришёл раньше, чем mpv успел открыть файл: не «оживаем» снова
+            if self._mpv is not None:
+                self._mpv.stop_media()
+            return
         self._video_active = True
         self._video_loading = False
         if self._stream_source:
@@ -7373,6 +7400,7 @@ class LyricsScreen(QWidget):
             self.lbl_video_status.hide()
 
     def stop_video(self) -> None:
+        self._video_stopping = True  # поздний file-loaded не должен «оживить» видео
         if self._mpv is not None:
             # процесс mpv не убиваем: иначе следующее видео стартует
             # заново и может остаться без звука (гонка за аудио-устройство)
@@ -7402,6 +7430,7 @@ class LyricsScreen(QWidget):
             update_size = getattr(self.window(), "_update_compact_size", None)
             if update_size is not None:
                 update_size()
+        self.video_stopped.emit()
 
     def toggle_video_pause(self) -> bool:
         """Пауза/продолжение видео. True, если теперь играет."""
@@ -9199,6 +9228,7 @@ class MusicWidget(QMainWindow):
         self._lyrics_screen.video_disabled.connect(self._disable_video)
         self._lyrics_screen.video_finished.connect(self._on_video_finished)
         self._lyrics_screen.video_failed.connect(self._on_video_failed)
+        self._lyrics_screen.video_stopped.connect(self._on_video_stopped)
         self._lyrics_screen.local_video_requested.connect(self._prepare_local_video)
         self._lyrics_screen.stream_retry.connect(self._on_video_stream_retry)
         self._lyrics_screen.quality_changed.connect(self._on_quality_changed)
@@ -12376,6 +12406,7 @@ class MusicWidget(QMainWindow):
         if _find_mpv():
             # mpv сам декодирует HEVC/VP9/AV1/DTS/AC-3 и т.п. - без перекодирования
             self.lbl_status.setText("")
+            self._video_active = True
             if self._lyrics_screen is not None:
                 self._lyrics_screen.play_video(path)
             return
@@ -12393,10 +12424,12 @@ class MusicWidget(QMainWindow):
         if error or not prepared:
             reason = (error or "неизвестная ошибка")[:120]
             self.lbl_status.setText(f"Видео недоступно: {reason}")
+            self._video_active = False
             if self._lyrics_screen is not None:
                 self._lyrics_screen.stop_video()
             return
         if self._lyrics_screen is not None:
+            self._video_active = True
             self._lyrics_screen.play_video(prepared)
         self.lbl_status.setText("Видео H.264/AAC")
 
@@ -12441,6 +12474,10 @@ class MusicWidget(QMainWindow):
         self.lbl_status.setText("Видео не воспроизвелось — играет звук")
         if self.current_song:
             self._start_audio(self.current_song)
+
+    def _on_video_stopped(self) -> None:
+        """Видео выгружено: сбрасываем устаревший флаг «видео активно»."""
+        self._video_active = False
 
     def _on_video_finished(self) -> None:
         self._video_active = False
@@ -12910,12 +12947,21 @@ class MusicWidget(QMainWindow):
         if not self._lyrics_screen._video_active:
             return
         height = max(120, self._lyrics_screen.video.height())
+        limit = self._lyrics_screen.maximumHeight()
+        if limit < 16777215:
+            # в компакте экран ограничен по высоте: раскладка могла ещё не ужаться
+            height = min(height, limit)
+        pane = self._lyrics_screen.video
+        if pane.width() <= 0:
+            return  # раскладка ещё не готова: окно не трогаем
+        # ширина окна = картинка 16:9 + поля/отступы вокруг неё
+        chrome = max(0, self.width() - pane.width())
         aspect = 16 / 9
         engine = self._lyrics_screen._mpv
         if engine is not None:
             aspect = engine.video_aspect()
-        width = int(height * aspect) + 2
-        if 0 < width < self.width():
+        width = int(height * aspect) + chrome
+        if width > 0 and width != self.width():
             self.resize(width, self.height())
 
     def _update_compact_size(self) -> None:
@@ -12968,11 +13014,18 @@ class MusicWidget(QMainWindow):
         self._lyrics_screen._enter_fullscreen()
 
     def _toggle_compact(self) -> None:
+        # при быстрых переключениях окно может быть посередине анимации:
+        # тогда не перезаписываем сохранённый «полный» размер промежуточным
+        animating = (
+            self._compact_anim is not None
+            and self._compact_anim.state() == QAbstractAnimation.State.Running
+        )
         self._compact = not self._compact
         if self._compact:
-            self._full_height = self.height()
-            self._full_width = self.width()
-            self._compact_split_sizes = self.main_split.sizes()
+            if not animating:
+                self._full_height = self.height()
+                self._full_width = self.width()
+                self._compact_split_sizes = self.main_split.sizes()
         target = self._compact_target_height() if self._compact else self._full_height
         set_button_icon(self.btn_compact, "expand" if self._compact else "compress", 13)
         for w in (
@@ -13087,7 +13140,7 @@ class MusicWidget(QMainWindow):
             # снимаем ограничение, иначе окно навсегда останется урезанным
             self.setMaximumHeight(16777215)  # QWIDGETSIZE_MAX
             if getattr(self, "_full_width", 0):
-                self.resize(self._full_width, self.height())
+                self.resize(self._full_width, self._full_height or self.height())
 
     # ----- перетаскивание окна -----
     def mousePressEvent(self, event) -> None:  # type: ignore[override]

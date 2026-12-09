@@ -919,6 +919,7 @@ def test_format_ms():
     """Миллисекунды -> м:сс."""
     assert main.format_ms(0) == "0:00"
     assert main.format_ms(65000) == "1:05"
+    assert main.format_ms(3723000) == "1:02:03"
     assert main.format_ms(-5) == "0:00"
     assert main.format_ms(None) == "0:00"
 
@@ -1459,7 +1460,10 @@ def test_pick_subtitle():
     """Дорожка субтитров: ручные ru/en с vtt, затем авто."""
     info = {
         "subtitles": {
-            "en": [{"ext": "srv3", "url": "http://en.srv3"}, {"ext": "vtt", "url": "http://en.vtt"}]
+            "en": [
+                {"ext": "srv3", "url": "http://en.srv3"},
+                {"ext": "vtt", "url": "http://en.vtt"},
+            ]
         },
         "automatic_captions": {"ru": [{"ext": "vtt", "url": "http://ru-auto.vtt"}]},
     }
@@ -1470,7 +1474,9 @@ def test_pick_subtitle():
     )
     assert auto is not None and auto["auto"] is True and auto["lang"] == "ru"
     assert main.pick_subtitle({}) is None
-    assert main.pick_subtitle({"subtitles": {"en": [{"ext": "srv3", "url": "x"}]}}) is None
+    assert (
+        main.pick_subtitle({"subtitles": {"en": [{"ext": "srv3", "url": "x"}]}}) is None
+    )
 
 
 def test_parse_vtt_and_merge_rolling():
@@ -1485,6 +1491,29 @@ def test_parse_vtt_and_merge_rolling():
     assert cues[0] == (1.0, 3.0, "Hello world")
     merged = main.merge_rolling_captions(cues)
     assert [cue[2] for cue in merged] == ["Hello world", "again", "and more"]
+
+
+def test_parse_vtt_robust():
+    """VTT: MM:SS без часов, номер реплики, HTML-сущности и NOTE не в тексте."""
+    vtt = (
+        "WEBVTT\n\n"
+        "NOTE a comment\nwith two lines\n\n"
+        "1\n00:01.000 --> 00:03.000\nRock &amp; Roll &#39;n&#39;\n\n"
+        "00:00:05.000 --> 00:00:07.000\nSecond\n"
+    )
+    assert main.parse_vtt(vtt) == [
+        (1.0, 3.0, "Rock & Roll 'n'"),
+        (5.0, 7.0, "Second"),
+    ]
+
+
+def test_normalize_cues_sorts_and_keeps_all_lines():
+    """Реплики сортируются по времени, длинный текст не обрезается."""
+    cues = main.normalize_cues([(5.0, "second"), (1.0, "first"), (1.0, "first")])
+    assert [cue[0] for cue in cues] == [1.0, 5.0]
+    assert cues[0][2] == "first"
+    long_text = main.normalize_cues([(0.0, "word " * 30)])[0][2]
+    assert long_text.count("word") == 30
 
 
 def test_parse_lrc_and_cues():
@@ -1503,6 +1532,11 @@ def test_parse_lrc_and_cues():
     assert all(end > start for start, end, _ in cues)
     assert sum(1 for _, _, text in cues if text.startswith("Вторая")) == 1
     assert "\\N" in cues[-1][2]
+
+
+def test_parse_lrc_colon_fraction():
+    """[mm:ss:xx] с двоеточием перед сотыми тоже понимается."""
+    assert main.parse_lrc("[01:23:45]Текст") == [(83.45, "Текст")]
 
 
 def test_build_ass():
