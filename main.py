@@ -9245,6 +9245,7 @@ class MusicWidget(QMainWindow):
         self._video_worker: Optional[VideoDownloadWorker] = None
         self._stream_worker: Optional[StreamResolveWorker] = None
         self._url_worker: Optional[UrlResolveWorker] = None
+        self._rutube_video_worker: Optional[UrlResolveWorker] = None
         self._archive_worker: Optional[ArchiveSearchWorker] = None
         self._archive_item_worker: Optional[ArchiveItemWorker] = None
         self._resume_position_ms = 0
@@ -11235,6 +11236,42 @@ class MusicWidget(QMainWindow):
             media.get("headers") or [],
         )
 
+    def _start_rutube_video(self, song: Song) -> None:
+        """Rutube: достаём прямой поток через yt-dlp, минуя рекламу веб-плеера."""
+        self.lbl_status.setText("Открываю Rutube…")
+        self._set_play_icon(True)
+        if self._lyrics_screen is not None:
+            self._lyrics_screen.begin_video_load()
+        self._rutube_video_worker = UrlResolveWorker(song.source_url or "")
+        self._rutube_video_worker.finished.connect(
+            lambda result, s=song: self._on_rutube_resolved(result, s)
+        )
+        self._track_worker(self._rutube_video_worker)
+        self._rutube_video_worker.start()
+
+    def _on_rutube_resolved(self, result, song: Song) -> None:
+        url, info, error = result
+        if self.current_song is not song:
+            return  # пользователь уже переключил трек
+        if error or not info:
+            log_video(f"rutube resolve failed: {error}")
+            self.lbl_status.setText("Rutube не открылся — играю звук")
+            self._start_download(song)
+            return
+        media = pick_url_media(info)
+        if not media:
+            self.lbl_status.setText("Rutube: нет потока — играю звук")
+            self._start_download(song)
+            return
+        log_video(f"rutube direct stream: {str(media.get('video_url'))[:100]}")
+        # прямой поток вместо веб-плеера: реклама сайта в него не попадает
+        self._play_url_media(
+            song,
+            media.get("video_url"),
+            media.get("audio_url"),
+            media.get("headers") or [],
+        )
+
     def _play_url_media(
         self,
         song: Song,
@@ -11269,6 +11306,8 @@ class MusicWidget(QMainWindow):
             self._mark_playing_kind(
                 "tv" if song.video_id.startswith("tv:") else "video"
             )
+            if self._compact:
+                self._update_compact_size()  # компакт подстраивается под видео
             self.lbl_status.setText("")
             return True
         source = audio_url or video_url
@@ -11433,8 +11472,18 @@ class MusicWidget(QMainWindow):
         self._track_worker(self._cover_loader)
         self._cover_loader.start()
 
-        # скачиваем и конвертируем аудио в фоне
-        self._start_download(song)
+        # скачиваем и конвертируем аудио в фоне; Rutube из поиска/истории
+        # открываем как видео (прямой поток yt-dlp обходит рекламу плеера)
+        if (
+            song.source == "rutube"
+            and song.source_url
+            and not _from_radio
+            and self._lyrics_screen is not None
+            and _find_mpv()
+        ):
+            self._start_rutube_video(song)
+        else:
+            self._start_download(song)
 
         # похожие треки (есть только у YouTube Music).
         # Очистку откладываем: клик может прийти из строки этого же списка.
