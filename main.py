@@ -2985,10 +2985,104 @@ def karaoke_text(text: str, duration_cs: int) -> str:
     return "".join(parts)
 
 
+def pick_subtitle(info: dict) -> Optional[dict]:
+    """Лучшая дорожка субтитров ролика: ручные ru/en, затем авто ru/en."""
+    if not isinstance(info, dict):
+        return None
+
+    def choose(tracks: dict) -> Optional[dict]:
+        if not isinstance(tracks, dict):
+            return None
+        for lang in ("ru", "en"):
+            for entry in tracks.get(lang) or []:
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("url")
+                    and entry.get("ext") == "vtt"
+                ):
+                    return {"url": entry["url"], "lang": lang}
+        for lang, entries in tracks.items():
+            for entry in entries or []:
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("url")
+                    and entry.get("ext") == "vtt"
+                ):
+                    return {"url": entry["url"], "lang": lang}
+        return None
+
+    manual = choose(info.get("subtitles") or {})
+    if manual is not None:
+        return {**manual, "auto": False}
+    auto = choose(info.get("automatic_captions") or {})
+    if auto is not None:
+        return {**auto, "auto": True}
+    return None
+
+
+def parse_vtt(text: str) -> list[tuple[float, float, str]]:
+    """WebVTT ролика -> [(начало, конец, текст)] без тегов."""
+    import re
+
+    def to_seconds(stamp: str) -> float:
+        hours, minutes, rest = stamp.split(":")
+        return int(hours) * 3600 + int(minutes) * 60 + float(rest.replace(",", "."))
+
+    cues: list[tuple[float, float, str]] = []
+    block: list[str] = []
+    for raw in (text or "").splitlines() + [""]:
+        line = raw.strip()
+        if line:
+            block.append(line)
+            continue
+        timing = next((entry for entry in block if "-->" in entry), "")
+        if timing:
+            try:
+                start_s, end_s = [
+                    part.strip().split(" ")[0] for part in timing.split("-->")[:2]
+                ]
+                start, end = to_seconds(start_s), to_seconds(end_s)
+            except (ValueError, IndexError):
+                block = []
+                continue
+            body = [
+                entry
+                for entry in block
+                if "-->" not in entry
+                and not entry.startswith(("WEBVTT", "NOTE", "Kind:", "Language:"))
+            ]
+            text_line = " ".join(
+                re.sub(r"<[^>]+>", "", entry).strip() for entry in body
+            ).strip()
+            if text_line and end > start:
+                cues.append((start, end, text_line))
+        block = []
+    return cues
+
+
+def merge_rolling_captions(
+    cues: list[tuple[float, float, str]],
+) -> list[tuple[float, float, str]]:
+    """YouTube-автосубтитры «накатываются»: оставляем в реплике только новое."""
+    merged: list[tuple[float, float, str]] = []
+    previous = ""
+    for start, end, text in cues:
+        text = " ".join(text.split())
+        if previous and text.startswith(previous):
+            part = text[len(previous) :].strip()
+        else:
+            part = text
+        previous = text
+        if part:
+            merged.append((start, end, part))
+    return merged
+
+
 def build_ass(
     cues: list[tuple[float, float, str]],
     width: int = 1920,
     height: int = 1080,
+    karaoke: bool = True,
 ) -> str:
     """ASS-файл в стиле YouTube: белый текст на полупрозрачной плашке."""
 
@@ -3022,9 +3116,10 @@ def build_ass(
     body = []
     for start, end, text in cues:
         duration_cs = max(1, int((end - start) * 100))
+        shown = karaoke_text(text, duration_cs) if karaoke else text
         body.append(
             f"Dialogue: 0,{ts(start)},{ts(end)},Default,,0,0,0,,"
-            f"{{\\fad(150,150)}}{karaoke_text(text, duration_cs)}"
+            f"{{\\fad(150,150)}}{shown}"
         )
     return header + "\n".join(body) + "\n"
 
@@ -3686,9 +3781,33 @@ def pick_stream_formats(
     return str(video["url"]), str(audio["url"])
 
 
+def _prepare_captions(info: dict, video_id: str) -> str:
+    """Скачивает субтитры ролика и превращает их в чистый ASS."""
+    track = pick_subtitle(info)
+    if track is None:
+        return ""
+    try:
+        response = requests.get(
+            track["url"],
+            headers=info.get("http_headers") or {},
+            timeout=(10, 20),
+        )
+        response.raise_for_status()
+        cues = merge_rolling_captions(parse_vtt(response.text))
+        if not cues:
+            return ""
+        target = _video_cache_dir() / f"{safe_name(video_id)}.captions.ass"
+        target.write_text(build_ass(cues, karaoke=False), encoding="utf-8")
+        log_video(f"captions prepared: {len(cues)} cues ({track['lang']})")
+        return str(target)
+    except Exception as exc:
+        log_video(f"captions failed: {exc}")
+        return ""
+
+
 def resolve_stream_urls(
     video_id: str, max_height: int = 0
-) -> tuple[str, str, list[str]]:
+) -> tuple[str, str, list[str], str]:
     """Прямые URL видео и звука для мгновенного старта в mpv."""
     if not _HAS_YTDLP:
         raise RuntimeError("yt-dlp не установлен")
@@ -3704,7 +3823,7 @@ def resolve_stream_urls(
         f"{key}: {value}"
         for key, value in ((info or {}).get("http_headers") or {}).items()
     ]
-    return picked[0], picked[1], headers
+    return picked[0], picked[1], headers, _prepare_captions(info or {}, video_id)
 
 
 def pick_url_media(info: dict) -> Optional[dict]:
@@ -4561,12 +4680,14 @@ class StreamResolveWorker(QThread):
 
     def run(self) -> None:
         try:
-            video_url, audio_url, headers = resolve_stream_urls(
+            video_url, audio_url, headers, captions = resolve_stream_urls(
                 self.video_id, self.max_height
             )
-            self.finished.emit((self.video_id, video_url, audio_url, headers, None))
+            self.finished.emit(
+                (self.video_id, video_url, audio_url, headers, None, captions)
+            )
         except Exception as exc:
-            self.finished.emit((self.video_id, None, None, [], str(exc)))
+            self.finished.emit((self.video_id, None, None, [], str(exc), ""))
 
 
 class VideoDownloadWorker(QThread):
@@ -6325,6 +6446,7 @@ class LyricsScreen(QWidget):
         self._art_mode = False
         self._stream_source = False
         self._stream_live = False
+        self._stream_subtitle_path = ""
         self._stream_retries = 0
         self._last_crop = None
         self._crop_active = False
@@ -6947,6 +7069,9 @@ class LyricsScreen(QWidget):
     def set_text_enabled(self, enabled: bool) -> None:
         """Включает/выключает субтитры и текст песни."""
         self._text_enabled = enabled
+        if self._stream_subtitle_path and self._mpv is not None:
+            # CC включает и выключает субтитры самого ролика
+            self._mpv.set_property("sub-visibility", enabled)
         self._apply_mpv_subtitles()
         self.btn_text.blockSignals(True)
         self.btn_text.setChecked(enabled)
@@ -7032,14 +7157,25 @@ class LyricsScreen(QWidget):
         self._mpv.surround_unavailable.connect(self._on_surround_unavailable)
 
     def play_stream(
-        self, video_url: str, audio_url: str, headers: list, live: bool = False
+        self,
+        video_url: str,
+        audio_url: str,
+        headers: list,
+        live: bool = False,
+        subtitle_path: str = "",
     ) -> None:
         """Мгновенный старт: mpv играет прямые потоки, пока ничего не скачано.
 
         live=True для бесконечных потоков (IPTV, радио): конец потока там
         означает обрыв, а не завершение файла.
         """
-        self._play_mpv(video_url, audio_url, headers, live=live)
+        self._play_mpv(
+            video_url,
+            audio_url,
+            headers,
+            live=live,
+            captions=subtitle_path,
+        )
 
     def _play_mpv(
         self,
@@ -7047,9 +7183,11 @@ class LyricsScreen(QWidget):
         audio_source: str = "",
         headers: Optional[list] = None,
         live: bool = False,
+        captions: str = "",
     ) -> bool:
         log_video(f"play_video(mpv) path={path[:120]}")
         self._stream_live = live
+        self._stream_subtitle_path = captions
         self._stream_source = bool(audio_source) or path.startswith(
             ("http://", "https://")
         )
@@ -7140,7 +7278,12 @@ class LyricsScreen(QWidget):
         self.lbl_cover.hide()
         self.set_video_status("")
         self._fit_video_pane()
-        self._apply_mpv_subtitles()
+        if self._stream_subtitle_path:
+            # у ролика есть свои субтитры - они приоритетнее текста песни
+            self._mpv._send(["sub-add", self._stream_subtitle_path, "select"])
+            self._mpv_subtitles = True
+        else:
+            self._apply_mpv_subtitles()
         if not self._timed and self._text_enabled:
             self._set_lyrics_overlay(True)
         else:
@@ -7471,7 +7614,7 @@ class LyricsScreen(QWidget):
 
     def _apply_mpv_subtitles(self) -> None:
         """Синхронизированный текст отдаём mpv: субтитры рисуются поверх видео."""
-        if self._mpv is None:
+        if self._mpv is None or self._stream_subtitle_path:
             return
         if not (self._video_active and self._timed and self._text_enabled):
             if self._mpv_subtitles:
@@ -12077,7 +12220,7 @@ class MusicWidget(QMainWindow):
         self._lyrics_screen.play_stream(self.current_song.source_url, "", [], live=True)
 
     def _on_stream_resolved(self, result) -> None:
-        video_id, video_url, audio_url, headers, error = result
+        video_id, video_url, audio_url, headers, error, captions = result
         if not self.current_song or self.current_song.video_id != video_id:
             return
         if error or not video_url:
@@ -12089,7 +12232,9 @@ class MusicWidget(QMainWindow):
         self._video_active = True
         self._radio_waiting = False
         if self._lyrics_screen is not None:
-            self._lyrics_screen.play_stream(video_url, audio_url, headers)
+            self._lyrics_screen.play_stream(
+                video_url, audio_url, headers, subtitle_path=captions
+            )
             if self._resume_position_ms:
                 self._lyrics_screen._pending_seek_ms = self._resume_position_ms
                 self._resume_position_ms = 0
@@ -12866,9 +13011,7 @@ class MusicWidget(QMainWindow):
             self.btn_theater.hide()
             self.lbl_cover.hide()
             self.lbl_now_album.hide()
-            self.lbl_title.setStyleSheet(
-                "color:#fff; font-size:13px; font-weight:700;"
-            )
+            self.lbl_title.setStyleSheet("color:#fff; font-size:13px; font-weight:700;")
             self.lbl_now_title.setWordWrap(False)
             self.lbl_now_title.setStyleSheet(
                 "color:#fff; font-weight:700; font-size:12px;"
@@ -12896,9 +13039,7 @@ class MusicWidget(QMainWindow):
             self.btn_theater.show()
             self.lbl_cover.show()
             self.lbl_now_album.show()
-            self.lbl_title.setStyleSheet(
-                "color:#fff; font-size:16px; font-weight:700;"
-            )
+            self.lbl_title.setStyleSheet("color:#fff; font-size:16px; font-weight:700;")
             self.lbl_now_title.setWordWrap(True)
             self.lbl_now_artists.show()
             for _button in (self.btn_like, self.btn_dislike, self.btn_main_mute):

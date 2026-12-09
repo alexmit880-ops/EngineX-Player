@@ -1455,6 +1455,38 @@ def test_prune_audio_cache_alias(tmp_path):
     assert new.exists() and not old.exists()
 
 
+def test_pick_subtitle():
+    """Дорожка субтитров: ручные ru/en с vtt, затем авто."""
+    info = {
+        "subtitles": {
+            "en": [{"ext": "srv3", "url": "http://en.srv3"}, {"ext": "vtt", "url": "http://en.vtt"}]
+        },
+        "automatic_captions": {"ru": [{"ext": "vtt", "url": "http://ru-auto.vtt"}]},
+    }
+    track = main.pick_subtitle(info)
+    assert track == {"url": "http://en.vtt", "lang": "en", "auto": False}
+    auto = main.pick_subtitle(
+        {"automatic_captions": {"ru": [{"ext": "vtt", "url": "http://ru.vtt"}]}}
+    )
+    assert auto is not None and auto["auto"] is True and auto["lang"] == "ru"
+    assert main.pick_subtitle({}) is None
+    assert main.pick_subtitle({"subtitles": {"en": [{"ext": "srv3", "url": "x"}]}}) is None
+
+
+def test_parse_vtt_and_merge_rolling():
+    """VTT без тегов; «накатывающиеся» автосубтитры оставляют только новое."""
+    vtt = (
+        "WEBVTT\nKind: captions\nLanguage: en\n\n"
+        "00:00:01.000 --> 00:00:03.000\nHello <c>world</c>\n\n"
+        "00:00:03.000 --> 00:00:05.000\nHello world again\n\n"
+        "00:00:05.000 --> 00:00:07.000\nHello world again and more\n\n"
+    )
+    cues = main.parse_vtt(vtt)
+    assert cues[0] == (1.0, 3.0, "Hello world")
+    merged = main.merge_rolling_captions(cues)
+    assert [cue[2] for cue in merged] == ["Hello world", "again", "and more"]
+
+
 def test_parse_lrc_and_cues():
     """LRC -> тайминги, дубли склеиваются, длинные строки переносятся."""
     lrc = (
