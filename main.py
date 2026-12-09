@@ -299,12 +299,12 @@ class Song:
     @property
     def kind(self) -> str:
         """Тип содержимого: music | video | radio | tv."""
+        if self.video_id.startswith("tv:"):
+            return "tv"  # IPTV всегда ТВ, даже если старый kind_hint говорил иное
         if self.kind_hint:
             return self.kind_hint
         if self.source == "radio":
-            return "tv" if self.video_id.startswith("tv:") else "radio"
-        if self.video_id.startswith("tv:"):
-            return "tv"
+            return "radio"
         if self.video_id.startswith("localvideo:"):
             return "video"
         if self.source == "url":
@@ -10972,7 +10972,9 @@ class MusicWidget(QMainWindow):
                 headers,
                 live=song.source == "radio",
             )
-            self._mark_playing_kind("video")
+            self._mark_playing_kind(
+                "tv" if song.video_id.startswith("tv:") else "video"
+            )
             self.lbl_status.setText("")
             return True
         source = audio_url or video_url
@@ -11045,6 +11047,25 @@ class MusicWidget(QMainWindow):
                 self._local_video_queue = [video_path]
                 index = 0
             self._play_local_video_at(index)
+            return
+        if song.video_id.startswith("tv:") and song.source_url:
+            # IPTV из истории: снова открываем видео-панель, а не только звук
+            tv_songs = [
+                s
+                for s in self._play_history
+                if s.video_id.startswith("tv:") and s.source_url
+            ]
+            if tv_songs:
+                self._iptv_queue = tv_songs
+                self._iptv_index = next(
+                    (
+                        i
+                        for i, s in enumerate(tv_songs)
+                        if s.source_url == song.source_url
+                    ),
+                    0,
+                )
+            self._play_iptv_channel(song.title, song.source_url)
             return
         self._clear_prefetch()
         if not _from_radio and self._radio_enabled:

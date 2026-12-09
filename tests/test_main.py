@@ -68,6 +68,14 @@ def test_song_creation():
     assert s.stream_url is None
 
 
+def test_song_kind_iptv_wins_over_hint():
+    """IPTV всегда ТВ, даже если старый kind_hint записал «video»."""
+    tv = Song("tv:http://stream", "Дождь", source="radio", kind_hint="video")
+    assert tv.kind == "tv"
+    assert Song("radio:1", "Станция", source="radio").kind == "radio"
+    assert Song("localvideo:C:/v.mp4", "Видео", source="local").kind == "video"
+
+
 def test_song_full_fields():
     """Song принимает все поля."""
     s = Song(
