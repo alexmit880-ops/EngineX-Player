@@ -8525,16 +8525,19 @@ class LyricsScreen(QWidget):
         super().closeEvent(event)
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
+        # окно не тащится за экран: иначе картинка «ползёт» при любом клике
         if event.button() == Qt.MouseButton.LeftButton:
-            self._drag_pos = (
-                event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-            )
-            event.accept()
+            self._drag_pos = None
+            self.setFocus(Qt.FocusPolicy.ClickFocus)
+            event.ignore()
+            super().mousePressEvent(event)
+            return
+        super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
-        if self._drag_pos and event.buttons() & Qt.MouseButton.LeftButton:
-            self.move(event.globalPosition().toPoint() - self._drag_pos)
-            event.accept()
+        # экран неподвижен: движение мыши только для управления, не для перетаскивания
+        self._drag_pos = None
+        super().mouseMoveEvent(event)
 
 
 class RadioStationsDialog(QDialog):
@@ -10146,8 +10149,8 @@ class MusicWidget(QMainWindow):
         # === главная: рекомендации и чарты YouTube Music ===
         self.home_panel = QWidget()
         home_lay = QVBoxLayout(self.home_panel)
-        home_lay.setContentsMargins(0, 4, 6, 6)
-        home_lay.setSpacing(12)
+        home_lay.setContentsMargins(0, 0, 6, 6)
+        home_lay.setSpacing(8)
         home_head = QHBoxLayout()
         home_title = QLabel("Главная")
         home_title.setStyleSheet("color:#fff; font-size:18px; font-weight:800;")
@@ -10175,23 +10178,22 @@ class MusicWidget(QMainWindow):
         self.hero.play_clicked.connect(self._hero_play)
         wave_lay.addWidget(self.hero)
         wave_row = QHBoxLayout()
-        wave_row.setContentsMargins(0, 10, 0, 0)
+        wave_row.setContentsMargins(0, 6, 0, 0)
         wave_row.addStretch(1)
         self.btn_wave = QPushButton(" Моя волна")
         set_button_icon(self.btn_wave, "play", 12, "#ffffff")
-        self.btn_wave.setFixedHeight(30)
-        self.btn_wave.setFixedWidth(220)
+        self.btn_wave.setFixedSize(34, 34)
+        self.btn_wave.setText("")
         self.btn_wave.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_wave.setToolTip("Бесконечный поток по вашим вкусам")
+        self.btn_wave.setToolTip("Моя волна — бесконечный поток по вашим вкусам")
         self.btn_wave.setStyleSheet(
-            "QPushButton { background: qlineargradient(x1:0,y1:0,x2:1,y2:0,"
+            "QPushButton { background: qlineargradient(x1:0,y1:0,x2:1,y2:1,"
             " stop:0 #f43f5e, stop:1 #7c3aed); color:#fff; border:none;"
-            " border-radius:15px; font-weight:700; font-size:12px; }"
+            " border-radius:17px; font-weight:700; font-size:12px; }"
             "QPushButton:hover { background:#fb5873; }"
         )
         self.btn_wave.clicked.connect(lambda: self._start_wave())
         wave_row.addWidget(self.btn_wave)
-        wave_row.addStretch(1)
         wave_lay.addLayout(wave_row)
 
         # настроение и новизна волны
@@ -10224,8 +10226,7 @@ class MusicWidget(QMainWindow):
         wave_lay.addLayout(mood_row)
         home_lay.addWidget(self.wave_box)
 
-        # «Недавно играли»: горизонтальная карусель с крупными обложками
-        home_lay.addWidget(self._section_line())
+        # топ-треки: список ниже волны, без линии-разделителя
         self.lbl_home_top = QLabel("Топ треки")
         self.lbl_home_top.setStyleSheet(
             "color:#cfcfd8; font-size:12px; font-weight:600; letter-spacing:1px;"
@@ -10233,9 +10234,8 @@ class MusicWidget(QMainWindow):
         home_lay.addWidget(self.lbl_home_top)
         self.home_list = SongListWidget()
         self.home_list.song_clicked.connect(self._play_song)
-        self.home_list.setMaximumHeight(170)
-        home_lay.addWidget(self.home_list)
-        home_lay.addWidget(self._section_line())
+        self.home_list.setMinimumHeight(200)
+        home_lay.addWidget(self.home_list, 1)
         self.lbl_home_picks = QLabel("Подборки")
         self.lbl_home_picks.setStyleSheet(
             "color:#cfcfd8; font-size:12px; font-weight:600; letter-spacing:1px;"
@@ -13614,10 +13614,29 @@ class MusicWidget(QMainWindow):
                 self.resize(self._full_width, self._full_height or self.height())
 
     # ----- перетаскивание окна -----
+    def _drag_allowed(self, obj) -> bool:
+        """Перетаскивание окна только за пустую шапку/фон, не за экран и списки."""
+        widget = obj
+        while isinstance(widget, QWidget):
+            if widget is self._lyrics_screen or widget is self._lyrics_screen.video:
+                return False
+            if isinstance(widget, QPushButton):
+                return False
+            if isinstance(widget, (QLineEdit, QTextEdit, QComboBox)):
+                return False
+            if isinstance(widget, QListWidget):
+                return False
+            if widget is self:
+                return True
+            widget = widget.parentWidget()
+        return False
+
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
         if self.isFullScreen():
             return
-        if event.button() == Qt.MouseButton.LeftButton:
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_allowed(
+            self.childAt(event.pos())
+        ):
             self._drag_pos = (
                 event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             )
