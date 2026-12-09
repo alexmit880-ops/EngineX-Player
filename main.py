@@ -2451,22 +2451,31 @@ def lookup_lrclib(artist: str, title: str, duration_s: int = 0) -> list:
     """Синхронизированный текст из LRCLIB: [(секунды, строка)]."""
     if not artist or not title:
         return []
-    params = {"artist_name": artist, "track_name": title}
-    if duration_s > 0:
-        params["duration"] = int(duration_s)
-    response = requests.get(
-        "https://lrclib.net/api/search",
-        params=params,
-        timeout=(8, 20),
-        headers={"User-Agent": INFO_USER_AGENT},
-    )
-    response.raise_for_status()
-    for item in response.json() or []:
-        if not isinstance(item, dict):
+    queries: list[dict] = []
+    if artist:
+        params = {"artist_name": artist, "track_name": title}
+        if duration_s > 0:
+            params["duration"] = int(duration_s)
+        queries.append(params)
+    queries.append({"q": title})
+    for params in queries:
+        try:
+            response = requests.get(
+                "https://lrclib.net/api/search",
+                params=params,
+                timeout=(8, 20),
+                headers={"User-Agent": INFO_USER_AGENT},
+            )
+            response.raise_for_status()
+            items = response.json() or []
+        except Exception:
             continue
-        synced = item.get("syncedLyrics")
-        if synced:
-            return parse_lrc(synced)
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            synced = item.get("syncedLyrics")
+            if synced:
+                return parse_lrc(synced)
     return []
 
 
@@ -2960,6 +2969,21 @@ def normalize_cues(
     return cues
 
 
+def karaoke_text(text: str, duration_cs: int) -> str:
+    """Слова проявляются по очереди (ASS \\kf) - как у YouTube."""
+    words = text.replace("\\N", " ").split()
+    if not words:
+        return text
+    weights = [max(1, len(word)) for word in words]
+    total = sum(weights)
+    parts = []
+    for index, (word, weight) in enumerate(zip(words, weights, strict=False)):
+        share = max(1, int(duration_cs * weight / total))
+        tail = " " if index < len(words) - 1 else ""
+        parts.append(f"{{\\kf{share}}}{word}{tail}")
+    return "".join(parts)
+
+
 def build_ass(
     cues: list[tuple[float, float, str]],
     width: int = 1920,
@@ -2987,16 +3011,20 @@ def build_ass(
         "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
         "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
         "MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: Default,Arial,{font_size},&H00FFFFFF,&H00FFFFFF,&H50000000,"
-        "&H90000000,0,0,0,0,100,100,0,0,3,10,0,2,80,80,40,1\n\n"
+        # без плашки: белый текст с тонкой обводкой; «непропетые» слова прозрачны
+        f"Style: Default,Arial,{font_size},&H00FFFFFF,&HFF000000,&H00000000,"
+        "&HFF000000,1,0,0,0,100,100,0,0,1,2,1,2,80,80,48,1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, "
         "Effect, Text\n"
     )
-    body = [
-        f"Dialogue: 0,{ts(start)},{ts(end)},Default,,0,0,0,,{text}"
-        for start, end, text in cues
-    ]
+    body = []
+    for start, end, text in cues:
+        duration_cs = max(1, int((end - start) * 100))
+        body.append(
+            f"Dialogue: 0,{ts(start)},{ts(end)},Default,,0,0,0,,"
+            f"{{\\fad(150,150)}}{karaoke_text(text, duration_cs)}"
+        )
     return header + "\n".join(body) + "\n"
 
 
@@ -7427,8 +7455,8 @@ class LyricsScreen(QWidget):
             self.list_lyrics.setParent(self)
             self.list_lyrics.setStyleSheet(
                 """
-                QListWidget { background: rgba(0,0,0,0.45); border-radius: 10px;
-                              color:#f4f4f7; font-size: 13px; padding: 8px; }
+                QListWidget { background: rgba(0,0,0,0.35); border-radius: 10px;
+                              color:#f4f4f7; font-size: 12px; padding: 8px; }
                 QListWidget::item { padding: 3px 6px; }
                 """
             )
@@ -7573,7 +7601,7 @@ class LyricsScreen(QWidget):
         )
         self.lbl_video_status.raise_()
         if self._lyrics_overlay and self.list_lyrics.isVisible():
-            height = max(90, min(int(video.height() * 0.32), 220))
+            height = max(80, min(int(video.height() * 0.26), 150))
             self.list_lyrics.setGeometry(
                 video.x() + margin,
                 max(
@@ -12724,7 +12752,7 @@ class MusicWidget(QMainWindow):
         if has_video:
             # ширина подгоняется вторым проходом по фактической высоте видео
             return 0, 360
-        return 520, 200
+        return 400, 260
 
     def _compact_target_height(self) -> int:
         return self._compact_target_size()[1]
@@ -12834,6 +12862,12 @@ class MusicWidget(QMainWindow):
             self.setMinimumWidth(300)
             # в мини-плеере оставляем только главное
             self._update_transport_buttons()
+            self.btn_theater.hide()
+            self.lbl_cover.hide()
+            self.lbl_now_album.hide()
+            self.lbl_title.setStyleSheet(
+                "color:#fff; font-size:13px; font-weight:700;"
+            )
             for _button in (self.btn_like, self.btn_dislike, self.btn_main_mute):
                 _button.hide()
             self._lyrics_screen.setMinimumHeight(120)
@@ -12853,6 +12887,12 @@ class MusicWidget(QMainWindow):
                 _panel_lay.setSpacing(10)
             self._lyrics_screen.lbl_video_status.show()
             self.setMinimumWidth(360)
+            self.btn_theater.show()
+            self.lbl_cover.show()
+            self.lbl_now_album.show()
+            self.lbl_title.setStyleSheet(
+                "color:#fff; font-size:16px; font-weight:700;"
+            )
             for _button in (self.btn_like, self.btn_dislike, self.btn_main_mute):
                 _button.show()
             self._update_transport_buttons()

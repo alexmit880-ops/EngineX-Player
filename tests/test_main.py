@@ -1478,8 +1478,21 @@ def test_build_ass():
     ass = main.build_ass([(1.0, 3.5, "Привет")], 1280, 720)
     assert ass.startswith("[Script Info]")
     assert "PlayResX: 1280" in ass and "PlayResY: 720" in ass
-    assert "Dialogue: 0,0:00:01.00,0:00:03.50,Default,,0,0,0,,Привет" in ass
+    assert (
+        "Dialogue: 0,0:00:01.00,0:00:03.50,Default,,0,0,0,,"
+        "{\\fad(150,150)}{\\kf250}Привет"
+    ) in ass
     assert "BorderStyle" in ass
+
+
+def test_karaoke_text():
+    """Слова проявляются по очереди, суммарное время = длительности реплики."""
+    text = main.karaoke_text("один два три", 600)
+    assert text.count("\\kf") == 3
+    assert "один" in text and "три" in text
+    total = sum(int(part.split("}")[0]) for part in text.split("{\\kf")[1:])
+    assert total <= 600
+    assert main.karaoke_text("", 100) == ""
 
 
 def test_lookup_lrclib(monkeypatch):
