@@ -9530,7 +9530,8 @@ class MusicWidget(QMainWindow):
                 18,
                 "#ff2d55" if _button is self.btn_liked else "#ffffff",
             )
-            style_round_button(_button, 34)
+            style_round_button(_button, 32)
+            _button.setFixedHeight(32)
         self.cmb_source = QComboBox()
         self.cmb_source.addItem("YouTube", "youtube")
         self.cmb_source.addItem("SoundCloud", "soundcloud")
@@ -10757,6 +10758,7 @@ class MusicWidget(QMainWindow):
             action = menu.addAction(f"{title}  ·  {byline}" if byline else title)
             thumb_url = str(pick.get("thumbnail") or "")
             if thumb_url:
+
                 def apply_icon(found, image, wanted=thumb_url, act=action) -> None:
                     if found != wanted or image is None:
                         return
@@ -10767,8 +10769,12 @@ class MusicWidget(QMainWindow):
                 loader = thumbnail_loader()
                 loader.loaded.connect(apply_icon, Qt.ConnectionType.QueuedConnection)
                 loader.request(thumb_url)
-            action.triggered.connect(lambda _=False, pid=str(pick["id"]): self._load_home_playlist(pid))
-        menu.exec(self.btn_home_picks.mapToGlobal(self.btn_home_picks.rect().bottomLeft()))
+            action.triggered.connect(
+                lambda _=False, pid=str(pick["id"]): self._load_home_playlist(pid)
+            )
+        menu.exec(
+            self.btn_home_picks.mapToGlobal(self.btn_home_picks.rect().bottomLeft())
+        )
 
     def _load_home_playlist(self, playlist_id: str) -> None:
         if (
