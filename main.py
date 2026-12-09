@@ -2965,6 +2965,7 @@ def normalize_cues(
         end = cleaned[index + 1][0] if index + 1 < len(cleaned) else start + 4.0
         if end <= start:
             end = start + 1.5
+        end = min(end, start + 6.0)  # долгая пауза - реплика кончается раньше
         cues.append((start, end, _wrap_ass(text)))
     return cues
 
@@ -2978,7 +2979,7 @@ def karaoke_text(text: str, duration_cs: int) -> str:
     total = sum(weights)
     parts = []
     for index, (word, weight) in enumerate(zip(words, weights, strict=False)):
-        share = max(1, int(duration_cs * weight / total))
+        share = max(1, min(150, int(duration_cs * weight / total)))
         tail = " " if index < len(words) - 1 else ""
         parts.append(f"{{\\kf{share}}}{word}{tail}")
     return "".join(parts)
@@ -3012,7 +3013,7 @@ def build_ass(
         "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
         "MarginL, MarginR, MarginV, Encoding\n"
         # без плашки: белый текст с тонкой обводкой; «непропетые» слова прозрачны
-        f"Style: Default,Arial,{font_size},&H00FFFFFF,&HFF000000,&H00000000,"
+        f"Style: Default,Arial,{font_size},&H00FFFFFF,&H66FFFFFF,&H00000000,"
         "&HFF000000,1,0,0,0,100,100,0,0,1,2,1,2,80,80,48,1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, "
@@ -12868,6 +12869,11 @@ class MusicWidget(QMainWindow):
             self.lbl_title.setStyleSheet(
                 "color:#fff; font-size:13px; font-weight:700;"
             )
+            self.lbl_now_title.setWordWrap(False)
+            self.lbl_now_title.setStyleSheet(
+                "color:#fff; font-weight:700; font-size:12px;"
+            )
+            self.lbl_now_artists.hide()
             for _button in (self.btn_like, self.btn_dislike, self.btn_main_mute):
                 _button.hide()
             self._lyrics_screen.setMinimumHeight(120)
@@ -12893,6 +12899,8 @@ class MusicWidget(QMainWindow):
             self.lbl_title.setStyleSheet(
                 "color:#fff; font-size:16px; font-weight:700;"
             )
+            self.lbl_now_title.setWordWrap(True)
+            self.lbl_now_artists.show()
             for _button in (self.btn_like, self.btn_dislike, self.btn_main_mute):
                 _button.show()
             self._update_transport_buttons()

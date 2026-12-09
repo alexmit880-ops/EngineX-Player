@@ -1480,7 +1480,7 @@ def test_build_ass():
     assert "PlayResX: 1280" in ass and "PlayResY: 720" in ass
     assert (
         "Dialogue: 0,0:00:01.00,0:00:03.50,Default,,0,0,0,,"
-        "{\\fad(150,150)}{\\kf250}Привет"
+        "{\\fad(150,150)}{\\kf150}Привет"  # слово не растягивается дольше 1,5 с
     ) in ass
     assert "BorderStyle" in ass
 
