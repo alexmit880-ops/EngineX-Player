@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import webbrowser
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 from io import BytesIO
 from pathlib import Path
@@ -258,6 +258,7 @@ class Song:
     stream_url: Optional[str] = None
     source: str = "youtube"  # youtube | soundcloud | local | radio
     source_url: Optional[str] = None
+    http_headers: list[str] = field(default_factory=list)  # IPTV: UA/Referer и др.
 
     def to_dict(self) -> dict:
         """Данные трека для истории (без одноразовой ссылки на поток)."""
@@ -273,6 +274,7 @@ class Song:
             "kind_hint": self.kind_hint,
             "source": self.source,
             "source_url": self.source_url,
+            "http_headers": list(self.http_headers),
         }
 
     @classmethod
@@ -289,6 +291,9 @@ class Song:
             kind_hint=str(data.get("kind_hint", "")),
             source=str(data.get("source", "youtube") or "youtube"),
             source_url=data.get("source_url"),
+            http_headers=[
+                str(header) for header in (data.get("http_headers") or []) if header
+            ],
         )
 
     @property
@@ -3980,14 +3985,39 @@ def parse_m3u(text: str) -> list[dict]:
         if line.startswith("#EXTINF"):
             attrs = dict(re.findall(r'([\w-]+)="([^"]*)"', line))
             name = line.rsplit(",", 1)[-1].strip() if "," in line else ""
+            headers = pending.get("headers")  # EXTVLCOPT может стоять и до EXTINF
             pending = {
                 "name": name or attrs.get("tvg-name") or "Канал",
                 "group": attrs.get("group-title") or "",
                 "logo": attrs.get("tvg-logo") or "",
             }
+            if headers:
+                pending["headers"] = headers
             continue
         if line.startswith("#EXTGRP:"):
             pending["group"] = line.split(":", 1)[1].strip()
+            continue
+        if line.startswith("#EXTVLCOPT:"):
+            option = line.split(":", 1)[1].strip()
+            key, _, value = option.partition("=")
+            key = key.strip().lower()
+            value = value.strip()
+            if value and key == "http-user-agent":
+                pending.setdefault("headers", []).append(f"User-Agent: {value}")
+            elif value and key in ("http-referrer", "http-referer"):
+                pending.setdefault("headers", []).append(f"Referer: {value}")
+            elif value and key == "http-header":
+                pending.setdefault("headers", []).append(value)
+            continue
+        if line.startswith("#EXTHTTP:"):
+            try:
+                extra = json.loads(line.split(":", 1)[1].strip())
+            except ValueError:
+                extra = {}
+            if isinstance(extra, dict):
+                for key, value in extra.items():
+                    if key and value:
+                        pending.setdefault("headers", []).append(f"{key}: {value}")
             continue
         if line.startswith("#"):
             continue
@@ -6052,6 +6082,7 @@ class MpvEngine(QObject):
     metadata_changed = pyqtSignal(str)  # icy-title интернет-радио
     surround_unavailable = pyqtSignal(int)  # устройство не дало 6 каналов
     playlist_pos_changed = pyqtSignal(int)  # какой файл плейлиста играет
+    buffering_changed = pyqtSignal(bool)  # mpv ждёт данных (paused-for-cache)
 
     _PIPE_COUNTER = 0
 
@@ -6069,6 +6100,10 @@ class MpvEngine(QObject):
         self._video_h = 0
         self._requested_channels = ""
         self._pending_audio = ""
+        self._default_user_agent = ""
+        self._default_referrer = ""
+        self._custom_ua = False
+        self._custom_referrer = False
         self._paused = False
         self._muted = False
         self._volume = 80
@@ -6082,11 +6117,16 @@ class MpvEngine(QObject):
         self._connect_timer = QTimer(self)
         self._connect_timer.setSingleShot(True)
         self._connect_timer.timeout.connect(self._try_connect)
+        self._process_watch = QTimer(self)
+        self._process_watch.setInterval(2000)
+        self._process_watch.timeout.connect(self._check_process)
 
     # ----- жизненный цикл -----
     def start(self) -> bool:
         if self._process is not None:
-            return True
+            if self._process.poll() is None:
+                return True
+            self._process = None  # процесс умер - запускаем заново
         exe = _find_mpv()
         if not exe:
             log_video("mpv not found")
@@ -6109,6 +6149,7 @@ class MpvEngine(QObject):
             return False
         log_video(f"mpv started pid={self._process.pid} pipe={self._pipe}")
         self._retries = 0
+        self._process_watch.start()
         self._try_connect()
         return True
 
@@ -6136,18 +6177,40 @@ class MpvEngine(QObject):
         for command in queued:
             self._send(command)
         self._poll.start()
+        # запоминаем значения по умолчанию, чтобы вернуть их после IPTV-заголовков
+        self._send(["get_property", "user-agent"], request_id=20)
+        self._send(["get_property", "referrer"], request_id=21)
 
     def _on_socket_error(self, _error) -> None:
         if self._process is not None and not self._poll.isActive():
             return  # ещё стартуем, ретраи продолжаются
         log_video("mpv IPC socket error")
 
+    def _check_process(self) -> None:
+        """Сторожок: mpv мог упасть - сообщаем наверх, чтобы канал перезапустился."""
+        process = self._process
+        if process is None:
+            self._process_watch.stop()
+            return
+        code = process.poll()
+        if code is None:
+            return
+        log_video(f"mpv process exited code={code}")
+        self._process_watch.stop()
+        self._poll.stop()
+        self._process = None
+        if self._socket is not None:
+            self._socket.deleteLater()
+            self._socket = None
+        self.failed.emit(f"mpv завершился (код {code})")
+
     def is_running(self) -> bool:
-        return self._process is not None
+        return self._process is not None and self._process.poll() is None
 
     def stop(self) -> None:
         self._poll.stop()
         self._connect_timer.stop()
+        self._process_watch.stop()
         if self._socket is not None:
             self._send(["quit"])
             self._socket.flush()
@@ -6216,17 +6279,49 @@ class MpvEngine(QObject):
         headers: Optional[list] = None,
         append: bool = False,
     ) -> None:
-        if headers:
-            self._send(["set_property", "http-header-fields", list(headers)])
+        header_list = [str(header) for header in (headers or [])]
+        has_ua = any(h.lower().startswith("user-agent:") for h in header_list)
+        has_ref = any(
+            h.lower().startswith(("referer:", "referrer:")) for h in header_list
+        )
+        if not append:
+            if not has_ua and self._custom_ua:
+                # вернуть UA по умолчанию: заголовки не переезжают на другой канал
+                self._send(["set_property", "user-agent", self._default_user_agent])
+                self._custom_ua = False
+            if not has_ref and self._custom_referrer:
+                self._send(["set_property", "referrer", self._default_referrer])
+                self._custom_referrer = False
+        if header_list:
+            extra = []
+            for header in header_list:
+                name, _, value = header.partition(":")
+                name = name.strip().lower()
+                value = value.strip()
+                if name == "user-agent" and value:
+                    self._send(["set_property", "user-agent", value])
+                    self._custom_ua = True
+                elif name in ("referer", "referrer") and value:
+                    self._send(["set_property", "referrer", value])
+                    self._custom_referrer = True
+                else:
+                    extra.append(header)
+            if extra or not append:
+                self._send(["set_property", "http-header-fields", extra])
+        elif not append:
+            self._send(["set_property", "http-header-fields", []])
         if not append:
             # новый файл: каналы ещё неизвестны, апмикс решаем заново
             self._source_channels = 0
+            self._paused = False
         # следим за метаданными потока (название трека в радио)
         self._send(["observe_property", 9, "metadata"])
         # источник истины о текущем треке - плейлист mpv
         self._send(["observe_property", 14, "playlist-pos"])
         # каналы меняются и после добавления аудио - слушаем событие
         self._send(["observe_property", 15, "audio-params"])
+        # буферизация видна пользователю и не считается «зависанием»
+        self._send(["observe_property", 16, "paused-for-cache"])
         self._pending_audio = audio_source or ""
         command = ["loadfile", source, "append" if append else "replace"]
         self._send(command)
@@ -6341,6 +6436,10 @@ class MpvEngine(QObject):
             )
         elif request == 12:
             log_video(f"mpv hwdec-current={payload.get('data')}")
+        elif request == 20:
+            self._default_user_agent = str(payload.get("data") or "")
+        elif request == 21:
+            self._default_referrer = str(payload.get("data") or "")
         elif request == 11 and isinstance(payload.get("data"), dict):
             params = payload["data"]
             count = int(params.get("channel-count") or 0)
@@ -6409,6 +6508,8 @@ class MpvEngine(QObject):
             elif reason == "error":
                 self._ended = True
                 self.failed.emit("mpv: ошибка воспроизведения")
+        elif event == "property-change" and payload.get("name") == "paused-for-cache":
+            self.buffering_changed.emit(bool(payload.get("data")))
         elif event == "property-change" and payload.get("name") == "audio-params":
             data = payload.get("data") or {}
             channels = int((data or {}).get("channel-count") or 0)
@@ -6475,6 +6576,12 @@ class LyricsScreen(QWidget):
         self._lyrics_normal_qss = ""
         self._mpv_subtitles = False
         self._pending_seek_ms = 0
+        self._buffering = False
+        self._last_progress_ms = -1
+        self._last_progress_at = time.monotonic()
+        self._stall_timer = QTimer(self)
+        self._stall_timer.setInterval(2000)
+        self._stall_timer.timeout.connect(self._check_stream_stall)
         self._player = None
         self._audio_out = None
         self._mpv: Optional[MpvEngine] = None
@@ -7176,6 +7283,7 @@ class LyricsScreen(QWidget):
         self._mpv.failed.connect(self._on_mpv_failed)
         self._mpv.audio_params_changed.connect(self._on_audio_params)
         self._mpv.surround_unavailable.connect(self._on_surround_unavailable)
+        self._mpv.buffering_changed.connect(self._on_buffering)
 
     def play_stream(
         self,
@@ -7233,6 +7341,19 @@ class LyricsScreen(QWidget):
             )
             self._mpv.set_property("cache-secs", 15)
             self._mpv.set_property("demuxer-readahead-secs", 10)
+            self._mpv.set_property("network-timeout", 15)
+            # не копим часы просмотра в памяти
+            self._mpv.set_property("demuxer-max-back-bytes", "32MiB")
+            if live:
+                # живой поток: часы вещателя важнее частоты монитора
+                self._mpv.set_property("video-sync", "audio")
+                self._mpv.set_property("interpolation", "no")
+                self._mpv.set_property("cache-pause", True)
+                self._mpv.set_property("cache-pause-wait", 2)
+                self._mpv.set_property("demuxer-readahead-secs", 20)
+            else:
+                self._mpv.set_property("video-sync", "display-resample")
+                self._mpv.set_property("interpolation", "yes")
         self._apply_mpv_audio()
         self._mpv.set_property("pause", False)
         self._mpv.set_property("video-crop", "")  # новая загрузка - без старой обрезки
@@ -7240,6 +7361,12 @@ class LyricsScreen(QWidget):
         if self._speed != 1.0:
             self._mpv.set_speed(self._speed)
         self._mpv.load(path, audio_source, headers)
+        self._last_progress_ms = -1
+        self._last_progress_at = time.monotonic()
+        if self._stream_source:
+            self._stall_timer.start()
+        else:
+            self._stall_timer.stop()
         self.video.show()
         self.video.raise_()
         if hasattr(self.video, "mpv_target"):
@@ -7401,6 +7528,8 @@ class LyricsScreen(QWidget):
 
     def stop_video(self) -> None:
         self._video_stopping = True  # поздний file-loaded не должен «оживить» видео
+        self._stall_timer.stop()
+        self._buffering = False
         if self._mpv is not None:
             # процесс mpv не убиваем: иначе следующее видео стартует
             # заново и может остаться без звука (гонка за аудио-устройство)
@@ -7490,6 +7619,9 @@ class LyricsScreen(QWidget):
         return int(self._player.position()) if self._player is not None else 0
 
     def _on_video_position(self, ms: int) -> None:
+        if ms != self._last_progress_ms:
+            self._last_progress_ms = ms
+            self._last_progress_at = time.monotonic()
         if self._video_active and self.lbl_video_status.text().startswith("Загружаю"):
             # видео уже играет - надпись загрузки больше не нужна
             self.set_video_status("")
@@ -7499,6 +7631,46 @@ class LyricsScreen(QWidget):
             self.slider_pos.blockSignals(False)
         self.lbl_time.setText(format_ms(ms))
         self.lbl_time_total.setText(format_ms(self.slider_pos.maximum()))
+
+    def _on_buffering(self, buffering: bool) -> None:
+        """mpv ждёт данных: показываем это как буферизацию, а не зависание."""
+        self._buffering = bool(buffering)
+        if not self._video_active:
+            return
+        if buffering:
+            self.set_video_status("Буферизация…")
+        elif self.lbl_video_status.text() == "Буферизация…":
+            self.set_video_status("")
+
+    def _check_stream_stall(self) -> None:
+        """Сторожок: позиция не растёт - считаем поток зависшим и переподключаем."""
+        if (
+            not self._stream_source
+            or self._mpv is None
+            or self._mpv.paused
+            or not (self._video_active or self._video_loading)
+        ):
+            self._last_progress_at = time.monotonic()
+            return
+        stalled = time.monotonic() - self._last_progress_at
+        limit = 25.0 if self._video_loading else (20.0 if self._buffering else 12.0)
+        if stalled < limit:
+            return
+        position = max(0, self._mpv.position_ms())
+        log_video(
+            f"stream stalled {stalled:.1f}s at {position} ms "
+            f"buffering={self._buffering}"
+        )
+        self._last_progress_at = time.monotonic()
+        if self._stream_retries >= 5:
+            self.set_video_status("Канал не отвечает")
+            self.video_finished.emit()
+            return
+        self._stream_retries += 1
+        self.set_video_status(
+            f"Поток завис — переподключаю ({self._stream_retries}/5)…"
+        )
+        self.stream_retry.emit(position)
 
     def _on_video_duration(self, ms: int) -> None:
         self.slider_pos.setRange(0, int(ms))
@@ -8548,7 +8720,7 @@ class InfoDialog(QDialog):
 class IptvDialog(QDialog):
     """IPTV: M3U-плейлист из файла или ссылки, фильтр и запуск канала."""
 
-    channel_selected = pyqtSignal(str, str)  # (название, url)
+    channel_selected = pyqtSignal(str, str, list)  # (название, url, http-заголовки)
 
     def __init__(self, settings, parent=None) -> None:
         super().__init__(parent)
@@ -8738,6 +8910,9 @@ class IptvDialog(QDialog):
                 break
             item = QListWidgetItem(name + (f"  ·  {group}" if group else ""))
             item.setData(Qt.ItemDataRole.UserRole, channel.get("url"))
+            item.setData(
+                Qt.ItemDataRole.UserRole + 1, list(channel.get("headers") or [])
+            )
             self.list.addItem(item)
             shown += 1
         total = len(self._channels)
@@ -8755,7 +8930,10 @@ class IptvDialog(QDialog):
         url = str(item.data(Qt.ItemDataRole.UserRole) or "")
         if not url:
             return
-        self.channel_selected.emit(item.text().split("  ·  ")[0], url)
+        headers = item.data(Qt.ItemDataRole.UserRole + 1) or []
+        self.channel_selected.emit(
+            item.text().split("  ·  ")[0], url, [str(h) for h in headers]
+        )
         self.accept()
 
 
@@ -10588,6 +10766,7 @@ class MusicWidget(QMainWindow):
                 artists=str(ch.get("group") or "IPTV"),
                 source="radio",
                 source_url=str(ch.get("url")),
+                http_headers=list(ch.get("headers") or []),
             )
             for ch in channels
             if ch.get("url")
@@ -10601,17 +10780,23 @@ class MusicWidget(QMainWindow):
             0,
         )
 
-    def _play_iptv_channel(self, name: str, url: str) -> None:
+    def _play_iptv_channel(
+        self, name: str, url: str, headers: Optional[list] = None
+    ) -> None:
         """Запускает IPTV-канал в видео-панели (HLS и др. играет mpv)."""
         self._iptv_current_url = url
+        if self._lyrics_screen is not None:
+            self._lyrics_screen._stream_retries = 0  # новый канал - новый счётчик
+        header_list = [str(header) for header in (headers or [])]
         song = Song(
             video_id=f"tv:{url}",
             title=name,
             artists="IPTV",
             source="radio",
             source_url=url,
+            http_headers=header_list,
         )
-        self._play_url_media(song, url, None, [])
+        self._play_url_media(song, url, None, header_list)
 
     def _open_service(self, url: str) -> None:
         """Открывает сайт сервиса: оттуда копируется ссылка на трек."""
@@ -10690,7 +10875,7 @@ class MusicWidget(QMainWindow):
             return False
         self._iptv_index = (self._iptv_index + delta) % len(self._iptv_queue)
         song = self._iptv_queue[self._iptv_index]
-        self._play_iptv_channel(song.title, song.source_url or "")
+        self._play_iptv_channel(song.title, song.source_url or "", song.http_headers)
         return True
 
     def _station_step(self, delta: int) -> bool:
@@ -11065,7 +11250,7 @@ class MusicWidget(QMainWindow):
                     ),
                     0,
                 )
-            self._play_iptv_channel(song.title, song.source_url)
+            self._play_iptv_channel(song.title, song.source_url, song.http_headers)
             return
         self._clear_prefetch()
         if not _from_radio and self._radio_enabled:
@@ -12242,8 +12427,11 @@ class MusicWidget(QMainWindow):
             return
         self._resume_position_ms = max(0, int(position_ms))
         if self.current_song.source == "radio" and self.current_song.source_url:
-            # IPTV/радио: тот же прямой URL, без yt-dlp, с паузой на восстановление
-            QTimer.singleShot(1500, self._reconnect_direct_stream)
+            # IPTV/радио: тот же прямой URL, без yt-dlp, с растущей паузой
+            retries = max(1, getattr(self._lyrics_screen, "_stream_retries", 1))
+            delay = min(8000, 1500 * 2 ** (retries - 1))
+            self.lbl_status.setText(f"Переподключаю канал ({retries}/5)…")
+            QTimer.singleShot(delay, self._reconnect_direct_stream)
             return
         if not has_network():
             self.lbl_status.setText("Нет сети — жду восстановления…")
@@ -12268,7 +12456,12 @@ class MusicWidget(QMainWindow):
             or self._lyrics_screen is None
         ):
             return
-        self._lyrics_screen.play_stream(self.current_song.source_url, "", [], live=True)
+        self._lyrics_screen.play_stream(
+            self.current_song.source_url,
+            "",
+            list(self.current_song.http_headers),
+            live=True,
+        )
 
     def _on_stream_resolved(self, result) -> None:
         video_id, video_url, audio_url, headers, error, captions = result

@@ -1814,6 +1814,56 @@ def test_parse_m3u():
     assert main.parse_m3u("#EXTM3U\n# только комментарии\n") == []
 
 
+def test_parse_m3u_http_headers():
+    """EXTVLCOPT/EXTHTTP: User-Agent, Referer и произвольные заголовки."""
+    text = (
+        "#EXTM3U\n"
+        "#EXTINF:-1,Канал 1\n"
+        "#EXTVLCOPT:http-user-agent=MyPlayer/1.0\n"
+        "#EXTVLCOPT:http-referrer=http://site/\n"
+        "http://example.com/1\n"
+        "#EXTINF:-1,Канал 2\n"
+        '#EXTHTTP:{"Cookie": "a=b"}\n'
+        "http://example.com/2\n"
+        "#EXTVLCOPT:http-user-agent=Early/1.0\n"
+        "#EXTINF:-1,Канал 3\n"
+        "http://example.com/3\n"
+    )
+    channels = main.parse_m3u(text)
+    assert channels[0]["headers"] == [
+        "User-Agent: MyPlayer/1.0",
+        "Referer: http://site/",
+    ]
+    assert channels[1]["headers"] == ["Cookie: a=b"]
+    assert channels[2]["headers"] == ["User-Agent: Early/1.0"]
+    assert "headers" not in main.parse_m3u("#EXTM3U\nhttp://bare\n")[0]
+
+
+def test_song_http_headers_roundtrip():
+    """HTTP-заголовки IPTV переживают сохранение в историю."""
+    song = Song("tv:http://x", "Канал", http_headers=["User-Agent: A"])
+    restored = Song.from_dict(song.to_dict())
+    assert restored.http_headers == ["User-Agent: A"]
+
+
+def test_mpv_process_watchdog(qapp):
+    """Сторожок замечает смерть mpv и сообщает наверх."""
+    from PyQt6.QtWidgets import QWidget
+
+    engine = main.MpvEngine(QWidget())
+    events = []
+    engine.failed.connect(events.append)
+
+    class DeadProcess:
+        def poll(self):
+            return 1
+
+    engine._process = DeadProcess()
+    engine._check_process()
+    assert engine._process is None
+    assert events and "код 1" in events[0]
+
+
 def test_archive_best_audio():
     """Из файлов Internet Archive выбирается самый крупный аудиофайл."""
     files = [
