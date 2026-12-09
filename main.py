@@ -6601,8 +6601,8 @@ class LyricsScreen(QWidget):
             self.lbl_empty.setText(message or "")
             self.lbl_empty.hide()
         self.list_lyrics.scrollToTop()
-        if not self._text_enabled or self._video_active:
-            # во время видео - только субтитр одной строкой
+        if not self._text_enabled or (self._video_active and self._timed):
+            # во время видео с синхронизированным текстом - только субтитр
             self.list_lyrics.hide()
             self.lbl_empty.hide()
         self._sync_presence()
@@ -6762,9 +6762,16 @@ class LyricsScreen(QWidget):
             self.lbl_empty.hide()
             return
         if self._video_active:
-            # во время видео - только субтитр одной строкой
-            self.list_lyrics.hide()
-            self.lbl_empty.hide()
+            if self._timed:
+                # синхронизированный текст - одной строкой поверх видео
+                self.list_lyrics.hide()
+                self.lbl_empty.hide()
+            else:
+                # обычный текст показываем компактным списком
+                self.list_lyrics.show()
+                total = self.split_video.height()
+                if total > 220:
+                    self.split_video.setSizes([total - 140, 140])
             return
         self.list_lyrics.show()
         if self._timed or self.list_lyrics.count():
