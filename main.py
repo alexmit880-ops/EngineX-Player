@@ -9371,10 +9371,8 @@ class MusicWidget(QMainWindow):
         self._stream_worker: Optional[StreamResolveWorker] = None
         self._url_worker: Optional[UrlResolveWorker] = None
         self._rutube_video_worker: Optional[UrlResolveWorker] = None
-        self._archive_worker: Optional[ArchiveSearchWorker] = None
         self._archive_search_worker: Optional[ArchiveSearchWorker] = None
         self._archive_play_worker: Optional[ArchiveItemWorker] = None
-        self._archive_item_worker: Optional[ArchiveItemWorker] = None
         self._resume_position_ms = 0
         # локальные папки: следующие/предыдущие идут только из выбранной папки
         self._iptv_queue: list[Song] = []
@@ -9994,14 +9992,14 @@ class MusicWidget(QMainWindow):
             button = QToolButton()
             button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
             button.setText(text)
-            button.setFixedHeight(58)
+            button.setFixedHeight(46)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
-            set_button_icon(button, kind, 16, color)
+            set_button_icon(button, kind, 14, color)
             button.setStyleSheet(
                 "QToolButton { background: rgba(255,255,255,0.05);"
                 " color:#f4f4f7; border:1px solid rgba(255,255,255,0.08);"
-                " border-radius:12px; font-weight:600; font-size:10px;"
-                " padding: 4px; }"
+                " border-radius:10px; font-weight:600; font-size:9px;"
+                " padding: 2px; }"
                 "QToolButton:hover { background: rgba(244,63,94,0.14);"
                 " border-color: #f43f5e; }"
             )
@@ -10050,7 +10048,7 @@ class MusicWidget(QMainWindow):
         lib_lay.addWidget(self.lbl_lib_title)
         self.lib_list = SongListWidget()
         self.lib_list.song_clicked.connect(self._play_song)
-        self.lib_list.setMaximumHeight(240)
+        self.lib_list.setMaximumHeight(480)
         lib_lay.addWidget(self.lib_list)
 
         # радио и сервисы: крупные плитки, удобно нажимать
@@ -10097,38 +10095,6 @@ class MusicWidget(QMainWindow):
         quick_grid.setRowStretch(quick_row + (len(SERVICES) + 1) // 2, 1)
         self.quick_scroll.setWidget(quick_inner)
         lib_lay.addWidget(self.quick_scroll)
-        list_style = """
-            QListWidget { background:rgba(255,255,255,0.04); border:none;
-                          border-radius:10px; color:#ddd; font-size:13px; }
-            QListWidget::item { padding:7px 10px; }
-            QListWidget::item:hover { background:rgba(255,255,255,0.10); }
-        """
-
-        # встроенный поиск Internet Archive
-        archive_row = QHBoxLayout()
-        self.ed_archive = QLineEdit()
-        self.ed_archive.setPlaceholderText("Поиск на Internet Archive…")
-        self.ed_archive.setFixedHeight(32)
-        self.ed_archive.returnPressed.connect(self._search_archive)
-        self.ed_archive.textChanged.connect(self._on_archive_query_changed)
-        self.btn_archive = QPushButton("Искать")
-        self.btn_archive.setFixedHeight(32)
-        self.btn_archive.setFixedWidth(90)
-        self.btn_archive.clicked.connect(self._search_archive)
-        archive_row.addWidget(self.ed_archive, 1)
-        archive_row.addWidget(self.btn_archive)
-        lib_lay.addLayout(archive_row)
-        self.archive_list = NoChainList()
-        self.archive_list.setMaximumHeight(110)
-        self.archive_list.setStyleSheet(list_style)
-        self.archive_list.itemClicked.connect(self._on_archive_item)
-        lib_lay.addWidget(self.archive_list)
-        self.lbl_archive_hint = QLabel("Введите запрос, например: jazz 1950")
-        self.lbl_archive_hint.setStyleSheet(
-            "color:#70707d; font-size:11px; padding: 2px 4px;"
-        )
-        lib_lay.addWidget(self.lbl_archive_hint)
-        self.archive_list.hide()
         self.library_scroll = QScrollArea()
         self.library_scroll.setWidgetResizable(True)
         self.library_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -11130,78 +11096,6 @@ class MusicWidget(QMainWindow):
             source_url=url,
         )
         self._play_song(song)
-
-    def _on_archive_query_changed(self, text: str) -> None:
-        """Подсказка исчезает сразу при вводе запроса."""
-        if text.strip():
-            self.lbl_archive_hint.hide()
-        elif self.archive_list.count() == 0:
-            self.lbl_archive_hint.setText("Введите запрос, например: jazz 1950")
-            self.lbl_archive_hint.show()
-
-    def _search_archive(self) -> None:
-        query = self.ed_archive.text().strip()
-        if not query:
-            return
-        self.lbl_status.setText("Ищу на Internet Archive…")
-        self._archive_worker = ArchiveSearchWorker(query)
-        self._archive_worker.finished.connect(self._on_archive_results)
-        self._track_worker(self._archive_worker)
-        self._archive_worker.start()
-
-    def _on_archive_results(self, result) -> None:
-        query, payload = result
-        self.archive_list.clear()
-        if isinstance(payload, Exception):
-            self.archive_list.hide()
-            self.lbl_archive_hint.setText(f"Ошибка: {payload}")
-            self.lbl_archive_hint.show()
-            self.lbl_status.setText(f"Internet Archive: {payload}")
-            return
-        if not payload:
-            self.archive_list.hide()
-            self.lbl_archive_hint.setText(f"Ничего не найдено по «{query}»")
-            self.lbl_archive_hint.show()
-            self.lbl_status.setText(f"Internet Archive: ничего не найдено по «{query}»")
-            return
-        self.lbl_archive_hint.hide()
-        self.archive_list.show()
-        self.lbl_status.setText(f"Internet Archive: {len(payload)} результатов")
-        for entry in payload:
-            text = entry["title"]
-            if entry["creator"]:
-                text += f"  ·  {entry['creator']}"
-            item = QListWidgetItem(text)
-            item.setData(Qt.ItemDataRole.UserRole, entry)
-            self.archive_list.addItem(item)
-
-    def _on_archive_item(self, item) -> None:
-        entry = item.data(Qt.ItemDataRole.UserRole) or {}
-        identifier = str(entry.get("identifier") or "")
-        if not identifier:
-            return
-        self.lbl_status.setText(f"Открываю {identifier}…")
-        self._archive_item_worker = ArchiveItemWorker(
-            identifier, str(entry.get("title") or identifier)
-        )
-        self._archive_item_worker.finished.connect(self._on_archive_item_ready)
-        self._track_worker(self._archive_item_worker)
-        self._archive_item_worker.start()
-
-    def _on_archive_item_ready(self, result) -> None:
-        identifier, title, url, error = result
-        if error or not url:
-            self.lbl_status.setText(f"Internet Archive: {error or 'нет аудио'}")
-            return
-        song = Song(
-            video_id=f"url:{url}",
-            title=title,
-            artists="Internet Archive",
-            source="url",
-            source_url=url,
-            thumbnail=archive_cover_url(identifier) or None,
-        )
-        self._play_url_media(song, None, url, [])
 
     def _show_library(self, category: str) -> None:
         if category == "rutube_wave":
