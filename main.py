@@ -6140,6 +6140,8 @@ class LyricsScreen(QWidget):
         self._stream_retries = 0
         self._last_crop = None
         self._crop_active = False
+        self._lyrics_overlay = False
+        self._lyrics_normal_qss = ""
         self._pending_seek_ms = 0
         self._player = None
         self._audio_out = None
@@ -6760,6 +6762,7 @@ class LyricsScreen(QWidget):
             self.lbl_subtitle.hide()
             self.list_lyrics.hide()
             self.lbl_empty.hide()
+            self._set_lyrics_overlay(False)
             return
         if self._video_active:
             if self._timed:
@@ -6945,6 +6948,10 @@ class LyricsScreen(QWidget):
         self.lbl_cover.hide()
         self.set_video_status("")
         self._fit_video_pane()
+        if not self._timed and self._text_enabled:
+            self._set_lyrics_overlay(True)
+        else:
+            self._set_lyrics_overlay(False)
         self._sync_presence()
         update_size = getattr(self.window(), "_update_compact_size", None)
         if update_size is not None:
@@ -7051,6 +7058,7 @@ class LyricsScreen(QWidget):
         if not self._embedded:
             self.lbl_cover.show()
         self.set_video_status("")
+        self._set_lyrics_overlay(False)
         self._fit_video_pane()
         self._sync_presence()
         if getattr(self.window(), "_compact", False):
@@ -7243,6 +7251,30 @@ class LyricsScreen(QWidget):
             # контент поднимается вверх, серой зоны не остаётся
             main_split.setSizes([0, total])
 
+    def _set_lyrics_overlay(self, on: bool) -> None:
+        """Во время видео текст плавает поверх картинки с прозрачной подложкой."""
+        if on == self._lyrics_overlay:
+            return
+        self._lyrics_overlay = on
+        if on:
+            if not self._lyrics_normal_qss:
+                self._lyrics_normal_qss = self.list_lyrics.styleSheet()
+            self.list_lyrics.setParent(self)
+            self.list_lyrics.setStyleSheet(
+                """
+                QListWidget { background: rgba(0,0,0,0.45); border-radius: 10px;
+                              color:#f4f4f7; font-size: 13px; padding: 8px; }
+                QListWidget::item { padding: 3px 6px; }
+                """
+            )
+            self.list_lyrics.show()
+        else:
+            self.list_lyrics.setParent(self.split_video)
+            self.split_video.addWidget(self.list_lyrics)
+            if self._lyrics_normal_qss:
+                self.list_lyrics.setStyleSheet(self._lyrics_normal_qss)
+        self._layout_video_overlays()
+
     def _fit_video_pane(self) -> None:
         """Видео занимает всю панель; без видео - текст или обложка."""
         if self._video_active:
@@ -7354,6 +7386,16 @@ class LyricsScreen(QWidget):
             16,
         )
         self.lbl_video_status.raise_()
+        if self._lyrics_overlay and self.list_lyrics.isVisible():
+            height = max(90, min(int(video.height() * 0.32), 220))
+            self.list_lyrics.setGeometry(
+                video.x() + margin,
+                max(video.y() + margin,
+                    video.y() + video.height() - controls_h - margin - height - 8),
+                max(120, video.width() - 2 * margin),
+                height,
+            )
+            self.list_lyrics.raise_()
         if self.lbl_subtitle.isVisible():
             hint = self.lbl_subtitle.sizeHint()
             height = max(30, min(72, hint.height()))
