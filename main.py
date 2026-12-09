@@ -10012,35 +10012,7 @@ class MusicWidget(QMainWindow):
             tiles.addWidget(button, 0, index)
         lib_lay.addLayout(tiles)
 
-        # «Недавно играли»: карусель с крупными обложками
-        recent_head = QLabel("Недавно играли")
-        recent_head.setStyleSheet(
-            "color:#cfcfd8; font-size:12px; font-weight:600; letter-spacing:1px;"
-        )
-        recent_head.setContentsMargins(0, 0, 0, 10)
-        lib_lay.addWidget(recent_head)
-        self.recent_scroll = QScrollArea()
-        self.recent_scroll.setWidgetResizable(True)
-        self.recent_scroll.setFixedHeight(180)
-        self.recent_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.recent_scroll.setVerticalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        self.recent_scroll.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAsNeeded
-        )
-        self.recent_scroll.setStyleSheet(
-            "QScrollArea { background: transparent; border: none; }"
-        )
-        recent_inner = QWidget()
-        recent_inner.setStyleSheet("background: transparent;")
-        self.recent_row = QHBoxLayout(recent_inner)
-        self.recent_row.setContentsMargins(0, 0, 6, 0)
-        self.recent_row.setSpacing(8)
-        self.recent_scroll.setWidget(recent_inner)
-        lib_lay.addWidget(self.recent_scroll)
-
-        lib_lay.addSpacing(16)
+        lib_lay.addSpacing(8)
         self.lbl_lib_title = QLabel("")
         self.lbl_lib_title.setStyleSheet(
             "color:#cfcfd8; font-size:12px; font-weight:600; letter-spacing:1px;"
@@ -10048,8 +10020,8 @@ class MusicWidget(QMainWindow):
         lib_lay.addWidget(self.lbl_lib_title)
         self.lib_list = SongListWidget()
         self.lib_list.song_clicked.connect(self._play_song)
-        self.lib_list.setMaximumHeight(480)
-        lib_lay.addWidget(self.lib_list)
+        self.lib_list.setMinimumHeight(320)
+        lib_lay.addWidget(self.lib_list, 1)
 
         # радио и сервисы: крупные плитки, удобно нажимать
         section_style = (
@@ -10057,7 +10029,7 @@ class MusicWidget(QMainWindow):
         )
         self.quick_scroll = QScrollArea()
         self.quick_scroll.setWidgetResizable(True)
-        self.quick_scroll.setFixedHeight(220)
+        self.quick_scroll.setFixedHeight(150)
         self.quick_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.quick_scroll.setStyleSheet(
             "QScrollArea { background: transparent; border: none; }"
@@ -10764,7 +10736,6 @@ class MusicWidget(QMainWindow):
         if library:
             self._show_library(self._library_category)
         elif home:
-            self._refresh_recent_carousel()
             if not self._home_loaded:
                 self._load_home_feed()
         else:
@@ -10805,84 +10776,6 @@ class MusicWidget(QMainWindow):
         line.setFixedHeight(1)
         line.setStyleSheet("background: rgba(255,255,255,0.08); border: none;")
         return line
-
-    def _refresh_recent_carousel(self) -> None:
-        """Пересобирает карусель «Недавно играли»."""
-        if not hasattr(self, "recent_row"):
-            return
-        while self.recent_row.count():
-            entry = self.recent_row.takeAt(0)
-            widget = entry.widget()
-            if widget is not None:
-                widget.deleteLater()
-        songs = self._play_history[:12]
-        if not songs:
-            hint = QLabel("Здесь появятся недавно игравшие треки")
-            hint.setStyleSheet("color:#70707d; font-size:12px;")
-            self.recent_row.addWidget(hint)
-            return
-        for song in songs:
-            self.recent_row.addWidget(self._make_track_card(song))
-        self.recent_row.addStretch(1)
-
-    def _make_track_card(self, song: Song) -> QWidget:
-        """Карточка карусели: крупная обложка + название и исполнитель."""
-        card = QFrame()
-        card.setFixedSize(124, 162)
-        card.setCursor(Qt.CursorShape.PointingHandCursor)
-        lay = QVBoxLayout(card)
-        lay.setContentsMargins(2, 2, 2, 2)
-        lay.setSpacing(3)
-        import colorsys
-
-        cover = QLabel()
-        cover.setFixedSize(120, 120)
-        cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        hue = (sum(ord(c) for c in song.title) * 37) % 360
-        c1 = colorsys.hls_to_rgb(hue / 360.0, 0.32, 0.5)
-        c2 = colorsys.hls_to_rgb(((hue + 40) % 360) / 360.0, 0.20, 0.55)
-        cover.setStyleSheet(
-            "border-radius:10px; color:#fff; font-size:30px; font-weight:700;"
-            "background: qlineargradient(x1:0,y1:0,x2:1,y2:1,"
-            f"stop:0 rgb({int(c1[0] * 255)},{int(c1[1] * 255)},{int(c1[2] * 255)}),"
-            f"stop:1 rgb({int(c2[0] * 255)},{int(c2[1] * 255)},{int(c2[2] * 255)}));"
-        )
-        cover.setText(cover_letter(song.title))
-        lay.addWidget(cover)
-        title = QLabel()
-        title.setStyleSheet("color:#e8e8ef; font-size:11px;")
-        title.setText(
-            title.fontMetrics().elidedText(song.title, Qt.TextElideMode.ElideRight, 118)
-        )
-        title.setToolTip(song.title)
-        lay.addWidget(title)
-        artist = QLabel()
-        artist.setStyleSheet("color:#70707d; font-size:10px;")
-        artist.setText(
-            artist.fontMetrics().elidedText(
-                song.artists or "", Qt.TextElideMode.ElideRight, 118
-            )
-        )
-        artist.setToolTip(song.artists or "")
-        lay.addWidget(artist)
-        url = thumbnail_url(song)
-        if url:
-            loader = thumbnail_loader()
-
-            def apply_cover(found: str, image, wanted=url, label=cover) -> None:
-                if found != wanted or image is None:
-                    return
-                pixmap = rounded_pixmap(image, 120, 10)
-                if not pixmap.isNull():
-                    label.setPixmap(pixmap)
-                    label.setText("")
-
-            loader.loaded.connect(apply_cover, Qt.ConnectionType.QueuedConnection)
-            loader.request(url)
-        card.mousePressEvent = lambda event, s=song: (
-            self._play_song(s) if event.button() == Qt.MouseButton.LeftButton else None
-        )
-        return card
 
     def _rebuild_picks(self, playlists: list[dict]) -> None:
         """Подборки - плитками с градиентом, а не аккордеоном."""
@@ -11100,7 +10993,7 @@ class MusicWidget(QMainWindow):
     def _show_library(self, category: str) -> None:
         if category == "rutube_wave":
             self._start_wave({"rutube"})
-            return
+            category = "wave"
         self._library_category = category
         self.lib_list.clear()
         titles = {
@@ -11108,6 +11001,7 @@ class MusicWidget(QMainWindow):
             "disliked": "Дизлайки",
             "history": "История",
             "replay": "Replay Mix",
+            "wave": "Волна",
         }
         if category == "liked":
             songs = list(self._liked_songs)
@@ -11115,6 +11009,8 @@ class MusicWidget(QMainWindow):
             songs = list(self._disliked_songs)
         elif category == "history":
             songs = list(self._play_history)
+        elif category == "wave":
+            songs = list(self._radio_queue)
         else:
             songs = self._build_replay_mix()
         title = titles.get(category, "Библиотека")
@@ -11123,6 +11019,7 @@ class MusicWidget(QMainWindow):
             "liked": len(self._liked_songs),
             "history": len(self._play_history),
             "replay": len(songs) if category == "replay" else len(self._replay_mix),
+            "rutube_wave": len(self._radio_queue),
         }
         labels = {
             "liked": "Любимые",
@@ -12040,6 +11937,8 @@ class MusicWidget(QMainWindow):
             self._play_next_radio(refetch=False)
         elif added == 0 and not self._radio_queue:
             self.lbl_status.setText("Волна: пока нет новых треков")
+        if self._view == "library" and self._library_category == "wave":
+            self._show_library("wave")
 
     def _wave_fallback(self) -> None:
         """Волна не собралась: играем перемешанное из понравившихся."""
