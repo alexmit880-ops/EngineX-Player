@@ -6764,6 +6764,8 @@ class LyricsScreen(QWidget):
             self.lbl_empty.hide()
         self.list_lyrics.scrollToTop()
         self._apply_mpv_subtitles()
+        if self._video_active and self._text_enabled and not self._timed:
+            self._set_lyrics_overlay(True)
         if not self._text_enabled or (self._video_active and self._timed):
             # во время видео с синхронизированным текстом - только субтитр
             self.list_lyrics.hide()
@@ -6928,16 +6930,15 @@ class LyricsScreen(QWidget):
             return
         if self._video_active:
             if self._timed:
-                # синхронизированный текст - одной строкой поверх видео
+                # синхронизированный текст - субтитры рисует mpv
+                self._set_lyrics_overlay(False)
                 self.list_lyrics.hide()
                 self.lbl_empty.hide()
             else:
-                # обычный текст показываем компактным списком
-                self.list_lyrics.show()
-                total = self.split_video.height()
-                if total > 220:
-                    self.split_video.setSizes([total - 140, 140])
+                # обычный текст - полупрозрачный оверлей поверх видео
+                self._set_lyrics_overlay(True)
             return
+        self._set_lyrics_overlay(False)
         self.list_lyrics.show()
         if self._timed or self.list_lyrics.count():
             self.lbl_empty.hide()
@@ -7575,8 +7576,10 @@ class LyricsScreen(QWidget):
             height = max(90, min(int(video.height() * 0.32), 220))
             self.list_lyrics.setGeometry(
                 video.x() + margin,
-                max(video.y() + margin,
-                    video.y() + video.height() - controls_h - margin - height - 8),
+                max(
+                    video.y() + margin,
+                    video.y() + video.height() - controls_h - margin - height - 8,
+                ),
                 max(120, video.width() - 2 * margin),
                 height,
             )
