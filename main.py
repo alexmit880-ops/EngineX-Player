@@ -1764,8 +1764,15 @@ class YTMusicService:
                 if not playlist_id or playlist_id in seen:
                     continue
                 seen.add(playlist_id)
+                thumbs = item.get("thumbnails") or []
+                thumb = thumbs[-1].get("url") if thumbs else None
                 picks.append(
-                    {"id": playlist_id, "title": item.get("title") or "Подборка"}
+                    {
+                        "id": playlist_id,
+                        "title": item.get("title") or "Подборка",
+                        "thumbnail": thumb,
+                        "byline": item.get("byline") or "",
+                    }
                 )
                 if len(picks) >= limit:
                     return picks
@@ -10111,7 +10118,7 @@ class MusicWidget(QMainWindow):
         home_lay.addWidget(self.lbl_home_top)
         self.home_list = SongListWidget()
         self.home_list.song_clicked.connect(self._play_song)
-        self.home_list.setMinimumHeight(200)
+        self.home_list.setMinimumHeight(400)
         home_lay.addWidget(self.home_list, 1)
         self.lbl_home_picks = QLabel("Подборки")
         self.lbl_home_picks.setStyleSheet(
@@ -10721,7 +10728,7 @@ class MusicWidget(QMainWindow):
         return line
 
     def _rebuild_picks(self, playlists: list[dict]) -> None:
-        """Подборки - плитками с градиентом, а не аккордеоном."""
+        """Подборки: плитка с обложкой слева, название и подпись справа."""
         while self.home_picks_grid.count():
             entry = self.home_picks_grid.takeAt(0)
             widget = entry.widget()
@@ -10731,32 +10738,78 @@ class MusicWidget(QMainWindow):
 
         for index, pick in enumerate(playlists[:16]):
             title = str(pick.get("title") or "Подборка")
-            button = QToolButton()
-            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
-            button.setText(
-                button.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 110)
-            )
-            button.setToolTip(title)
-            button.setFixedHeight(58)
-            button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            byline = str(pick.get("byline") or "")
+            card = QFrame()
+            card.setCursor(Qt.CursorShape.PointingHandCursor)
+            card.setToolTip(title)
+            card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            card.setMinimumHeight(64)
             hue = (sum(ord(ch) for ch in title) * 37) % 360
-            r1, g1, b1 = colorsys.hls_to_rgb(hue / 360.0, 0.30, 0.55)
-            r2, g2, b2 = colorsys.hls_to_rgb(((hue + 40) % 360) / 360.0, 0.20, 0.60)
-            button.setStyleSheet(
-                "QToolButton { color:#fff; border:none; border-radius:10px;"
-                " font-size:11px; font-weight:600;"
+            r1, g1, b1 = colorsys.hls_to_rgb(hue / 360.0, 0.28, 0.50)
+            r2, g2, b2 = colorsys.hls_to_rgb(((hue + 40) % 360) / 360.0, 0.18, 0.55)
+            card.setStyleSheet(
+                "QFrame { border-radius:10px; border:1px solid rgba(255,255,255,0.07);"
                 " background: qlineargradient(x1:0,y1:0,x2:1,y2:1,"
                 f"stop:0 rgb({int(r1 * 255)},{int(g1 * 255)},{int(b1 * 255)}),"
                 f"stop:1 rgb({int(r2 * 255)},{int(g2 * 255)},{int(b2 * 255)})); }}"
-                "QToolButton:hover { border:1px solid #f43f5e; }"
+                "QFrame:hover { border:1px solid #f43f5e; }"
             )
-            set_button_icon(button, "youtube", 14, "#ffffff")
-            button.clicked.connect(
-                lambda _checked=False, pid=pick["id"]: self._load_home_playlist(pid)
+            lay = QHBoxLayout(card)
+            lay.setContentsMargins(8, 8, 10, 8)
+            lay.setSpacing(10)
+            cover = QLabel()
+            cover.setFixedSize(48, 48)
+            cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            cover.setStyleSheet(
+                "border-radius:6px; background:rgba(255,255,255,0.14); color:#fff;"
+            )
+            cover.setPixmap(draw_icon("youtube", 24, "#ffffff"))
+            lay.addWidget(cover)
+            info = QVBoxLayout()
+            info.setSpacing(2)
+            name = QLabel()
+            name.setStyleSheet(
+                "color:#fff; font-size:12px; font-weight:600; background:transparent;"
+            )
+            name.setText(
+                name.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 170)
+            )
+            name.setToolTip(title)
+            info.addWidget(name)
+            if byline:
+                sub = QLabel()
+                sub.setStyleSheet(
+                    "color:rgba(255,255,255,0.75); font-size:10px; background:transparent;"
+                )
+                sub.setText(
+                    sub.fontMetrics().elidedText(
+                        byline, Qt.TextElideMode.ElideRight, 170
+                    )
+                )
+                sub.setToolTip(byline)
+                info.addWidget(sub)
+            info.addStretch(1)
+            lay.addLayout(info, 1)
+            thumb_url = str(pick.get("thumbnail") or "")
+            if thumb_url:
+                loader = thumbnail_loader()
+
+                def apply_thumb(found, image, wanted=thumb_url, label=cover) -> None:
+                    if found != wanted or image is None:
+                        return
+                    pixmap = rounded_pixmap(image, 48, 6)
+                    if not pixmap.isNull():
+                        label.setPixmap(pixmap)
+
+                loader.loaded.connect(apply_thumb, Qt.ConnectionType.QueuedConnection)
+                loader.request(thumb_url)
+            card.mousePressEvent = lambda event, pid=pick["id"]: (
+                self._load_home_playlist(pid)
+                if event.button() == Qt.MouseButton.LeftButton
+                else None
             )
             self.home_picks_grid.setColumnStretch(index % 2, 1)
-            self.home_picks_grid.addWidget(button, index // 2, index % 2)
+            self.home_picks_grid.addWidget(card, index // 2, index % 2)
 
     def _load_home_playlist(self, playlist_id: str) -> None:
         if (
