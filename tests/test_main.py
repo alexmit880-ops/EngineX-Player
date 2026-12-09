@@ -1455,6 +1455,51 @@ def test_prune_audio_cache_alias(tmp_path):
     assert new.exists() and not old.exists()
 
 
+def test_parse_lrc_and_cues():
+    """LRC -> тайминги, дубли склеиваются, длинные строки переносятся."""
+    lrc = (
+        "[00:12.50] Первая строка\n"
+        "[00:15.00] Вторая\n"
+        "[00:15.00] Вторая\n"
+        "[00:20.00] Очень длинная строка которая точно длиннее сорока двух символов\n"
+    )
+    lines = main.parse_lrc(lrc)
+    assert lines[0] == (12.5, "Первая строка")
+    assert len(lines) == 4
+    cues = main.normalize_cues(lines)
+    assert cues[0][0] == 12.5 and cues[0][1] == 15.0
+    assert all(end > start for start, end, _ in cues)
+    assert sum(1 for _, _, text in cues if text.startswith("Вторая")) == 1
+    assert "\\N" in cues[-1][2]
+
+
+def test_build_ass():
+    """ASS-файл: стиль YouTube, корректные тайм-коды."""
+    ass = main.build_ass([(1.0, 3.5, "Привет")], 1280, 720)
+    assert ass.startswith("[Script Info]")
+    assert "PlayResX: 1280" in ass and "PlayResY: 720" in ass
+    assert "Dialogue: 0,0:00:01.00,0:00:03.50,Default,,0,0,0,,Привет" in ass
+    assert "BorderStyle" in ass
+
+
+def test_lookup_lrclib(monkeypatch):
+    """LRCLIB: берём первую запись с синхронизированным текстом."""
+
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return [
+                {"syncedLyrics": None},
+                {"syncedLyrics": "[00:01.00] Раз\n[00:03.00] Два"},
+            ]
+
+    monkeypatch.setattr(main.requests, "get", lambda *a, **k: Response())
+    assert main.lookup_lrclib("A", "T", 100) == [(1.0, "Раз"), (3.0, "Два")]
+    assert main.lookup_lrclib("", "T") == []
+
+
 def test_parse_cropdetect():
     """Из вывода cropdetect берётся медиана, нулевые строки игнорируются."""
     text = (

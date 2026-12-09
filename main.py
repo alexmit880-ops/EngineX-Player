@@ -2447,6 +2447,29 @@ def info_lookup() -> InfoLookup:
     return _INFO_LOOKUP
 
 
+def lookup_lrclib(artist: str, title: str, duration_s: int = 0) -> list:
+    """Синхронизированный текст из LRCLIB: [(секунды, строка)]."""
+    if not artist or not title:
+        return []
+    params = {"artist_name": artist, "track_name": title}
+    if duration_s > 0:
+        params["duration"] = int(duration_s)
+    response = requests.get(
+        "https://lrclib.net/api/search",
+        params=params,
+        timeout=(8, 20),
+        headers={"User-Agent": INFO_USER_AGENT},
+    )
+    response.raise_for_status()
+    for item in response.json() or []:
+        if not isinstance(item, dict):
+            continue
+        synced = item.get("syncedLyrics")
+        if synced:
+            return parse_lrc(synced)
+    return []
+
+
 def has_network(timeout: float = 1.5) -> bool:
     """Быстрая проверка: сеть отвечает (чтобы не дёргать yt-dlp впустую)."""
     import socket
@@ -2878,6 +2901,103 @@ def log_wave(message: str) -> None:
             handle.write(f"{stamp} {message}\n")
     except Exception:
         pass
+
+
+def parse_lrc(text: str) -> list[tuple[float, str]]:
+    """[mm:ss.xx] строка -> [(секунды, текст)] (синхронизированный текст)."""
+    import re
+
+    stamp = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\]")
+    out: list[tuple[float, str]] = []
+    for raw in (text or "").splitlines():
+        stamps = list(stamp.finditer(raw))
+        if not stamps:
+            continue
+        line = stamp.sub("", raw).strip()
+        if not line:
+            continue
+        for match in stamps:
+            out.append((int(match.group(1)) * 60 + float(match.group(2)), line))
+    out.sort()
+    return out
+
+
+def _wrap_ass(text: str, max_chars: int = 42) -> str:
+    """Переносит длинную реплику на две строки (ASS-разрыв \\N)."""
+    words = text.split()
+    lines: list[str] = []
+    current = ""
+    for word in words:
+        candidate = f"{current} {word}".strip()
+        if len(candidate) <= max_chars or not current:
+            current = candidate
+        else:
+            lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+    return "\\N".join(lines[:2])
+
+
+def normalize_cues(
+    lines: list[tuple[float, str]],
+) -> list[tuple[float, float, str]]:
+    """Тайминги -> реплики: без дублей, конец - начало следующей."""
+    cleaned: list[tuple[float, str]] = []
+    for start, text in lines:
+        text = " ".join(str(text or "").split())
+        if not text:
+            continue
+        if cleaned and cleaned[-1][1].casefold() == text.casefold():
+            continue  # дубль от «накатывающихся» автосубтитров
+        cleaned.append((float(start), text))
+    cues: list[tuple[float, float, str]] = []
+    for index, (start, text) in enumerate(cleaned):
+        end = cleaned[index + 1][0] if index + 1 < len(cleaned) else start + 4.0
+        if end <= start:
+            end = start + 1.5
+        cues.append((start, end, _wrap_ass(text)))
+    return cues
+
+
+def build_ass(
+    cues: list[tuple[float, float, str]],
+    width: int = 1920,
+    height: int = 1080,
+) -> str:
+    """ASS-файл в стиле YouTube: белый текст на полупрозрачной плашке."""
+
+    def ts(seconds: float) -> str:
+        seconds = max(0.0, float(seconds))
+        hours = int(seconds // 3600)
+        minutes = int(seconds % 3600 // 60)
+        rest = seconds % 60
+        return f"{hours}:{minutes:02d}:{rest:05.2f}"
+
+    font_size = max(14, int(height * 0.045))
+    header = (
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        f"PlayResX: {max(320, int(width))}\n"
+        f"PlayResY: {max(240, int(height))}\n"
+        "ScaledBorderAndShadow: yes\n"
+        "WrapStyle: 0\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+        "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+        "MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: Default,Arial,{font_size},&H00FFFFFF,&H00FFFFFF,&H50000000,"
+        "&H90000000,0,0,0,0,100,100,0,0,3,10,0,2,80,80,40,1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, "
+        "Effect, Text\n"
+    )
+    body = [
+        f"Dialogue: 0,{ts(start)},{ts(end)},Default,,0,0,0,,{text}"
+        for start, end, text in cues
+    ]
+    return header + "\n".join(body) + "\n"
 
 
 def parse_cropdetect(text: str) -> list[tuple[int, int, int, int]]:
@@ -4361,6 +4481,26 @@ class WaveSourceWrapper:
             except Exception:
                 continue
         return candidates
+
+
+class LrcLibWorker(QThread):
+    """Ищет синхронизированный текст в LRCLIB."""
+
+    finished = pyqtSignal(object)  # (video_id, list[(сек, строка)])
+
+    def __init__(self, video_id: str, artist: str, title: str, duration_s: int) -> None:
+        super().__init__()
+        self.video_id = video_id
+        self.artist = artist
+        self.title = title
+        self.duration_s = duration_s
+
+    def run(self) -> None:
+        try:
+            lines = lookup_lrclib(self.artist, self.title, self.duration_s)
+        except Exception:
+            lines = []
+        self.finished.emit((self.video_id, lines))
 
 
 class WaveWorker(QThread):
@@ -5855,6 +5995,25 @@ class MpvEngine(QObject):
         self._duration_ms = 0
         self._position_ms = 0
 
+    def set_subtitles(self, ass_text: str) -> None:
+        """Подключает ASS-субтитры: их рисует сам mpv через libass."""
+        if not ass_text.strip():
+            self.clear_subtitles()
+            return
+        path = _app_data_dir() / "subtitles.ass"
+        try:
+            path.write_text(ass_text, encoding="utf-8")
+        except OSError:
+            return
+        self._send(["sub-remove"])
+        self._send(["sub-add", str(path), "select"])
+        self._send(["set_property", "sub-visibility", True])
+        log_video("mpv subtitles loaded")
+
+    def clear_subtitles(self) -> None:
+        self._send(["sub-remove"])
+        self._send(["set_property", "sub-visibility", False])
+
     def clear_playlist(self) -> None:
         """Убирает добавленные треки; текущий файл остаётся."""
         self._send(["playlist-clear"])
@@ -6142,6 +6301,7 @@ class LyricsScreen(QWidget):
         self._crop_active = False
         self._lyrics_overlay = False
         self._lyrics_normal_qss = ""
+        self._mpv_subtitles = False
         self._pending_seek_ms = 0
         self._player = None
         self._audio_out = None
@@ -6603,6 +6763,7 @@ class LyricsScreen(QWidget):
             self.lbl_empty.setText(message or "")
             self.lbl_empty.hide()
         self.list_lyrics.scrollToTop()
+        self._apply_mpv_subtitles()
         if not self._text_enabled or (self._video_active and self._timed):
             # во время видео с синхронизированным текстом - только субтитр
             self.list_lyrics.hide()
@@ -6630,7 +6791,7 @@ class LyricsScreen(QWidget):
             index = active_lyric_index(self._timed, position)
             if index != self._active:
                 self._set_active(index)
-            if self._video_active and self._text_enabled:
+            if self._video_active and self._text_enabled and not self._mpv_subtitles:
                 if 0 <= index < len(self._timed):
                     line = self._timed[index][1]
                     if line != self.lbl_subtitle.text():
@@ -6755,6 +6916,7 @@ class LyricsScreen(QWidget):
     def set_text_enabled(self, enabled: bool) -> None:
         """Включает/выключает субтитры и текст песни."""
         self._text_enabled = enabled
+        self._apply_mpv_subtitles()
         self.btn_text.blockSignals(True)
         self.btn_text.setChecked(enabled)
         self.btn_text.blockSignals(False)
@@ -6948,6 +7110,7 @@ class LyricsScreen(QWidget):
         self.lbl_cover.hide()
         self.set_video_status("")
         self._fit_video_pane()
+        self._apply_mpv_subtitles()
         if not self._timed and self._text_enabled:
             self._set_lyrics_overlay(True)
         else:
@@ -7058,6 +7221,7 @@ class LyricsScreen(QWidget):
         if not self._embedded:
             self.lbl_cover.show()
         self.set_video_status("")
+        self._apply_mpv_subtitles()
         self._set_lyrics_overlay(False)
         self._fit_video_pane()
         self._sync_presence()
@@ -7275,6 +7439,23 @@ class LyricsScreen(QWidget):
                 self.list_lyrics.setStyleSheet(self._lyrics_normal_qss)
         self._layout_video_overlays()
 
+    def _apply_mpv_subtitles(self) -> None:
+        """Синхронизированный текст отдаём mpv: субтитры рисуются поверх видео."""
+        if self._mpv is None:
+            return
+        if not (self._video_active and self._timed and self._text_enabled):
+            if self._mpv_subtitles:
+                self._mpv.clear_subtitles()
+            self._mpv_subtitles = False
+            return
+        cues = normalize_cues(list(self._timed))
+        if not cues:
+            return
+        width = self._mpv._video_w or 1920
+        height = self._mpv._video_h or 1080
+        self._mpv.set_subtitles(build_ass(cues, width, height))
+        self._mpv_subtitles = True
+
     def _fit_video_pane(self) -> None:
         """Видео занимает всю панель; без видео - текст или обложка."""
         if self._video_active:
@@ -7302,6 +7483,8 @@ class LyricsScreen(QWidget):
             self._controls_timer.start()
         elif self._video_active:
             self._controls_timer.start()
+            if self._mpv is not None:
+                self._mpv.set_property("sub-pos", 88)
         self.window().unsetCursor()
 
     def _auto_hide_status(self) -> None:
@@ -7350,6 +7533,8 @@ class LyricsScreen(QWidget):
             return
         self.video_controls.hide()
         self.lbl_video_status.hide()
+        if self._mpv is not None:
+            self._mpv.set_property("sub-pos", 96)
         if self.window().isFullScreen():
             self.window().setCursor(Qt.CursorShape.BlankCursor)
 
@@ -8552,6 +8737,7 @@ class MusicWidget(QMainWindow):
         self._bg_workers: list = []
         self._lyrics_screen: Optional[LyricsScreen] = None
         self._lyrics_worker: Optional[LyricsWorker] = None
+        self._lrclib_worker: Optional[LrcLibWorker] = None
         self._envelope_worker: Optional[EnvelopeWorker] = None
         self._screen_cover_loader: Optional[CoverLoader] = None
         self._video_enabled = (
@@ -12168,8 +12354,37 @@ class MusicWidget(QMainWindow):
             return
         if isinstance(data, Exception) or data is None:
             self._lyrics_screen.set_lyrics("", [], message="Текст не найден")
+            self._start_lrclib(self.current_song)
             return
-        self._lyrics_screen.set_lyrics(data.get("plain", ""), data.get("timed", []))
+        timed = data.get("timed", [])
+        self._lyrics_screen.set_lyrics(data.get("plain", ""), timed)
+        if not timed:
+            # нет таймингов - ищем синхронизированный текст в LRCLIB
+            self._start_lrclib(self.current_song)
+
+    def _start_lrclib(self, song: Song) -> None:
+        if not song.artists or not song.title:
+            return
+        duration_s = duration_to_ms(song.duration) // 1000
+        self._lrclib_worker = LrcLibWorker(
+            song.video_id, song.artists, song.title, duration_s
+        )
+        self._lrclib_worker.finished.connect(self._on_lrclib_loaded)
+        self._track_worker(self._lrclib_worker)
+        self._lrclib_worker.start()
+
+    def _on_lrclib_loaded(self, result) -> None:
+        video_id, lines = result
+        if (
+            not lines
+            or self.current_song is None
+            or self.current_song.video_id != video_id
+            or self._lyrics_screen is None
+        ):
+            return
+        plain = "\n".join(text for _, text in lines)
+        self._lyrics_screen.set_lyrics(plain, lines)
+        log_video(f"lrclib synced lyrics: {len(lines)} lines")
 
     def _start_envelope(self, video_id: str, path: str) -> None:
         if self._lyrics_screen is None:
