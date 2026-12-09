@@ -140,7 +140,21 @@ WAVE_MOODS = (
     ("Ночь", "night"),
 )
 VIDEO_OUTPUT_EXTS = (".playable.mp4", ".mp4", ".mkv", ".webm", ".mov")
-AUDIO_CACHE_EXTS = (".opus", ".webm", ".m4a", ".mp3", ".ogg", ".aac", ".flac", ".wav")
+AUDIO_CACHE_EXTS = (
+    ".opus",
+    ".webm",
+    ".m4a",
+    ".mp3",
+    ".ogg",
+    ".aac",
+    ".flac",
+    ".wav",
+    # Rutube и подобные отдают только мультиплексный mp4 - mpv играет из него звук
+    ".mp4",
+    ".mkv",
+    ".ts",
+    ".mov",
+)
 AUDIO_CACHE_BYTES = 2_000_000_000  # 2 ГБ на оригиналы звука
 # мягкая «кинотеатральная» кривая: чуть больше низа, чище середина, воздух сверху
 AUDIO_EQ = (
@@ -4448,8 +4462,9 @@ def download_audio_original(
         with contextlib.suppress(OSError):
             leftover.unlink()
     opts = {
-        # Opus родной для 48 кГц и хорошо склеивается без паузы
-        "format": "bestaudio[acodec=opus]/bestaudio/best",
+        # Opus родной для 48 кГц и хорошо склеивается без паузы;
+        # если отдельной звуковой дорожки нет (Rutube), берём лёгкий мультиплекс
+        "format": "bestaudio[acodec=opus]/bestaudio/best[height<=480]/best",
         "outtmpl": str(out_dir_p / f"{name}.%(ext)s"),
         "quiet": True,
         "no_warnings": True,

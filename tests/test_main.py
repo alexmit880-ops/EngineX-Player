@@ -1479,6 +1479,9 @@ def test_find_cached_audio(tmp_path):
     (tmp_path / "abc.txt").write_bytes(b"x")
     found = main.find_cached_audio(tmp_path, "abc")
     assert found is not None and found.name == "abc.webm"
+    # мультиплексный mp4 (Rutube) тоже годится: mpv играет из него звук
+    (tmp_path / "vid.mp4").write_bytes(b"x")
+    assert main.find_cached_audio(tmp_path, "vid").name == "vid.mp4"
 
 
 def test_prune_audio_cache_alias(tmp_path):
