@@ -1,0 +1,17 @@
+pygame 2.6.1 (SDL 2.28.4, Python 3.11.9)
+Hello from the pygame community. https://www.pygame.org/contribute.html
+PASS  тшфхю: юўхЁхф№ яряъш ш ёЄЁхыъш  audit_video->audit_video2->audit_video
+PASS  тшфхю: юёЄрэютър  active=False
+PASS  чтєъ: шуЁрхЄ, ярєчр фхЁцшЄ яючшЎш■  advance 1463->2991, paused 3093->3093
+PASS  ёьхэр шёЄюўэшър: ьєч√ър уыюїэхЄ яюф тшфхю  music True -> False
+PASS  тшфхю: яЁюЎхёё mpv яхЁхшёяюы№чєхЄё   pid 18256 -> 18256
+FAIL  ъюьяръЄ: 6 Ўшъыют схч фЁхщЇр  compact={(400, 260)} full={(400, 899), (1400, 900), (400, 841), (400, 847)}
+FAIL  ъюьяръЄ: ЁрчьхЁ√ яюф тшфхю ш чтєъ  video=(300, 360) audio=(300, 260)
+PASS  ЄхрЄЁ: шч ъюьяръЄр ш юсЁрЄэю  entered=True exited=True
+PASS  Ёрфшю: яхЁхъы■ўхэшх ёЄрэЎшщ  next idx=1, prev idx=0
+PASS  IPTV: ёЄЁхыъш яю ърэрырь  index=1 title=╩рэры 2
+PASS  ёяшёъш: Їшы№ЄЁ Єшяр ш чруыє°ър  radio=1, placeholder='╥┬: эшўхую эх эрщфхэю  ╖', all=2
+PASS  ёяшёъш: ёюЁЄшЁютър └-▀  ['Alpha', 'Middle', 'Zebra']
+PASS  цєЁэры: чряшё№ ё via  counts={'complete': 4, 'dislike': 2, 'like': 32, 'play': 93, 'skip': 227, 'unlike': 4}
+PASS  ёюїЁрэхэшх: ыюъры№э√щ Їрщы ъюяшЁєхЄё   saved=True
+PASS  ёєсЄшЄЁ√: ASS ёюсшЁрхЄё   cues=2 dialogues=2

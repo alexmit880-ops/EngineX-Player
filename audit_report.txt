@@ -1,0 +1,15 @@
+PASS  видео: очередь папки и стрелки  audit_video->audit_video2->audit_video
+PASS  видео: остановка  active=False
+PASS  звук: играет, пауза держит позицию  advance 1463->2991, paused 3093->3093
+PASS  смена источника: музыка глохнет под видео  music True -> False
+PASS  видео: процесс mpv переиспользуется  pid 18256 -> 18256
+FAIL  компакт: 6 циклов без дрейфа  compact={(400, 260)} full={(400, 899), (1400, 900), (400, 841), (400, 847)}
+FAIL  компакт: размеры под видео и звук  video=(300, 360) audio=(300, 260)
+PASS  театр: из компакта и обратно  entered=True exited=True
+PASS  радио: переключение станций  next idx=1, prev idx=0
+PASS  IPTV: стрелки по каналам  index=1 title=Канал 2
+PASS  списки: фильтр типа и заглушка  radio=1, placeholder='ТВ: ничего не найдено  ·', all=2
+PASS  списки: сортировка А-Я  ['Alpha', 'Middle', 'Zebra']
+PASS  журнал: запись с via  counts={'complete': 4, 'dislike': 2, 'like': 32, 'play': 93, 'skip': 227, 'unlike': 4}
+PASS  сохранение: локальный файл копируется  saved=True
+PASS  субтитры: ASS собирается  cues=2 dialogues=2

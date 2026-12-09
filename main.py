@@ -12923,11 +12923,14 @@ class MusicWidget(QMainWindow):
             return
 
         def apply() -> None:
+            if not self._compact:
+                return  # уже развернулись - отложенная правка не нужна
             width, target = self._compact_target_size()
             self.setMaximumHeight(target)
-            new_width = min(width, self.width()) if width else self.width()
-            self.resize(new_width or self.width(), target)
-            if not width:
+            if width:
+                self.resize(width, target)
+            else:
+                self.resize(self.width(), target)
                 QTimer.singleShot(120, self._fit_compact_width)
 
         QTimer.singleShot(0, apply)
@@ -12982,6 +12985,8 @@ class MusicWidget(QMainWindow):
             self.btn_local,
             self.btn_stations,
             self.btn_search,
+            self.btn_iptv,
+            self.btn_open_video,
             self.lbl_results,
             self.list_results,
             self.lbl_similar,
@@ -13056,6 +13061,8 @@ class MusicWidget(QMainWindow):
             if getattr(self, "_compact_split_sizes", None):
                 self.main_split.setSizes(self._compact_split_sizes)
         self._update_main_split_visibility()
+        if getattr(self, "_compact_anim", None) is not None:
+            self._compact_anim.stop()  # старая анимация не должна ресайзить окно
         self._compact_anim = QPropertyAnimation(self, b"maximumHeight")
         self._compact_anim.setDuration(250)
         self._compact_anim.setEasingCurve(QEasingCurve.Type.InOutQuad)
@@ -13066,7 +13073,7 @@ class MusicWidget(QMainWindow):
         self._compact_anim.start()
         if self._compact:
             width, _height = self._compact_target_size()
-            if 0 < width < self.width():
+            if width:
                 self.resize(width, self.height())
             else:
                 QTimer.singleShot(150, self._fit_compact_width)
