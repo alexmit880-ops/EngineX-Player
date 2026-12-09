@@ -899,6 +899,10 @@ def draw_icon(
             font.setBold(True)
             p.setFont(font)
             p.drawText(QRectF(0, 0, u, u), Qt.AlignmentFlag.AlignCenter, "1")
+    elif kind == "theater":
+        # широкий экран и полоса плеера снизу: театр, а не полный экран
+        p.drawRoundedRect(QRectF(0.10 * u, 0.16 * u, 0.80 * u, 0.48 * u), 2, 2)
+        p.drawLine(pt(0.10, 0.80), pt(0.90, 0.80))
     elif kind == "shuffle":
         # пересекающиеся линии с наконечниками на концах
         p.drawLine(pt(0.2, 0.3), pt(0.56, 0.68))
@@ -10250,7 +10254,7 @@ class MusicWidget(QMainWindow):
         # театральный режим: видео на весь экран, управление по наведению
         self.btn_theater = QPushButton()
         self.btn_theater.setFixedSize(28, 28)
-        self.btn_theater.setToolTip("Театральный режим: видео на весь экран (T)")
+        self.btn_theater.setToolTip("Театральный режим: экран на всё окно (T)")
         self.btn_theater.setStyleSheet(
             """
             QPushButton { color:#ccc; background:rgba(255,255,255,0.08);
@@ -10258,7 +10262,7 @@ class MusicWidget(QMainWindow):
             QPushButton:hover { background:rgba(255,255,255,0.18); color:#fff; }
         """
         )
-        set_button_icon(self.btn_theater, "expand", 13)
+        set_button_icon(self.btn_theater, "theater", 13)
         self.btn_theater.clicked.connect(self._toggle_theater)
         head.insertWidget(2, self.btn_theater)
         head.insertWidget(3, self.btn_compact)  # перед настройками
@@ -13379,6 +13383,9 @@ class MusicWidget(QMainWindow):
         """Оставляет экран и нижнюю панель, убирая шапку, списки и навигацию."""
         if self._theater_pending or self._theater:
             return
+        if self.isFullScreen() and self._lyrics_screen is not None:
+            # театр - это режим внутри окна: сначала выходим из полного экрана
+            self._lyrics_screen._exit_fullscreen()
         if self._compact:
             # сначала полностью разворачиваемся: компакт и театр вместе
             # ломают геометрию окна
@@ -13403,7 +13410,7 @@ class MusicWidget(QMainWindow):
         self.lower_panel.hide()
         self.nav_bar.hide()
         self.header_box.hide()
-        set_button_icon(self.btn_theater, "compress", 13)
+        set_button_icon(self.btn_theater, "theater", 13)
         self.btn_theater.setToolTip("Выйти из театрального режима (T)")
         self.lbl_status.setText("Театральный режим · T/Esc — выйти")
         if self._lyrics_screen is not None:
@@ -13419,7 +13426,7 @@ class MusicWidget(QMainWindow):
         self.header_box.show()
         self.lower_panel.setVisible(not self._compact)
         self.nav_bar.setVisible(not self._compact)
-        set_button_icon(self.btn_theater, "expand", 13)
+        set_button_icon(self.btn_theater, "theater", 13)
         self.btn_theater.setToolTip("Театральный режим (T)")
         self.lbl_status.setText("")
         if self._lyrics_screen is not None:
