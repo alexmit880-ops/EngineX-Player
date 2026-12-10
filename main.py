@@ -1436,20 +1436,10 @@ def scan_audio_files(folder: str) -> list[Path]:
     )
 
 
-def soundcloud_search(query: str, limit: int = 15) -> list["Song"]:
-    """Поиск треков на SoundCloud через yt-dlp (без аккаунта)."""
-    if not _HAS_YTDLP:
-        raise RuntimeError("yt-dlp не установлен")
-    opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "extract_flat": True,
-        "noprogress": True,
-    }
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(f"scsearch{limit}:{query}", download=False)
+def songs_from_soundcloud_entries(entries, limit: int = 50) -> list["Song"]:
+    """Плоские записи yt-dlp (поиск/сет) -> Song со source=soundcloud."""
     songs: list[Song] = []
-    for entry in info.get("entries") or []:
+    for entry in entries or []:
         if not isinstance(entry, dict):
             continue
         url = entry.get("webpage_url") or entry.get("url")
@@ -1469,7 +1459,77 @@ def soundcloud_search(query: str, limit: int = 15) -> list["Song"]:
                 source_url=url,
             )
         )
+        if len(songs) >= limit:
+            break
     return songs
+
+
+def soundcloud_search(query: str, limit: int = 15) -> list["Song"]:
+    """Поиск треков на SoundCloud через yt-dlp (без аккаунта)."""
+    if not _HAS_YTDLP:
+        raise RuntimeError("yt-dlp не установлен")
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": True,
+        "noprogress": True,
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(f"scsearch{limit}:{query}", download=False)
+    return songs_from_soundcloud_entries(info.get("entries") or [], limit)
+
+
+def soundcloud_official_sets(limit: int = 40) -> list[dict]:
+    """Официальные подборки SoundCloud: сеты аккаунта soundcloud/sets (yt-dlp)."""
+    if not _HAS_YTDLP:
+        raise RuntimeError("yt-dlp не установлен")
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": True,
+        "noprogress": True,
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(
+            "https://soundcloud.com/soundcloud/sets", download=False
+        )
+    picks: list[dict] = []
+    for entry in info.get("entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        url = entry.get("webpage_url") or entry.get("url") or ""
+        title = str(entry.get("title") or "").strip()
+        if not url or not title:
+            continue
+        thumbs = entry.get("thumbnails") or []
+        thumb = thumbs[-1]["url"] if thumbs else entry.get("thumbnail")
+        picks.append(
+            {
+                "id": f"soundcloud-set:{url}",
+                "title": title,
+                "thumbnail": thumb,
+                "byline": "SoundCloud",
+                "source": "soundcloud",
+                "load_id": url,
+            }
+        )
+        if len(picks) >= limit:
+            break
+    return picks
+
+
+def soundcloud_set_songs(url: str, limit: int = 50) -> list["Song"]:
+    """Треки одного сета SoundCloud через yt-dlp (полный разбор: без названий не работает)."""
+    if not _HAS_YTDLP:
+        raise RuntimeError("yt-dlp не установлен")
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+    return songs_from_soundcloud_entries(info.get("entries") or [], limit)
 
 
 def parse_rutube_results(data, limit: int = 15) -> list["Song"]:
@@ -1513,6 +1573,78 @@ def rutube_search(query: str, limit: int = 15) -> list["Song"]:
     )
     response.raise_for_status()
     return parse_rutube_results(response.json(), limit)
+
+
+def parse_rutube_categories(data) -> list[dict]:
+    """Ответ /api/video/category/ -> подборки-категории Rutube."""
+    picks: list[dict] = []
+    for item in data if isinstance(data, list) else []:
+        if not isinstance(item, dict):
+            continue
+        cid = item.get("id")
+        name = str(item.get("name") or "").strip()
+        if cid is None or not name:
+            continue
+        picks.append(
+            {
+                "id": f"rutube-cat:{cid}",
+                "title": name,
+                "thumbnail": None,
+                "byline": "Rutube",
+                "source": "rutube",
+                "load_id": str(cid),
+            }
+        )
+    return picks
+
+
+def rutube_categories() -> list[dict]:
+    """Все категории Rutube (открытый API, без ключей)."""
+    response = requests.get(
+        "https://rutube.ru/api/video/category/",
+        params={"format": "json", "client": "wdp"},
+        headers={"User-Agent": "Mozilla/5.0"},
+        timeout=(8, 15),
+    )
+    response.raise_for_status()
+    return parse_rutube_categories(response.json())
+
+
+def rutube_category_songs(category_id: str, limit: int = 30) -> list["Song"]:
+    """Видео одной категории Rutube."""
+    response = requests.get(
+        f"https://rutube.ru/api/video/category/{category_id}/",
+        params={"format": "json", "client": "wdp", "page": 1},
+        headers={"User-Agent": "Mozilla/5.0"},
+        timeout=(8, 20),
+    )
+    response.raise_for_status()
+    return parse_rutube_results(response.json(), limit)
+
+
+PICK_GROUPS = (
+    ("youtube", "YouTube Music"),
+    ("rutube", "Rutube — категории"),
+    ("soundcloud", "SoundCloud"),
+)
+
+
+def group_home_picks(picks) -> list[tuple[str, list[dict]]]:
+    """Подборки по источникам в фиксированном порядке для меню."""
+    grouped: list[tuple[str, list[dict]]] = []
+    known = {source for source, _label in PICK_GROUPS}
+    for source, label in PICK_GROUPS:
+        items = [pick for pick in picks if (pick.get("source") or "youtube") == source]
+        if items:
+            grouped.append((label, items))
+    rest = [
+        pick
+        for pick in picks
+        if (pick.get("source") or "youtube") not in known
+    ]
+    if rest:
+        grouped.append(("Подборки", rest))
+    return grouped
 
 
 def today_key(now: Optional[object] = None) -> str:
@@ -1753,7 +1885,12 @@ class YTMusicService:
             playlist_id = entry.get("playlistId")
             if playlist_id:
                 playlists.append(
-                    {"id": playlist_id, "title": entry.get("title") or "Чарт"}
+                    {
+                        "id": playlist_id,
+                        "title": entry.get("title") or "Чарт",
+                        "source": "youtube",
+                        "load_id": playlist_id,
+                    }
                 )
         top_songs: list[Song] = []
         if playlists:
@@ -1784,6 +1921,8 @@ class YTMusicService:
                         "title": item.get("title") or "Подборка",
                         "thumbnail": thumb,
                         "byline": item.get("byline") or "",
+                        "source": "youtube",
+                        "load_id": playlist_id,
                     }
                 )
                 if len(picks) >= limit:
@@ -5757,7 +5896,16 @@ class HomeFeedWorker(QThread):
                         known.add(pick["id"])
             except Exception:
                 pass
-            self.finished.emit((songs, merged[:16]))
+            picks = merged[:16]
+            try:
+                picks = picks + rutube_categories()
+            except Exception:
+                pass
+            try:
+                picks = picks + soundcloud_official_sets()
+            except Exception:
+                pass
+            self.finished.emit((songs, picks))
         except Exception as exc:
             self.finished.emit(exc)
 
@@ -5779,6 +5927,32 @@ class PlaylistTracksWorker(QThread):
             )
         except Exception as exc:
             self.finished.emit((self.playlist_id, exc))
+
+
+class HomePickWorker(QThread):
+    """Треки выбранной подборки: YouTube, Rutube или SoundCloud."""
+
+    finished = pyqtSignal(object)  # (pick_id, list[Song] | Exception)
+
+    def __init__(self, service: YTMusicService, pick: dict) -> None:
+        super().__init__()
+        self.service = service
+        self.pick = dict(pick)
+
+    def run(self) -> None:
+        pick_id = str(self.pick.get("id") or "")
+        try:
+            source = self.pick.get("source") or "youtube"
+            load_id = str(self.pick.get("load_id") or pick_id)
+            if source == "rutube":
+                songs = rutube_category_songs(load_id)
+            elif source == "soundcloud":
+                songs = soundcloud_set_songs(load_id)
+            else:
+                songs = self.service.get_playlist_songs(load_id)
+            self.finished.emit((pick_id, songs))
+        except Exception as exc:
+            self.finished.emit((pick_id, exc))
 
 
 class IptvLoadWorker(QThread):
@@ -11409,7 +11583,7 @@ class MusicWidget(QMainWindow):
         self.btn_home_picks = QPushButton("Выбрать подборку ▾")
         self.btn_home_picks.setFixedHeight(26)
         self.btn_home_picks.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_home_picks.setToolTip("Список подборок YouTube Music")
+        self.btn_home_picks.setToolTip("Подборки YouTube, Rutube и SoundCloud")
         self.btn_home_picks.setStyleSheet(
             "QPushButton { color:#f4f4f7; background:rgba(255,255,255,0.07);"
             " border:1px solid rgba(255,255,255,0.12); border-radius:13px;"
@@ -12113,8 +12287,8 @@ class MusicWidget(QMainWindow):
         return line
 
     def _show_home_picks_menu(self) -> None:
-        """Меню подборок: карточки с обложками всплывают над кнопкой."""
-        picks = getattr(self, "_home_playlists", [])[:16]
+        """Меню подборок по источникам: YouTube, Rutube, SoundCloud."""
+        picks = list(getattr(self, "_home_playlists", []) or [])
         if not picks:
             self.lbl_status.setText("Подборки ещё загружаются…")
             return
@@ -12125,26 +12299,36 @@ class MusicWidget(QMainWindow):
             "QMenu::item { padding:5px 10px; border-radius:6px; }"
             "QMenu::item:selected { background:rgba(244,63,94,0.25); }"
         )
-        for pick in picks:
-            title = str(pick.get("title") or "Подборка")
-            byline = str(pick.get("byline") or "")
-            action = menu.addAction(f"{title}  ·  {byline}" if byline else title)
-            thumb_url = str(pick.get("thumbnail") or "")
-            if thumb_url:
+        first = True
+        for label, items in group_home_picks(picks):
+            if not first:
+                menu.addSeparator()
+            first = False
+            try:
+                menu.addSection(label)
+            except AttributeError:
+                header = menu.addAction(label)
+                header.setEnabled(False)
+            for pick in items:
+                title = str(pick.get("title") or "Подборка")
+                byline = str(pick.get("byline") or "")
+                action = menu.addAction(f"{title}  ·  {byline}" if byline else title)
+                thumb_url = str(pick.get("thumbnail") or "")
+                if thumb_url:
 
-                def apply_icon(found, image, wanted=thumb_url, act=action) -> None:
-                    if found != wanted or image is None:
-                        return
-                    pixmap = rounded_pixmap(image, 32, 6)
-                    if not pixmap.isNull():
-                        act.setIcon(QIcon(pixmap))
+                    def apply_icon(found, image, wanted=thumb_url, act=action) -> None:
+                        if found != wanted or image is None:
+                            return
+                        pixmap = rounded_pixmap(image, 32, 6)
+                        if not pixmap.isNull():
+                            act.setIcon(QIcon(pixmap))
 
-                loader = thumbnail_loader()
-                loader.loaded.connect(apply_icon, Qt.ConnectionType.QueuedConnection)
-                loader.request(thumb_url)
-            action.triggered.connect(
-                lambda _=False, pid=str(pick["id"]): self._load_home_playlist(pid)
-            )
+                    loader = thumbnail_loader()
+                    loader.loaded.connect(apply_icon, Qt.ConnectionType.QueuedConnection)
+                    loader.request(thumb_url)
+                action.triggered.connect(
+                    lambda _=False, pid=str(pick["id"]): self._load_home_playlist(pid)
+                )
         menu.exec(
             self.btn_home_picks.mapToGlobal(self.btn_home_picks.rect().bottomLeft())
         )
@@ -12156,7 +12340,20 @@ class MusicWidget(QMainWindow):
         ):
             return
         self.lbl_home_top.setText("Загружаю подборку…")
-        self._home_playlist_worker = PlaylistTracksWorker(self.service, playlist_id)
+        pick = next(
+            (
+                p
+                for p in getattr(self, "_home_playlists", []) or []
+                if p.get("id") == playlist_id
+            ),
+            {
+                "id": playlist_id,
+                "title": "Подборка",
+                "source": "youtube",
+                "load_id": playlist_id,
+            },
+        )
+        self._home_playlist_worker = HomePickWorker(self.service, pick)
         self._track_worker(self._home_playlist_worker)
         self._home_playlist_worker.finished.connect(self._on_home_playlist)
         self._home_playlist_worker.start()

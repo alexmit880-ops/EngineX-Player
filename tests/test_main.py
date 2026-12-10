@@ -1182,6 +1182,103 @@ def test_soundcloud_search_requires_ytdlp(monkeypatch):
         soundcloud_search("lofi")
 
 
+def test_parse_rutube_categories():
+    """Категории Rutube -> подборки с load_id; мусор пропускается."""
+    data = [
+        {"id": 6, "name": "Музыка"},
+        {"id": 4, "name": "Фильмы"},
+        {"name": "без id"},
+        "junk",
+        {"id": 2, "name": "Авто-мото"},
+    ]
+    picks = main.parse_rutube_categories(data)
+    assert [pick["id"] for pick in picks] == ["rutube-cat:6", "rutube-cat:4", "rutube-cat:2"]
+    assert picks[0] == {
+        "id": "rutube-cat:6",
+        "title": "Музыка",
+        "thumbnail": None,
+        "byline": "Rutube",
+        "source": "rutube",
+        "load_id": "6",
+    }
+    assert main.parse_rutube_categories({}) == []
+
+
+def test_group_home_picks():
+    """Подборки группируются по источникам; без source считается YouTube."""
+    picks = [
+        {"id": "s1", "source": "soundcloud"},
+        {"id": "y1"},
+        {"id": "r1", "source": "rutube"},
+        {"id": "x1", "source": "other"},
+    ]
+    groups = main.group_home_picks(picks)
+    assert [label for label, _items in groups] == [
+        "YouTube Music",
+        "Rutube — категории",
+        "SoundCloud",
+        "Подборки",
+    ]
+    assert groups[0][1][0]["id"] == "y1"
+    assert groups[3][1][0]["id"] == "x1"
+
+
+def test_songs_from_soundcloud_entries():
+    """Плоские записи yt-dlp -> Song (поиск и сеты SoundCloud)."""
+    songs = main.songs_from_soundcloud_entries(
+        [
+            {
+                "id": "1",
+                "title": "T",
+                "uploader": "U",
+                "duration": 65,
+                "webpage_url": "https://sc/1",
+                "thumbnails": [{"url": "t"}],
+            },
+            None,
+        ],
+        limit=10,
+    )
+    assert len(songs) == 1
+    assert songs[0].source == "soundcloud"
+    assert songs[0].source_url == "https://sc/1"
+    assert songs[0].duration == "1:05"
+
+
+def test_home_pick_worker_dispatch(monkeypatch):
+    """Воркер подборок ходит в нужный источник по source."""
+    class FakeService:
+        def get_playlist_songs(self, playlist_id, limit=50):
+            return [main.Song(playlist_id, "YT")]
+
+    monkeypatch.setattr(
+        main,
+        "rutube_category_songs",
+        lambda cid, limit=30: [main.Song("r1", "RT", source="rutube")],
+    )
+    monkeypatch.setattr(
+        main,
+        "soundcloud_set_songs",
+        lambda url, limit=50: [main.Song("s1", "SC", source="soundcloud")],
+    )
+    cases = [
+        ({"id": "y", "source": "youtube", "load_id": "PL"}, "y", "YT"),
+        ({"id": "rutube-cat:6", "source": "rutube", "load_id": "6"}, "rutube-cat:6", "RT"),
+        (
+            {"id": "soundcloud-set:u", "source": "soundcloud", "load_id": "u"},
+            "soundcloud-set:u",
+            "SC",
+        ),
+    ]
+    for pick, pick_id, title in cases:
+        got = []
+        worker = main.HomePickWorker(FakeService(), pick)
+        worker.finished.connect(got.append)
+        worker.run()
+        assert got[0][0] == pick_id
+        assert [song.title for song in got[0][1]] == [title]
+
+
 def test_parse_rutube_results():
     """Rutube API: удалённые и без id пропускаются, поля переносятся."""
     data = {
