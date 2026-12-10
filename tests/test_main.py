@@ -1275,6 +1275,95 @@ def test_search_videos_uses_videos_filter(monkeypatch):
     assert songs[0].kind == "video"
 
 
+def test_format_subscribers():
+    """Подписчики по-русски: склонения и сокращения тыс./млн."""
+    assert main._format_subscribers(1) == "1 подписчик"
+    assert main._format_subscribers(5) == "5 подписчиков"
+    assert main._format_subscribers(1500) == "1,5 тыс. подписчиков"
+    assert main._format_subscribers(10300000) == "10,3 млн подписчиков"
+    assert main._format_subscribers(None) == ""
+
+
+def test_search_channels_invidious(monkeypatch):
+    """Каналы главного поиска: Invidious-ответ превращается в Song вида channel."""
+    monkeypatch.setattr("main._HAS_YTMUSIC", False)
+    monkeypatch.setattr(
+        main,
+        "invidious_channel_search",
+        lambda q, limit=6: [
+            {"id": "UCx", "name": "Канал X", "subs": 10300000, "thumbnail": "http://t/x.jpg"}
+        ],
+    )
+    svc = YTMusicService()
+    songs = svc.search_channels("Канал X")
+    assert len(songs) == 1
+    assert songs[0].video_id == "channel:UCx"
+    assert songs[0].kind == "channel"
+    assert "млн" in songs[0].artists
+
+
+def test_channel_videos_invidious_parsing(monkeypatch):
+    """invidioud_channel_videos: длительность из секунд, картинки maxres приоритетны."""
+    monkeypatch.setattr(
+        main,
+        "_invidious_get",
+        lambda path, params: (
+            "h",
+            {
+                "videos": [
+                    {
+                        "videoId": "vid1",
+                        "title": "Ролик",
+                        "author": "Канал X",
+                        "lengthSeconds": 185,
+                        "videoThumbnails": [
+                            {"url": "http://t/small.jpg", "quality": "small"},
+                            {"url": "http://t/max.jpg", "quality": "maxres"},
+                        ],
+                    }
+                ]
+            },
+        ),
+    )
+    songs = main.invidious_channel_videos("UCx")
+    assert len(songs) == 1
+    assert songs[0].duration == "3:05"
+    assert songs[0].thumbnail == "http://t/max.jpg"
+    assert songs[0].kind == "video"
+
+
+def test_search_worker_merges_channels(qapp):
+    """SearchWorker кладёт каналы перед песнями в выдачу главного поиска."""
+
+    class FakeService:
+        def search(self, query):
+            return [Song("m1", "Песня")]
+
+        def search_channels(self, query):
+            return [Song("channel:UCx", "Канал X", kind_hint="channel")]
+
+    got = []
+    worker = main.SearchWorker(FakeService(), "запрос")
+    worker.finished.connect(lambda payload: got.append(payload))
+    worker.run()
+    assert got and [s.video_id for s in got[0][1]] == ["channel:UCx", "m1"]
+
+
+def test_song_list_channel_kind_filter(qapp, qtbot):
+    """Вид channel фильтруется отдельным чипсом «Каналы»."""
+    widget = SongListWidget()
+    qtbot.addWidget(widget)
+    widget.add_song(Song("channel:UCx", "Канал X", kind_hint="channel"))
+    widget.add_song(Song("m1", "Песня"))
+    widget.set_kind_filter("channel")
+    ids = [
+        widget.itemWidget(widget.item(i)).song.video_id
+        for i in range(widget.count())
+        if isinstance(widget.itemWidget(widget.item(i)), SongRow)
+    ]
+    assert ids == ["channel:UCx"]
+
+
 def test_songs_from_soundcloud_entries():
     """Плоские записи yt-dlp -> Song (поиск и сеты SoundCloud)."""
     songs = main.songs_from_soundcloud_entries(

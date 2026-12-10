@@ -1997,6 +1997,43 @@ class YTMusicService:
             )
         return items
 
+    def search_channels(self, query: str, limit: int = 6) -> list[Song]:
+        """Каналы по имени для главного поиска: Invidious, запасной artists-фильтр."""
+        channels = invidious_channel_search(query, limit=limit)
+        if not channels and self.yt:
+            try:
+                channels = [
+                    {
+                        "id": item["browse_id"],
+                        "name": item["name"],
+                        "subs": None,
+                        "thumbnail": item.get("thumbnail"),
+                    }
+                    for item in self.search_artists(query, limit=limit)
+                ]
+            except Exception:
+                channels = []
+        songs: list[Song] = []
+        for channel in channels:
+            sub_text = _format_subscribers(channel.get("subs"))
+            songs.append(
+                Song(
+                    video_id=f"channel:{channel['id']}",
+                    title=channel["name"],
+                    artists=(f"Канал · {sub_text}" if sub_text else "Канал"),
+                    thumbnail=channel.get("thumbnail"),
+                    kind_hint="channel",
+                )
+            )
+        return songs
+
+    def channel_videos(self, channel_id: str, limit: int = 30) -> list[Song]:
+        """Видео канала: Invidious; если недоступен - топ-треки артиста YT Music."""
+        songs = invidious_channel_videos(channel_id, limit=limit)
+        if songs:
+            return songs
+        return self.get_artist_seed_tracks(channel_id, limit=limit)
+
     def get_artist_seed_tracks(self, channel_id: str, limit: int = 20) -> list[Song]:
         """Берёт треки артиста (топ-песни / shuffle) как затравку радио."""
         if not self.yt:
@@ -2274,7 +2311,14 @@ class SearchWorker(QThread):
 
     def run(self) -> None:
         try:
-            self.finished.emit((self.query, self.service.search(self.query)))
+            songs = self.service.search(self.query)
+            try:
+                channels = self.service.search_channels(self.query)
+            except Exception:
+                channels = []
+            if not isinstance(channels, list):
+                channels = []
+            self.finished.emit((self.query, channels + songs))
         except Exception as exc:  # pragma: no cover
             self.finished.emit((self.query, exc))
 
@@ -4767,6 +4811,91 @@ def _localize_invidious_url(url: str, instance_host: str) -> str:
     return url
 
 
+def _invidious_get(path: str, params: dict):
+    """GET api/v1/<path> первого живого инстанса: (host, json) или (None, None)."""
+    for host in _invidious_hosts():
+        try:
+            resp = requests.get(
+                f"{host}/api/v1/{path}",
+                params=params,
+                headers={"User-Agent": _YT_UA},
+                timeout=(5, 20),
+            )
+            resp.raise_for_status()
+            return host, resp.json()
+        except Exception as exc:
+            log_video(f"invidious {path} {host} failed: {str(exc)[:100]}")
+    return None, None
+
+
+def _format_subscribers(count) -> str:
+    """Число подписчиков по-русски: 1 подписчик / 1,5 тыс. / 10,3 млн подписчиков."""
+    try:
+        n = int(count)
+    except (TypeError, ValueError):
+        return ""
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}".replace(".", ",") + " млн подписчиков"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}".replace(".", ",") + " тыс. подписчиков"
+    if n == 1:
+        return "1 подписчик"
+    if 2 <= n % 10 <= 4 and not 11 <= n % 100 <= 14:
+        return f"{n} подписчика"
+    return f"{n} подписчиков"
+
+
+def invidious_channel_search(query: str, limit: int = 6) -> list[dict]:
+    """Каналы по имени через Invidious search (type=channel)."""
+    _host, data = _invidious_get("search", {"q": query, "type": "channel"})
+    out: list[dict] = []
+    for item in (data or [])[:limit]:
+        if not isinstance(item, dict) or not item.get("authorId"):
+            continue
+        thumbs = item.get("authorThumbnails") or []
+        out.append(
+            {
+                "id": str(item["authorId"]),
+                "name": str(item.get("author") or ""),
+                "subs": item.get("subCount"),
+                "thumbnail": thumbs[-1].get("url") if thumbs else None,
+            }
+        )
+    return out
+
+
+def invidious_channel_videos(channel_id: str, limit: int = 30) -> list["Song"]:
+    """Последние видео канала через Invidious channels/<id>/videos."""
+    _host, data = _invidious_get(f"channels/{channel_id}/videos", {"sort_by": "newest"})
+    songs: list[Song] = []
+    for video in (data or {}).get("videos") or []:
+        if not isinstance(video, dict) or not video.get("videoId"):
+            continue
+        thumbs = video.get("videoThumbnails") or []
+        thumb = next(
+            (t.get("url") for t in thumbs if t.get("quality") == "maxres"), None
+        ) or (thumbs[-1].get("url") if thumbs else None)
+        length = video.get("lengthSeconds")
+        duration = (
+            f"{int(length) // 60}:{int(length) % 60:02d}"
+            if isinstance(length, (int, float)) and length
+            else ""
+        )
+        songs.append(
+            Song(
+                video_id=str(video["videoId"]),
+                title=str(video.get("title") or ""),
+                artists=str(video.get("author") or ""),
+                duration=duration,
+                thumbnail=thumb,
+                kind_hint="video",
+            )
+        )
+        if len(songs) >= limit:
+            break
+    return songs
+
+
 def _invidious_data(video_id: str):
     """(host, json) первого живого инстанса или (None, None)."""
     global _INVIDIOUS_GOOD
@@ -6124,6 +6253,26 @@ class HomePickWorker(QThread):
             self.finished.emit((pick_id, exc))
 
 
+class ChannelWorker(QThread):
+    """Видео канала по UC-id (Invidious; запасной путь - в сервисе)."""
+
+    finished = pyqtSignal(object)  # (title, list[Song] | Exception)
+
+    def __init__(self, service: YTMusicService, channel_id: str, title: str) -> None:
+        super().__init__()
+        self.service = service
+        self.channel_id = channel_id
+        self.title = title
+
+    def run(self) -> None:
+        try:
+            self.finished.emit(
+                (self.title, self.service.channel_videos(self.channel_id))
+            )
+        except Exception as exc:
+            self.finished.emit((self.title, exc))
+
+
 class IptvLoadWorker(QThread):
     """Загружает M3U-плейлист IPTV из файла или по ссылке."""
 
@@ -6954,7 +7103,13 @@ class NoChainList(QListWidget):
         event.accept()
 
 
-KIND_LABELS = {"music": "Музыка", "video": "Видео", "radio": "Радио", "tv": "ТВ"}
+KIND_LABELS = {
+    "music": "Музыка",
+    "video": "Видео",
+    "radio": "Радио",
+    "tv": "ТВ",
+    "channel": "Каналы",
+}
 
 
 class SongListWidget(NoChainList):
@@ -11493,6 +11648,7 @@ class MusicWidget(QMainWindow):
             ("Видео", "video"),
             ("Радио", "radio"),
             ("ТВ", "tv"),
+            ("Каналы", "channel"),
         ):
             chip = QPushButton(label)
             chip.setCheckable(True)
@@ -13127,9 +13283,36 @@ class MusicWidget(QMainWindow):
         if not payload:
             self.lbl_status.setText("Internet Archive: ничего не найдено")
 
+    def _open_channel(self, song: Song) -> None:
+        """Строка канала в поиске: грузим видео канала вместо 'воспроизведения'."""
+        channel_id = song.video_id.split(":", 1)[1]
+        self.lbl_status.setText(f"Открываю канал «{song.title}»…")
+        self._channel_worker = ChannelWorker(self.service, channel_id, song.title)
+        self._channel_worker.finished.connect(self._on_channel_loaded)
+        self._track_worker(self._channel_worker)
+        self._channel_worker.start()
+
+    def _on_channel_loaded(self, result) -> None:
+        title, payload = result
+        self.lbl_status.setText("")
+        if isinstance(payload, Exception):
+            QMessageBox.critical(
+                self, "Канал", f"Не удалось открыть канал «{title}»: {payload}"
+            )
+            return
+        self._set_results_filter("")
+        self.list_results.clear()
+        for song in payload:
+            self.list_results.add_song(song)
+        self.lbl_results.setText(f"Канал «{title}» — последние видео")
+        log_video(f"channel opened: {title}, {len(payload)} videos")
+
     def _play_song(
         self, song: Song, _push_back: bool = True, _from_radio: bool = False
     ) -> None:
+        if song.video_id.startswith("channel:"):
+            self._open_channel(song)
+            return
         log_video(f"play_song id={song.video_id} title={song.title}")
         # ручной запуск: даём загрузке и потоку ещё один шанс
         self._dl_retry_tried.discard(song.video_id)
