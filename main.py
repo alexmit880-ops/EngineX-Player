@@ -2287,13 +2287,49 @@ def apply_dark_palette(app) -> None:
 LIGHT_START_HOUR = 7
 LIGHT_END_HOUR = 19
 
+THEME_MODES = ("auto", "content", "dark", "light", "youtube", "rutube", "soundcloud")
+
+# Фирменные темы: палитры сняты с самих сайтов (тёмные варианты).
+BRAND_THEMES: dict[str, dict[str, str]] = {
+    "youtube": {  # youtube.com dark: #0f0f0f / #212121, акцент красный
+        "window": "#0f0f0f",
+        "base": "#212121",
+        "alt": "#272727",
+        "button": "#272727",
+        "text": "#f1f1f1",
+        "placeholder": "#808080",
+        "accent": "#ff0000",
+        "accent_rgb": "255,0,0",
+    },
+    "rutube": {  # rutube.ru dark2021: primary #0c0c0e, menuBg #1c232b, accent #00a1e7
+        "window": "#0c0c0e",
+        "base": "#1c232b",
+        "alt": "#212932",
+        "button": "#29333d",
+        "text": "#ffffff",
+        "placeholder": "#889baf",
+        "accent": "#00a1e7",
+        "accent_rgb": "0,161,231",
+    },
+    "soundcloud": {  # soundcloud.com: чёрный фон плеера, фирменный оранжевый #ff5500
+        "window": "#111111",
+        "base": "#1a1a1a",
+        "alt": "#222222",
+        "button": "#262626",
+        "text": "#f2f2f2",
+        "placeholder": "#808080",
+        "accent": "#ff5500",
+        "accent_rgb": "255,85,0",
+    },
+}
+
 
 def resolve_theme(mode: str, hour: Optional[int] = None) -> bool:
     """True - светлая тема. auto: светлая с 07:00 до 19:00."""
     mode = str(mode or "auto").lower()
     if mode == "light":
         return True
-    if mode == "dark":
+    if mode == "dark" or mode == "content" or mode in BRAND_THEMES:
         return False
     if hour is None:
         import datetime
@@ -2302,10 +2338,39 @@ def resolve_theme(mode: str, hour: Optional[int] = None) -> bool:
     return LIGHT_START_HOUR <= int(hour) < LIGHT_END_HOUR
 
 
-def apply_palette_theme(app, light: bool) -> None:
-    """Палитра приложения: тёмная или светлая (без неё виджеты светятся системным)."""
+def brand_for_song(song) -> Optional[str]:
+    """Фирменная тема по источнику трека (None - обычная тёмная)."""
+    if song is None:
+        return None
+    source = (getattr(song, "source", "") or "").lower()
+    video_id = getattr(song, "video_id", "") or ""
+    if source == "rutube" or video_id.startswith("rutube:"):
+        return "rutube"
+    if source == "soundcloud" or video_id.startswith("soundcloud:"):
+        return "soundcloud"
+    if source == "youtube":
+        return "youtube"
+    return None
+
+
+def apply_palette_theme(app, light: bool, brand: Optional[str] = None) -> None:
+    """Палитра приложения: тёмная, светлая или фирменная (без неё виджеты светятся системным)."""
     palette = app.palette()
-    if light:
+    brand_colors = BRAND_THEMES.get(brand or "")
+    if brand_colors:
+        colors = {
+            QPalette.ColorRole.Window: brand_colors["window"],
+            QPalette.ColorRole.WindowText: brand_colors["text"],
+            QPalette.ColorRole.Base: brand_colors["base"],
+            QPalette.ColorRole.AlternateBase: brand_colors["alt"],
+            QPalette.ColorRole.Text: brand_colors["text"],
+            QPalette.ColorRole.Button: brand_colors["button"],
+            QPalette.ColorRole.ButtonText: brand_colors["text"],
+            QPalette.ColorRole.ToolTipBase: brand_colors["alt"],
+            QPalette.ColorRole.ToolTipText: brand_colors["text"],
+            QPalette.ColorRole.PlaceholderText: brand_colors["placeholder"],
+        }
+    elif light:
         colors = {
             QPalette.ColorRole.Window: "#f5f5f7",
             QPalette.ColorRole.WindowText: "#17171c",
@@ -2338,10 +2403,36 @@ def apply_palette_theme(app, light: bool) -> None:
 
 _THEME_ORIGINALS: dict[int, str] = {}
 _THEME_LIGHT = False
+_THEME_BRAND: Optional[str] = None
 
 
-def theme_transform_css(css: str, light: bool) -> str:
-    """Тёмный QSS -> светлый. Белый текст на градиентах/акцентах не трогаем."""
+def theme_transform_css(
+    css: str, light: bool = False, brand: Optional[str] = None
+) -> str:
+    """Тёмный QSS -> светлый или фирменный. Белый текст на градиентах не трогаем."""
+    brand = brand or _THEME_BRAND
+    palette = BRAND_THEMES.get(brand or "")
+    if palette is not None:
+        if not css:
+            return css
+        replacements = [
+            ("#0f0f11", palette["window"]),
+            ("#121216", palette["window"]),
+            ("#1a1a1e", palette["alt"]),
+            ("#1a1a20", palette["base"]),
+            ("#23232b", palette["button"]),
+            ("#2d2d38", palette["alt"]),
+            ("#2e2e39", palette["alt"]),
+            ("#3a3a47", palette["button"]),
+            ("#f4f4f7", palette["text"]),
+            ("#f43f5e", palette["accent"]),
+            ("#ff2d55", palette["accent"]),
+            ("rgba(244,63,94,", f"rgba({palette['accent_rgb']},"),
+        ]
+        out = css
+        for old, new in replacements:
+            out = out.replace(old, new)
+        return out
     if not css or not light:
         return css
     keep_white = any(
@@ -2386,10 +2477,12 @@ def theme_transform_css(css: str, light: bool) -> str:
     return out
 
 
-def apply_theme_to_tree(root, light: bool) -> None:
+def apply_theme_to_tree(root, light: bool = False, brand: Optional[str] = None) -> None:
     """Применяет тему ко всем виджетам дерева (оригиналы - тёмные стили)."""
-    global _THEME_LIGHT
+    global _THEME_LIGHT, _THEME_BRAND
     _THEME_LIGHT = bool(light)
+    if brand is not None:
+        _THEME_BRAND = brand if brand in BRAND_THEMES else None
     widgets = [root, *root.findChildren(QWidget)]
     for widget in widgets:
         try:
@@ -2400,9 +2493,16 @@ def apply_theme_to_tree(root, light: bool) -> None:
             continue
         key = id(widget)
         original = _THEME_ORIGINALS.get(key)
-        if original is None or (
-            current != original and current != theme_transform_css(original, True)
-        ):
+        variants = (
+            [original, theme_transform_css(original or "", True)]
+            + [
+                theme_transform_css(original or "", False, name)
+                for name in BRAND_THEMES
+            ]
+            if original
+            else []
+        )
+        if original is None or current not in variants:
             original = current
             _THEME_ORIGINALS[key] = original
         transformed = theme_transform_css(original, light)
@@ -4197,9 +4297,7 @@ def _is_bot_wall_error(error) -> bool:
 def _yt_cookie_mode() -> str:
     try:
         mode = str(
-            QSettings("SubQ", "YouTubeMusicWidget").value(
-                "youtube_cookies", "auto"
-            )
+            QSettings("SubQ", "YouTubeMusicWidget").value("youtube_cookies", "auto")
             or "auto"
         ).lower()
     except Exception:
@@ -4503,15 +4601,11 @@ def _download_url_file(url: str, target: Path) -> bool:
                             received += len(chunk)
                 offset += received
                 if expected and received < expected:
-                    log_video(
-                        f"invidious download short: {received}/{expected} bytes"
-                    )
+                    log_video(f"invidious download short: {received}/{expected} bytes")
                     continue  # докачаем со сдвигом offset
                 return target.exists() and target.stat().st_size > 0
         except Exception as exc:
-            log_video(
-                f"invidious download interrupted at {offset}: {str(exc)[:140]}"
-            )
+            log_video(f"invidious download interrupted at {offset}: {str(exc)[:140]}")
             if "403" in str(exc):
                 offset = 0
                 with contextlib.suppress(OSError):
@@ -4537,9 +4631,7 @@ def _download_via_invidious(
         if isinstance(f, dict) and f.get("url")
     ]
     if kind == "audio":
-        audios = [
-            f for f in adaptive if str(f.get("type") or "").startswith("audio/")
-        ]
+        audios = [f for f in adaptive if str(f.get("type") or "").startswith("audio/")]
         if not audios:
             return None
         best = max(audios, key=lambda f: int(f.get("bitrate") or 0))
@@ -5218,9 +5310,7 @@ def download_video(
         raise
     found = _find_video_file(out_dir_p, name)
     if found is None and site in ("youtube", "music"):
-        return _download_via_invidious(
-            video_id, out_dir_p, name, "video", max_height
-        )
+        return _download_via_invidious(video_id, out_dir_p, name, "video", max_height)
     return str(found) if found is not None else None
 
 
@@ -5485,9 +5575,7 @@ def download_audio_original(
     except Exception as exc:
         log_video(f"audio download via yt-dlp failed: {str(exc)[:160]}")
         if is_youtube:
-            fallback = _download_via_invidious(
-                video_id, out_dir_p, name, "audio"
-            )
+            fallback = _download_via_invidious(video_id, out_dir_p, name, "audio")
             if fallback:
                 log_video(f"audio via invidious fallback: {video_id}")
                 prune_audio_cache(out_dir_p)
@@ -6434,6 +6522,8 @@ class MpvAudioPlayer(QObject):
             self._engine.clear_playlist()
 
     def play_file(self, path: str) -> bool:
+        if not path.startswith(("http://", "https://")) and not Path(path).exists():
+            return False  # локального файла нет - не делаем вид, что играем
         engine = self._ensure_engine()
         if engine is None:
             return False
@@ -6709,8 +6799,8 @@ class SongRow(QFrame):
         self.btn_more.clicked.connect(self._show_actions)
         self.btn_more.hide()
         lay.addWidget(self.btn_more)
-        if _THEME_LIGHT:
-            apply_theme_to_tree(self, True)
+        if _THEME_LIGHT or _THEME_BRAND:
+            apply_theme_to_tree(self, _THEME_LIGHT)
 
     def _show_actions(self) -> None:
         menu = QMenu(self)
@@ -8819,6 +8909,8 @@ class LyricsScreen(QWidget):
 
     def _on_media_status(self, status) -> None:
         log_video(f"media_status={status.name}")
+        if self._video_stopping:
+            return  # после stop поздние статусы не должны снова показать видео
         if status in (
             QMediaPlayer.MediaStatus.LoadedMedia,
             QMediaPlayer.MediaStatus.BufferedMedia,
@@ -10555,10 +10647,13 @@ class MusicWidget(QMainWindow):
         self._theme_mode = str(
             self.settings.value("theme_mode", "auto") or "auto"
         ).lower()
-        if self._theme_mode not in ("auto", "dark", "light"):
+        if self._theme_mode not in THEME_MODES:
             self._theme_mode = "auto"
         self._theme_light = resolve_theme(self._theme_mode)
-        self._apply_theme(self._theme_light)
+        self._apply_theme(
+            self._theme_light,
+            self._theme_mode if self._theme_mode in BRAND_THEMES else None,
+        )
         self._theme_timer = QTimer(self)
         self._theme_timer.setInterval(60_000)
         self._theme_timer.timeout.connect(self._check_theme_auto)
@@ -11550,15 +11645,35 @@ class MusicWidget(QMainWindow):
             f"ui dpr={dpr} logical_dpi={dpi} window={self.width()}x{self.height()}"
         )
 
-    def _apply_theme(self, light: bool) -> None:
-        """Применяет тёмную/светлую тему ко всему окну."""
+    def _apply_theme(self, light: bool, brand: Optional[str] = None) -> None:
+        """Применяет тёмную/светлую/фирменную тему ко всему окну."""
         self._theme_light = bool(light)
+        self._theme_brand = brand if brand in BRAND_THEMES else None
         app = QApplication.instance()
         if app is not None:
-            apply_palette_theme(app, self._theme_light)
+            apply_palette_theme(app, self._theme_light, self._theme_brand)
         self._apply_style()
-        apply_theme_to_tree(self, self._theme_light)
+        # "" вместо None: в apply_theme_to_tree None значит «бренд не задан, сохранить»
+        apply_theme_to_tree(self, self._theme_light, self._theme_brand or "")
         refresh_all_icons()
+
+    def _cycle_theme(self) -> None:
+        """Ctrl+Shift+T: следующая тема по кругу (выбор сохраняется)."""
+        order = (
+            "auto",
+            "content",
+            "dark",
+            "youtube",
+            "rutube",
+            "soundcloud",
+            "light",
+        )
+        current = getattr(self, "_theme_mode", "auto")
+        try:
+            nxt = order[(order.index(current) + 1) % len(order)]
+        except ValueError:
+            nxt = "dark"
+        self._set_theme_mode(nxt)
 
     def _check_theme_auto(self) -> None:
         """Раз в минуту: авто-тема по часу + дорисовка новых виджетов."""
@@ -11572,9 +11687,19 @@ class MusicWidget(QMainWindow):
     def _set_theme_mode(self, mode: str) -> None:
         self._theme_mode = mode
         self.settings.setValue("theme_mode", mode)
-        self._apply_theme(resolve_theme(mode))
-        labels = {"auto": "Авто (07–19 светлая)", "dark": "Тёмная", "light": "Светлая"}
+        self._apply_theme(resolve_theme(mode), mode if mode in BRAND_THEMES else None)
+        labels = {
+            "auto": "Авто (07–19 светлая)",
+            "content": "Авто по контенту",
+            "dark": "Тёмная",
+            "light": "Светлая",
+            "youtube": "YouTube",
+            "rutube": "Rutube",
+            "soundcloud": "SoundCloud",
+        }
         self.lbl_status.setText(f"Тема: {labels.get(mode, mode)}")
+        if mode == "content":
+            self._apply_content_theme()
 
     def _apply_style(self) -> None:
         self.setStyleSheet(
@@ -11878,7 +12003,16 @@ class MusicWidget(QMainWindow):
             results_list._rebuild()
         log_video(f"kind hint {kind} for {song.video_id}")
 
+    def _apply_content_theme(self, song=None) -> None:
+        """Автотема по контенту: источник текущего трека выбирает тему."""
+        if getattr(self, "_theme_mode", None) != "content":
+            return
+        brand = brand_for_song(song if song is not None else self.current_song)
+        if brand != getattr(self, "_theme_brand", None) or self._theme_light:
+            self._apply_theme(False, brand)
+
     def _remember_played(self, song: Song) -> None:
+        self._apply_content_theme(song)
         self._play_history = push_played(self._play_history, song)
         self._save_play_history()
         now_iso = __import__("datetime").datetime.now().isoformat(timespec="seconds")
@@ -12327,10 +12461,17 @@ class MusicWidget(QMainWindow):
             and QApplication.activeModalWidget() is None
         ):
             focus = QApplication.focusWidget()
-            # T не отбираем только у текстовых полей: театр работает и с видео
+            mods = event.modifiers()
             if (
-                not isinstance(focus, (QLineEdit, QTextEdit))
+                (mods & Qt.KeyboardModifier.ControlModifier)
+                and (mods & Qt.KeyboardModifier.ShiftModifier)
                 and _is_physical_letter(event, "T")
+            ):
+                self._cycle_theme()
+                return True
+            # T не отбираем только у текстовых полей: театр работает и с видео
+            if not isinstance(focus, (QLineEdit, QTextEdit)) and _is_physical_letter(
+                event, "T"
             ):
                 self._toggle_theater()
                 return True
@@ -12820,7 +12961,8 @@ class MusicWidget(QMainWindow):
             if (
                 video_id not in self._dl_retry_tried
                 and not _is_bot_wall_error(error)
-                and song.source in (
+                and song.source
+                in (
                     "youtube",
                     "soundcloud",
                     "rutube",
@@ -14517,7 +14659,11 @@ class MusicWidget(QMainWindow):
         theme_menu = menu.addMenu("Тема")
         for key, label in (
             ("auto", "Авто (07–19 светлая)"),
-            ("dark", "Тёмная"),
+            ("content", "Авто по контенту"),
+            ("dark", "Текущая тёмная"),
+            ("youtube", "YouTube"),
+            ("rutube", "Rutube"),
+            ("soundcloud", "SoundCloud"),
             ("light", "Светлая"),
         ):
             action = theme_menu.addAction(label)
@@ -14646,6 +14792,8 @@ class MusicWidget(QMainWindow):
             "<tr><td><b>M</b></td><td>выключить звук</td></tr>"
             "<tr><td><b>C</b></td><td>субтитры и текст песни</td></tr>"
             "<tr><td><b>T</b></td><td>театральный режим</td></tr>"
+            "<tr><td><b>Ctrl+Shift+T</b></td><td>сменить тему по кругу "
+            "(выбор сохраняется)</td></tr>"
             "<tr><td><b>F / двойной клик</b></td><td>полный экран вкл/выкл</td></tr>"
             "<tr><td><b>Esc</b></td><td>выйти из полного экрана</td></tr>"
             "<tr><td><b>&larr; / &rarr;</b></td><td>видео: -5/+5 с; иначе "

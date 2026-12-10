@@ -1578,9 +1578,7 @@ def test_video_enabled_by_default_and_migration():
     assert main._initial_video_enabled(legacy) is True
     assert legacy.data["video_enabled"] == "true"
     # ручное отключение после миграции остаётся в силе
-    off = FakeSettings(
-        {"video_enabled": "false", "video_enabled_default_v2": "true"}
-    )
+    off = FakeSettings({"video_enabled": "false", "video_enabled_default_v2": "true"})
     assert main._initial_video_enabled(off) is False
 
 
@@ -1687,7 +1685,12 @@ def test_media_formats_filters_storyboards():
     """Медиаформаты без storyboard mhtml-заглушек и безпустых URL."""
     info = {
         "formats": [
-            {"url": "http://x/sb", "protocol": "mhtml", "vcodec": "none", "acodec": "none"},
+            {
+                "url": "http://x/sb",
+                "protocol": "mhtml",
+                "vcodec": "none",
+                "acodec": "none",
+            },
             {"url": "http://x/v", "vcodec": "avc1", "acodec": "none"},
             {"url": "http://x/a", "vcodec": "none", "acodec": "opus"},
             {"vcodec": "avc1"},
@@ -1746,9 +1749,10 @@ def test_is_bot_wall_error():
 def test_localize_invidious_url():
     """Companion-хост инстанса переписывается на основной; прочие URL не трогаем."""
     companion = "https://yt-comp3.example.com/videoplayback?ip=1.2.3.4&x=1"
-    assert main._localize_invidious_url(
-        companion, "https://yt.example.com"
-    ) == "https://yt.example.com/videoplayback?ip=1.2.3.4&x=1"
+    assert (
+        main._localize_invidious_url(companion, "https://yt.example.com")
+        == "https://yt.example.com/videoplayback?ip=1.2.3.4&x=1"
+    )
     google = "https://rr5---sn.googlevideo.com/videoplayback?x=1"
     assert main._localize_invidious_url(google, "https://yt.example.com") == google
 
@@ -2457,6 +2461,38 @@ def test_resolve_theme_auto_hours():
     assert main.resolve_theme("dark", 12) is False
     assert main.resolve_theme("light", 0) is True
     assert main.resolve_theme("bogus", 12) is True
+
+
+def test_brand_theme_transform():
+    """Фирменные темы: фоны и акценты сайтов, resolve всегда тёмный."""
+    css = "QWidget { background:#0f0f11; } #x { background:#1a1a20; color:#f43f5e; }"
+    yt = main.theme_transform_css(css, False, "youtube")
+    assert "#0f0f0f" in yt and "#212121" in yt and "#ff0000" in yt
+    rt = main.theme_transform_css(css, False, "rutube")
+    assert "#0c0c0e" in rt and "#1c232b" in rt and "#00a1e7" in rt
+    sc = main.theme_transform_css(css, False, "soundcloud")
+    assert "#ff5500" in sc and "#1a1a1a" in sc
+    assert main.resolve_theme("youtube", 12) is False
+    assert main.resolve_theme("rutube", 12) is False
+    assert main.resolve_theme("soundcloud", 12) is False
+    assert main.resolve_theme("content", 12) is False
+    assert "content" in main.THEME_MODES
+
+
+def test_brand_for_song():
+    """Автотема по контенту: источник трека -> фирменная тема."""
+    assert main.brand_for_song(Song("1", "t", source="youtube")) == "youtube"
+    assert main.brand_for_song(Song("1", "t", source="rutube")) == "rutube"
+    assert main.brand_for_song(Song("1", "t", source="soundcloud")) == "soundcloud"
+    assert main.brand_for_song(Song("rutube:x", "t")) == "rutube"
+    assert main.brand_for_song(Song("1", "t", source="radio")) is None
+    assert main.brand_for_song(None) is None
+
+
+def test_mpv_audio_player_missing_local_file(qapp):
+    """Несуществующий локальный файл: play_file честно возвращает False."""
+    player = main.MpvAudioPlayer()
+    assert player.play_file("definitely_missing_qa_file.mp3") is False
 
 
 def test_theme_transform_css():
