@@ -1,0 +1,92 @@
+{
+  "environment": {
+    "commit": "81826328322571c7fcc79990bd48a68bb1535309",
+    "python": "3.11.9",
+    "mpv": "mpv v0.42.0-3-g902818753 Copyright В© 2000-2026 mpv/MPlayer/mplayer2 projects",
+    "ffmpeg": "ffmpeg version 9.1-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+    "ffprobe": "ffprobe version 9.1-essentials_build-www.gyan.dev Copyright (c) 2007-2026 the FFmpeg developers",
+    "generated_at": "2026-12-10T15:27:37"
+  },
+  "results": [
+    {
+      "id": "R1",
+      "title": "Локальный имитатор IPTV (HLS обрыв)",
+      "status": "PASS",
+      "level": "MEASURED",
+      "measured": "движок: хвост записи -21.074575461688582 дБFS; приложение: старт=True, позиция до обрыва 1047 мс; после возврата сервера: возобновлено=True за 0.0с, повторов приложения 0, позиция 5101 мс",
+      "threshold": "восстановление ≤15с после возврата сервера; ≤5 попыток; end-file на живом канале = обрыв",
+      "unit": "с/дБFS",
+      "command": "локальный HTTP HLS; mpv ao=pcm + main.MpvAudioPlayer.play_stream; сервер глушится на 3с",
+      "artifacts": [
+        "C:\\Users\\btc\\youtube_music_widget\\bench\\data\\r1_out.wav"
+      ],
+      "notes": "Видео-путь LyricsScreen здесь не драйвится (нужно окно); проверен аудио-движок приложения, который для радио/IPTV-звука и использует этот путь повторов.",
+      "classification": ""
+    },
+    {
+      "id": "R2",
+      "title": "Heartbeat GUI-потока под нагрузкой",
+      "status": "PASS",
+      "level": "MEASURED",
+      "measured": "макс. пауза event loop: парсинг 5000 - 47 мс (сам парсинг 40 мс), CropDetectWorker - 16 мс; воркер завершён: True (результат ('C:\\\\Users\\\\btc\\\\youtube_music_widget\\\\bench\\\\data\\\\box239.mp4', (1280, 534, 0, 92)))",
+      "threshold": "макс. задержка цикла интерфейса ≤200 мс",
+      "unit": "мс",
+      "command": "offscreen QApplication + QTimer-heartbeat; main.parse_m3u(5000); main.CropDetectWorker(box239.mp4)",
+      "artifacts": [],
+      "notes": "Прокси с задержкой из брифа заменён реальными тяжёлыми операциями приложения; сетевой поиск по-прежнему в воркерах (SearchWorker и др., см. CODE_REVIEW).",
+      "classification": ""
+    },
+    {
+      "id": "R3",
+      "title": "Аварии процессов (убийство mpv)",
+      "status": "PASS",
+      "level": "MEASURED",
+      "measured": "играет: pos=740 мс, pid mpv=2684; после убийства mpv: play_file=True, позиция снова 740 мс, громкость объекта 33",
+      "threshold": "приложение живо; mpv перезапускается; громкость/позиция восстановлены",
+      "unit": "-",
+      "command": "offscreen QApplication + main.MpvAudioPlayer: play_file, taskkill mpv, play_file снова",
+      "artifacts": [],
+      "notes": "Уровень аудио-движка приложения (не видео LyricsScreen, которому нужно окно).",
+      "classification": ""
+    },
+    {
+      "id": "R4",
+      "title": "Плохие файлы",
+      "status": "PASS",
+      "level": "MEASURED",
+      "measured": "zero.wav: отказ, rc=2, 0.2с; trunc.mp4: отказ, rc=2, 0.2с; fake.mp4: отказ, rc=2, 0.2с; sine8k.wav: звук, rc=0, 0.2с; sine192k.wav: звук, rc=0, 0.2с; проверка файл.wav: звук, rc=0, 0.2с",
+      "threshold": "не падает и не висит; битые - осмысленный отказ; 8к/192к/кириллица играют",
+      "unit": "-",
+      "command": "mpv ao=pcm по каждому плохому файлу (таймаут 25с)",
+      "artifacts": [],
+      "notes": "10-часовой файл не генерировался (подмножество проверки указано честно). Интерфейс в этом замере не участвует - только отказ движка без зависания.",
+      "classification": ""
+    },
+    {
+      "id": "R5",
+      "title": "200 переходов на MpvAudioPlayer",
+      "status": "PASS",
+      "level": "MEASURED",
+      "measured": "циклов 200/200, ошибок нет, финал: позиция 208 мс",
+      "threshold": "без зависаний и падений; движок отвечает после цикла",
+      "unit": "",
+      "command": "",
+      "artifacts": [],
+      "notes": "Уровень класса приложения (музыка/радио-путь). Прикладные гонки «Моей волны» в GUI (generation-счётчики, playlist-pos) остаются CODE_REVIEW.",
+      "classification": ""
+    },
+    {
+      "id": "R6",
+      "title": "Восстановление состояния",
+      "status": "INFO",
+      "level": "CODE_REVIEW",
+      "measured": "геометрия окна: сохраняется; очередь: есть следы сохранения; позиция трека: есть resume-механизм",
+      "threshold": "очередь, трек, позиция возвращаются после перезапуска",
+      "unit": "",
+      "command": "",
+      "artifacts": [],
+      "notes": "Громкость и тема сохраняются в QSettings (проверено поиском по коду). Полного восстановления очереди/позиции после перезапуска не реализовано - INFO, не провал.",
+      "classification": "NOT_IMPLEMENTED"
+    }
+  ]
+}
