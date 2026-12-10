@@ -1192,7 +1192,11 @@ def test_parse_rutube_categories():
         {"id": 2, "name": "Авто-мото"},
     ]
     picks = main.parse_rutube_categories(data)
-    assert [pick["id"] for pick in picks] == ["rutube-cat:6", "rutube-cat:4", "rutube-cat:2"]
+    assert [pick["id"] for pick in picks] == [
+        "rutube-cat:6",
+        "rutube-cat:4",
+        "rutube-cat:2",
+    ]
     assert picks[0] == {
         "id": "rutube-cat:6",
         "title": "Музыка",
@@ -1247,6 +1251,7 @@ def test_songs_from_soundcloud_entries():
 
 def test_home_pick_worker_dispatch(monkeypatch):
     """Воркер подборок ходит в нужный источник по source."""
+
     class FakeService:
         def get_playlist_songs(self, playlist_id, limit=50):
             return [main.Song(playlist_id, "YT")]
@@ -1263,7 +1268,11 @@ def test_home_pick_worker_dispatch(monkeypatch):
     )
     cases = [
         ({"id": "y", "source": "youtube", "load_id": "PL"}, "y", "YT"),
-        ({"id": "rutube-cat:6", "source": "rutube", "load_id": "6"}, "rutube-cat:6", "RT"),
+        (
+            {"id": "rutube-cat:6", "source": "rutube", "load_id": "6"},
+            "rutube-cat:6",
+            "RT",
+        ),
         (
             {"id": "soundcloud-set:u", "source": "soundcloud", "load_id": "u"},
             "soundcloud-set:u",
@@ -1900,7 +1909,7 @@ def test_karaoke_text():
 
 
 def test_lookup_lrclib(monkeypatch):
-    """LRCLIB: берём первую запись с синхронизированным текстом."""
+    """LRCLIB: принимаем только совпавших по артисту/названию/длительности (±3 с)."""
 
     class Response:
         def raise_for_status(self):
@@ -1909,12 +1918,60 @@ def test_lookup_lrclib(monkeypatch):
         def json(self):
             return [
                 {"syncedLyrics": None},
-                {"syncedLyrics": "[00:01.00] Раз\n[00:03.00] Два"},
+                {
+                    "syncedLyrics": "[00:01.00] Раз\n[00:03.00] Два",
+                    "artistName": "A",
+                    "trackName": "T",
+                    "duration": 101,
+                },
             ]
 
     monkeypatch.setattr(main.requests, "get", lambda *a, **k: Response())
     assert main.lookup_lrclib("A", "T", 100) == [(1.0, "Раз"), (3.0, "Два")]
     assert main.lookup_lrclib("", "T") == []
+    # чужая длительность - отказ даже при совпадшем артисте
+    monkeypatch.setattr(
+        main.requests,
+        "get",
+        lambda *a, **k: _LrcResp(
+            [
+                {
+                    "syncedLyrics": "[00:01.00] Чужая",
+                    "artistName": "A",
+                    "trackName": "T",
+                    "duration": 260,
+                }
+            ]
+        ),
+    )
+    assert main.lookup_lrclib("A", "T", 100) == []
+    # slowed: времена масштабируются по отношению длительностей (300/200 = 10 -> 15)
+    monkeypatch.setattr(
+        main.requests,
+        "get",
+        lambda *a, **k: _LrcResp(
+            [
+                {
+                    "syncedLyrics": "[00:10.00] Медленно",
+                    "artistName": "A",
+                    "trackName": "T",
+                    "duration": 200,
+                }
+            ]
+        ),
+    )
+    assert main.lookup_lrclib("A", "T (Slowed Down)", 300) == [(15.0, "Медленно")]
+
+
+class _LrcResp:
+    def __init__(self, items):
+        self._items = items
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return self._items
 
 
 def test_parse_cropdetect():

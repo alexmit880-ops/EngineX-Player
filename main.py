@@ -3027,16 +3027,80 @@ def info_lookup() -> InfoLookup:
     return _INFO_LOOKUP
 
 
+def _norm_track_name(value: str) -> str:
+    """Нормализация имени для сверки: без feat-хвостов, знаков и регистра."""
+    import re
+
+    text = re.sub(
+        r"\s+(feat\.?|ft\.?|featuring)\b.*$", "", str(value or ""), flags=re.I
+    )
+    text = re.sub(r"[^\w\s]", " ", text, flags=re.U)
+    return " ".join(text.lower().split())
+
+
+def _titles_match(item_title: str, title: str) -> bool:
+    """Совпадает ли название из LRCLIB с названием трека (без скобочных уточнений)."""
+    import re
+
+    base = re.sub(r"[\(\[].*?[\)\]]", " ", str(title or ""))
+    wanted = _norm_track_name(base)
+    got = _norm_track_name(item_title)
+    if not wanted or not got:
+        return False
+    return wanted == got or wanted.startswith(got) or got.startswith(wanted)
+
+
+def _lrclib_accept(item: dict, artist: str, title: str, duration_s: int) -> float:
+    """Принимаем ли synced-текст этого элемента; вернуть масштаб времени (1.0 или темп).
+
+    Строго: совпадение артиста и названия обязательно. Длительность должна
+    отличаться не больше чем на 3 с, иначе - только slowed/sped-версии,
+    где времена пересчитываются по отношению длительностей.
+    """
+    import re
+
+    if not _norm_track_name(item.get("artistName") or ""):
+        return 0.0
+    wanted_artist = _norm_track_name(artist)
+    got_artist = _norm_track_name(item.get("artistName") or "")
+    artist_ok = (
+        wanted_artist == got_artist
+        or wanted_artist in got_artist
+        or got_artist in wanted_artist
+    )
+    if not artist_ok:
+        return 0.0
+    if not _titles_match(item.get("trackName") or "", title):
+        return 0.0
+    try:
+        item_duration = float(item.get("duration") or 0)
+    except (TypeError, ValueError):
+        item_duration = 0.0
+    if duration_s > 0 and item_duration > 0:
+        if abs(item_duration - duration_s) <= 3.0:
+            return 1.0
+        tempo = re.search(r"slow|sped|nightcore|daycore", str(title or ""), re.I)
+        if tempo:
+            ratio = duration_s / item_duration
+            if 0.5 <= ratio <= 2.0:
+                return ratio
+        return 0.0
+    return 1.0
+
+
 def lookup_lrclib(artist: str, title: str, duration_s: int = 0) -> list:
-    """Синхронизированный текст из LRCLIB: [(секунды, строка)]."""
+    """Синхронизированный текст из LRCLIB: [(секунды, строка)].
+
+    Принимается только элемент с совпадающими артистом/названием и длительностью
+    (±3 с); для slowed/sped времена масштабируются по отношению длительностей.
+    """
     if not artist or not title:
         return []
     queries: list[dict] = []
-    if artist:
-        params = {"artist_name": artist, "track_name": title}
-        if duration_s > 0:
-            params["duration"] = int(duration_s)
-        queries.append(params)
+    params = {"artist_name": artist, "track_name": title}
+    if duration_s > 0:
+        params["duration"] = int(duration_s)
+    queries.append(params)
     queries.append({"q": title})
     for params in queries:
         try:
@@ -3054,8 +3118,14 @@ def lookup_lrclib(artist: str, title: str, duration_s: int = 0) -> list:
             if not isinstance(item, dict):
                 continue
             synced = item.get("syncedLyrics")
-            if synced:
-                return parse_lrc(synced)
+            if not synced:
+                continue
+            scale = _lrclib_accept(item, artist, title, int(duration_s or 0))
+            if scale > 0:
+                lines = parse_lrc(synced)
+                if scale != 1.0:
+                    lines = [(moment * scale, text) for moment, text in lines]
+                return lines
     return []
 
 

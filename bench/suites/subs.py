@@ -231,46 +231,67 @@ def s3(ctx: Ctx) -> dict:
 
 
 def s4(ctx: Ctx) -> dict:
-    # проверка по коду: приём LRCLIB (main._on_lrclib_loaded) и поиск (lookup_lrclib)
-    src = ctx.app.__file__
-    text = open(src, encoding="utf-8").read()
-    accept_block = ""
-    marker = "def _on_lrclib_loaded"
-    idx = text.find(marker)
-    if idx >= 0:
-        accept_block = text[idx : idx + 700]
-    has_duration_check = (
-        "длительн" in accept_block
-        or "duration" in accept_block.lower().split("def _on_lrclib_loaded")[0][-200:]
-    )
-    title_only = '{"q": title}' in text or '"q": title' in text
-    first_synced = "if synced:" in text
-    slowed_handling = "slowed" in text.lower() or "sped up" in text.lower()
-    problems = []
-    if not has_duration_check:
-        problems.append("приём не сверяет длительность трека с ответом LRCLIB")
-    if title_only:
-        problems.append(
-            "второй запрос идёт только по названию (без артиста и длительности)"
-        )
-    if first_synced:
-        problems.append(
-            "берётся первый syncedLyrics без проверки совпадения артиста/длительности"
-        )
-    if not slowed_handling:
-        problems.append("обработки slowed/sped up (пересчёт или отказ) в коде нет")
-    ok = not problems
+    """Фикстуры без сети: подменяем requests.get, гоняем настоящий lookup_lrclib."""
+    app = ctx.app
+
+    class Resp:
+        def __init__(self, items):
+            self._items = items
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._items
+
+    def run_case(first_items, second_items, artist, title, duration_s):
+        def fake_get(*a, **k):
+            params = k.get("params") or {}
+            return Resp(first_items if "artist_name" in params else second_items)
+
+        original = app.requests.get
+        app.requests.get = fake_get
+        try:
+            return app.lookup_lrclib(artist, title, duration_s)
+        finally:
+            app.requests.get = original
+
+    def item(duration, artist_name="Artist", track="Song", moment="00:10.00", line="Строка"):
+        return {
+            "syncedLyrics": f"[{moment}]{line}",
+            "artistName": artist_name,
+            "trackName": track,
+            "duration": duration,
+        }
+
+    cases = [
+        ("точное совпадение", [item(201)], [], "Artist", "Song", 200, [(10.0, "Строка")]),
+        ("длительность +60с", [item(260)], [item(260)], "Artist", "Song", 200, []),
+        ("чужой артист", [item(200, "Other")], [item(200, "Other")], "Artist", "Song", 200, []),
+        ("чужое название", [item(200, track="Other Song")], [item(200, track="Other Song")], "Artist", "Song", 200, []),
+        ("спасение по названию", [], [item(199)], "Artist", "Song", 200, [(10.0, "Строка")]),
+        ("slowed x1.5", [item(200)], [], "Artist", "Song (Slowed Down)", 300, [(15.0, "Строка")]),
+        ("sped x0.5", [item(200)], [], "Artist", "Song (Sped Up)", 100, [(5.0, "Строка")]),
+        ("slowed абсурд x4.5", [item(200)], [item(200)], "Artist", "Song (Slowed Down)", 900, []),
+        ("без длительности у трека артист ок", [item(200)], [], "Artist", "Song", 0, [(10.0, "Строка")]),
+    ]
+    details = []
+    ok = True
+    for name, first_items, second_items, artist, title, duration_s, expected in cases:
+        got = run_case(first_items, second_items, artist, title, duration_s)
+        good = got == expected
+        ok = ok and good
+        details.append(f"{name}: {'OK' if good else f'ОЖИД {expected} ПОЛУЧ {got}'}")
     return rec(
         "S4",
         "Правила приёма текстов LRCLIB",
         "PASS" if ok else "FAIL",
-        level="CODE_REVIEW",
-        measured="; ".join(problems) if problems else "проверки есть",
-        threshold="отброс при расхождении длительности >2–3с или чужом исполнителе; slowed - пересчёт или отказ",
+        level="MEASURED",
+        measured="; ".join(details),
+        threshold="отброс при расхождении длительности >3с или чужом артисте/названии; slowed/sped - пересчёт по отношению длительностей или отказ",
         unit="-",
-        command="code review: main.lookup_lrclib (стр. ~3034) и MusicWidget._on_lrclib_loaded (стр. ~14644)",
-        notes="Первый запрос к LRCLIB передаёт длительность как подсказку API, но результат не "
-        "валидируется локально; второй запрос по одному названию может вернуть текст другой песни.",
+        command="фикстуры с подменой requests.get -> main.lookup_lrclib (без сети)",
+        notes="Запрос по одному названию остался запасным, но проходит ту же строгую валидацию.",
         classification="DEFECT" if not ok else "",
     )
 
