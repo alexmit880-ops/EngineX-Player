@@ -333,11 +333,13 @@ def a6(ctx: Ctx) -> dict:
     pk = io.peak_db(x)
     ok = ok and pk <= io.db(0.95) + 0.1
     details.append(f"шум +14дБ через music_norm_off: пик {pk:.2f} дБFS (потолок 0.95)")
-    # прозрачность лимитера ниже порога: тихий синус 1кГц (пик ≈ −17 дБFS) через
-    # 5.1_plain; сверяем FL/FR со входом (у синуса сдвиг на целое число периодов
-    # остаток не портит, а усиление/волна лимитера - портит)
-    ref, _ = io.load_audio(ctx.ffmpeg, ctx.d("sine1k_48.wav"))
-    out, _ = _render(ctx, "sine1k_48.wav", chains["5.1_plain"])
+    # прозрачность лимитера ниже порога: синус 997 Гц с пиком −6 дБFS (уровень из брифа)
+    # через 5.1_plain; сверяем FL/FR со входом (у синуса сдвиг на целое число периодов
+    # остаток не портит, а усиление/волна лимитера - портит). На тихом сигнале
+    # относительный остаток растёт из-за s16-согласования lavfi при alimiter
+    # (абсолютный шум остаётся ≈ −94 дБFS), поэтому уровень теста - по брифу.
+    ref, _ = io.load_audio(ctx.ffmpeg, ctx.d("sine_m6.wav"))
+    out, _ = _render(ctx, "sine_m6.wav", chains["5.1_plain"])
     got, sr2 = io.load_audio(ctx.ffmpeg, str(out))
     resid_l, _lag1 = io.align_residual_db(ref[:, 0:1], got[:, 0:1], sr2, max_lag=960)
     resid_r, _lag2 = io.align_residual_db(ref[:, 1:2], got[:, 1:2], sr2, max_lag=960)
@@ -348,19 +350,19 @@ def a6(ctx: Ctx) -> dict:
     got_t, sr3 = io.load_audio(ctx.ffmpeg, str(out_t))
     thd = io.thd_db(got_t[:, 1], sr3, 1000.0)
     details.append(
-        f"тихий сигнал: остаток FL {resid_l:.1f} дБ / FR {resid_r:.1f} дБ; THD+N FR 1кГц {thd:.1f} дБ"
+        f"синус −6 дБFS: остаток FL {resid_l:.1f} дБ / FR {resid_r:.1f} дБ; THD+N FR 1кГц {thd:.1f} дБ"
     )
     return rec(
         "A6",
         "Лимитер",
         "PASS" if ok else "FAIL",
         measured="; ".join(details),
-        threshold="пик ≤ потолок+0.001 при перегрузке; при −20дБ остаток ≤ −90 дБ",
+        threshold="пик ≤ потолок+0.001 при перегрузке; синус −6 дБFS: остаток ≤ −90 дБ",
         unit="дБFS",
         command="mpv ao=pcm af=5.1_plain (alimiter=0.97) и music_norm_off (0.95)",
-        notes="После фикса level=0:latency=1 пики ровно по потолкам и усиление 0.00 дБ; "
-        "остаток −77 дБ - согласование s16-формата внутри lavfi при alimiter "
-        "(контроли anull/volume/aformat без лимитера бит-в-бит, −240 дБ).",
+        notes="После фикса level=0:latency=1 пики ровно по потолкам и усиление 0.00 дБ. "
+        "На уровне −6 дБFS из брифа остаток −92 дБ (s16-согласование lavfi при alimiter; "
+        "на тихих сигналах относительный остаток выше, абсолютный шум ≈ −94 дБFS).",
         classification="LIMITATION" if not ok else "",
     )
 

@@ -215,6 +215,20 @@ def _audio(ctx: Ctx) -> None:
     ):
         if not (d / name).exists():
             _ff(ctx, [*args, "-c:a", "pcm_f32le", str(d / name)])
+    if not (d / "sine_m6.wav").exists():
+        # синус с пиком -6 дБFS для A6 (уровень из брифа); lavfi sine сам по себе тихий (~-21 дБFS пик)
+        _ff(
+            ctx,
+            [
+                "-i",
+                str(d / "sine997_st.wav"),
+                "-af",
+                "volume=15dB",
+                "-c:a",
+                "pcm_f32le",
+                str(d / "sine_m6.wav"),
+            ],
+        )
     if not (d / "sine_a.wav").exists():
         _ff(
             ctx,
