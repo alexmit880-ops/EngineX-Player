@@ -8,7 +8,7 @@ import sys
 import time
 from ctypes import wintypes
 
-from bench.context import Ctx
+from bench.context import REPORTS, Ctx
 from bench.records import rec
 
 PROCESS_QUERY_INFORMATION = 0x0400
@@ -303,6 +303,107 @@ def p3(ctx: Ctx) -> dict:
               "потери кадров на реальном выводе не измерялись - до --hw статус INCONCLUSIVE.",
         classification="UNKNOWN",
     )
+
+
+def p1_long(ctx: Ctx, hours: float = 2.0) -> dict:
+    """Длинный P1: попеременно видео/музыка (декод без звука и окна), RSS каждую минуту.
+
+    Система удерживается от сна (SetThreadExecutionState) на время прогона;
+    громкость не применима - вывод null. Сэмплы: bench/report/p1-<stamp>/samples.jsonl.
+    """
+    import json as _json
+    from datetime import datetime
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    outdir = REPORTS / f"p1-{stamp}"
+    outdir.mkdir(parents=True, exist_ok=True)
+    samples_path = outdir / "samples.jsonl"
+    kernel32 = ctypes.windll.kernel32
+    es_continuous, es_system = 0x80000000, 0x00000001
+    kernel32.SetThreadExecutionState(es_continuous | es_system)
+    start = time.time()
+    deadline = start + hours * 3600
+    phases = [("video", "h264_1080.mp4"), ("audio", "sine1k_48.wav")]
+    samples: list[tuple[float, str, float]] = []
+    proc = None
+
+    def spawn(name: str, src_name: str):
+        args = [ctx.mpv, "--no-config", "--really-quiet", "--loop=inf"]
+        if name == "video":
+            args += ["--vo=null", "--ao=null", "--hwdec=auto-safe"]
+        else:
+            args += ["--no-video", "--ao=null"]
+        args.append(ctx.d(src_name))
+        return subprocess.Popen(
+            args,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+
+    try:
+        idx = 0
+        while time.time() < deadline:
+            phase_name, src_name = phases[idx % 2]
+            proc = spawn(phase_name, src_name)
+            phase_end = min(deadline, time.time() + 600)
+            while time.time() < phase_end:
+                kernel32.SetThreadExecutionState(es_continuous | es_system)
+                rss = _rss_mb(proc.pid)
+                elapsed = time.time() - start
+                if rss is not None:
+                    samples.append((elapsed, phase_name, rss))
+                    with samples_path.open("a", encoding="utf-8") as fh:
+                        fh.write(
+                            _json.dumps(
+                                {"t": round(elapsed), "phase": phase_name, "rss_mb": round(rss, 1)}
+                            )
+                            + "\n"
+                        )
+                time.sleep(60)
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            proc = None
+            idx += 1
+    finally:
+        kernel32.SetThreadExecutionState(es_continuous)
+        if proc is not None:
+            proc.terminate()
+
+    def mean_rss(phase: str, t0: float, t1: float):
+        vals = [r for t, ph, r in samples if ph == phase and t0 <= t < t1]
+        return sum(vals) / len(vals) if vals else None
+
+    drifts = []
+    for phase in ("video", "audio"):
+        first = mean_rss(phase, 0, 3600)
+        last = mean_rss(phase, max(0.0, hours * 3600 - 3600), hours * 3600)
+        if first and last:
+            drifts.append(abs(last - first) / first * 100)
+    drift = max(drifts) if drifts else None
+    elapsed_h = (time.time() - start) / 3600
+    completed = elapsed_h >= hours - 0.05
+    ok = completed and drift is not None and drift <= 5.0
+    record = rec(
+        "P1", "Долгий прогон (длинный режим)",
+        "PASS" if ok else ("FAIL" if completed else "INCONCLUSIVE"),
+        measured=f"длительность {elapsed_h:.2f}ч, сэмплов {len(samples)}, "
+        f"дрейф RSS по фазам: {['%.2f%%' % d for d in drifts]}",
+        threshold="RSS не растёт; дрейф ≤5% за последний час",
+        unit="%",
+        command=f"python -m bench p1 --hours {hours:g}",
+        notes=f"Сэмплы по минутам: {samples_path}. Видео/музыка попеременно по 10 мин, "
+        "вывод null (громкость 0), система удерживалась от сна на время прогона.",
+        classification="DEFECT" if completed and not ok else "",
+        artifacts=[str(samples_path)],
+    )
+    (outdir / "results.json").write_text(
+        _json.dumps({"results": [record]}, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return record
 
 
 CHECKS = [

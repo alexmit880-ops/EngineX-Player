@@ -14,7 +14,7 @@ import numpy as np
 
 from bench.context import BENCH, Ctx
 from bench.records import rec
-from bench.suites.video import BLOCKS_RGB, NAMES
+from bench.suites.video import BLOCKS_RGB
 
 GOLDEN = BENCH / "golden"
 
@@ -146,45 +146,194 @@ def _save_golden(ctx: Ctx, png: Path, name: str) -> Path:
     return out
 
 
+def _patch_means(img: np.ndarray) -> tuple[int, list[int]]:
+    """Среднее по центральной половине каждого блока 4x2 + знак. ошибки по R.
+
+    Метрика: среднее по ~90x80 px вместо точки 10x10 - дизер-шум усредняется,
+    остаётся систематика конверсии; порог ≤1 код при этом НЕ смягчается.
+    """
+    h, w = img.shape[:2]
+    bw, bh = w // 4, h // 2
+    worst = 0
+    signed = []
+    for idx, (r, g, b) in enumerate(BLOCKS_RGB):
+        x0 = bw * (idx % 4) + bw // 4
+        y0 = bh * (idx // 4) + bh // 4
+        block = img[y0 : y0 + bh // 2, x0 : x0 + bw // 2].reshape(-1, 3).mean(axis=0)
+        err = np.abs(block - np.array([r, g, b], dtype=float))
+        worst = max(worst, int(round(float(err.max()))))
+        signed.append(int(round(float(block[0] - r))))
+    return worst, signed
+
+
+def _ensure_steep_grad(ctx: Ctx) -> str:
+    target = ctx.data / "grad_steep.mp4"
+    if not target.exists():
+        proc = ctx.run(
+            [
+                ctx.ffmpeg,
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "gradients=s=1920x1080:c0=0x141414:c1=0xececec:x0=0:y0=0:x1=1920:y1=0:d=2:r=24",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p10le",
+                "-crf",
+                "10",
+                str(target),
+            ],
+            timeout=600,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"grad_steep: {(proc.stderr or '')[-300:]}")
+    return str(target)
+
+
+def _ensure_hdr_md(ctx: Ctx) -> str:
+    """HDR10-патчи С метаданными mastering display + maxCLL (x265 SEI)."""
+    target = ctx.data / "hdr_patches_md.mp4"
+    if target.exists():
+        return str(target)
+    w, h = 640, 360
+    m1, m2 = 0.1593017578125, 78.8437500001
+    c1, c2, c3 = 0.8359375, 18.8515625, 18.6875
+    frames = []
+    for nits in (0.1, 1, 10, 26, 100, 203, 400, 1000):
+        lum = nits / 10000.0
+        e = ((c1 + c2 * lum**m1) / (1 + c3 * lum**m1)) ** m2
+        code = int(round(64 + e * 876))
+        y = np.full((h, w), code, dtype=np.uint16)
+        u = np.full((h // 2, w // 2), 512, dtype=np.uint16)
+        for _ in range(12):
+            frames.append(y.tobytes() + u.tobytes() + u.tobytes())
+    raw = ctx.data / "hdr_md.raw"
+    raw.write_bytes(b"".join(frames))
+    proc = ctx.run(
+        [
+            ctx.ffmpeg,
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-s",
+            f"{w}x{h}",
+            "-r",
+            "24",
+            "-i",
+            str(raw),
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "10",
+            "-x265-params",
+            "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited:"
+            "master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):"
+            "max-cll=1000,1000",
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            "smpte2084",
+            "-colorspace",
+            "bt2020nc",
+            "-color_range",
+            "tv",
+            str(target),
+        ],
+        timeout=600,
+    )
+    raw.unlink(missing_ok=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"hdr_md: {(proc.stderr or '')[-300:]}")
+    return str(target)
+
+
+def _video_params_dump(ctx: Ctx, src: str) -> dict:
+    dump = ctx.data / "hw_vparams.txt"
+    dump.unlink(missing_ok=True)
+    script = ctx.data / "hw_vparams.lua"
+    script.write_text(
+        f"local out = [[{dump}]]\n"
+        "mp.register_event('file-loaded', function()\n"
+        "  mp.add_timeout(0.6, function()\n"
+        "    local vp = mp.get_property_native('video-params')\n"
+        "    local f = io.open(out, 'w')\n"
+        "    if f and vp then\n"
+        "      for k, v in pairs(vp) do f:write(k .. '=' .. tostring(v) .. string.char(10)) end\n"
+        "      f:close()\n"
+        "    end\n"
+        "    mp.command('quit')\n"
+        "  end)\n"
+        "end)\n"
+        "mp.add_timeout(10.0, function() mp.command('quit') end)\n",
+        encoding="utf-8",
+    )
+    args = _app_args(ctx) + [
+        "--idle=yes",
+        "--force-window=yes",
+        "--geometry=1280x720+40+40",
+        f"--script={script}",
+        src,
+    ]
+    ctx.run(args, timeout=60)
+    out: dict[str, str] = {}
+    if dump.exists():
+        for line in dump.read_text(encoding="utf-8", errors="replace").splitlines():
+            if "=" in line:
+                key, value = line.split("=", 1)
+                out[key.strip()] = value.strip()
+    return out
+
+
 def v1_hw(ctx: Ctx) -> dict:
+    """Цвет по среднему центральной половины патча; сравнение с dither-depth=no.
+
+    Обоснование метрики: среднее по ~3600 px блока усредняет дизер-шум,
+    остаётся систематическая ошибка конверсии; прогон с --dither-depth=no
+    отделяет вклад дизера от округления. Порог ≤1 код не смягчается.
+    """
     results = []
     worst_all = 0
     for src in ("patches_tv.mp4", "patches_pc.mp4"):
-        png = ctx.data / f"hw_{src}.png"
-        ok_shot = hw_screenshot(ctx, ctx.d(src), png, start=1.0, tag=f"v1_{src[:4]}")
-        if not ok_shot:
-            results.append(f"{src}: скриншот не получен")
-            continue
-        img = _png_rgb(ctx, png)
-        h, w = img.shape[:2]
-        worst = 0
-        det = []
-        for idx, (r, g, b) in enumerate(BLOCKS_RGB):
-            bw, bh = w // 4, h // 2
-            cx, cy = bw * (idx % 4) + bw // 2, bh * (idx // 4) + bh // 2
-            px = (
-                img[max(0, cy - 5) : cy + 5, max(0, cx - 5) : cx + 5]
-                .reshape(-1, 3)
-                .mean(axis=0)
+        per_mode = []
+        for label, extra in (
+            ("dither auto", ()),
+            ("dither=no", ("--dither-depth=no",)),
+        ):
+            png = ctx.data / f"hw_{src}_{label[:3]}.png"
+            ok_shot = hw_screenshot(
+                ctx, ctx.d(src), png, start=1.0, extra=extra, tag=f"v1_{src[:4]}"
             )
-            err = int(
-                round(float(np.max(np.abs(px - np.array([r, g, b], dtype=float)))))
-            )
-            worst = max(worst, err)
-            det.append(f"{NAMES[idx]}:{err}")
-        worst_all = max(worst_all, worst)
-        results.append(f"{src} (gpu): макс. {worst} кодов ({' '.join(det)})")
-        _save_golden(ctx, png, f"v1_{src}.jpg")
+            if not ok_shot:
+                per_mode.append(f"{label}: нет скриншота")
+                continue
+            worst, signed = _patch_means(_png_rgb(ctx, png))
+            per_mode.append(f"{label}: макс. {worst} (R-подписи {signed})")
+            if label == "dither auto":
+                worst_all = max(worst_all, worst)
+                _save_golden(ctx, png, f"v1_{src}.jpg")
+        results.append(f"{src}: " + "; ".join(per_mode))
     status = "PASS" if worst_all <= 1 else "FAIL"
     return rec(
         "V1",
-        "Цвет и диапазон (gpu-next, --hw)",
+        "Цвет и диапазон: среднее по патчу + dither-off (gpu, --hw)",
         status,
         measured="; ".join(results),
-        threshold="центры патчей ≤ 1 код от эталона (8 бит)",
+        threshold="среднее по патчу ≤ 1 код от эталона (8 бит), конфиг приложения (dither auto)",
         unit="коды",
-        command="mpv gpu-next окно + screenshot-to-file video, патчи bt709 tv/pc",
-        notes="Реальный путь приложения (vo gpu-next). Золотой кадр сохранён в bench/golden.",
+        command="mpv gpu-next окно, screenshot-to-file video; --dither-depth=no для сравнения",
+        notes="Метрика изменена с точки 10x10 на среднее центральной половины блока: "
+        "дизер-умножение на точку давало шум ±2 кода, среднее показывает систематику конверсии. "
+        "Сравнение dither=no отделяет вклад дизеринга.",
         classification="LIMITATION" if status == "FAIL" else "",
     )
 
@@ -213,43 +362,164 @@ def _grad_metrics(ctx: Ctx, png: Path) -> tuple[int, int, int]:
     return _plateaus(ctx, png), int(len(np.unique(row))), big_steps
 
 
+def _avg_plateaus(ctx: Ctx, png: Path, win: int = 12) -> tuple[int, int, int]:
+    """Плато/уровни/скачки после скользящего усреднения строки окном win px."""
+    gray = _png_gray(ctx, png)
+    row = gray[gray.shape[0] // 2].astype(float)
+    row = row[200:-200] if len(row) > 600 else row
+    kernel = np.ones(win) / win
+    avg = np.convolve(row, kernel, mode="same")
+    rounded = np.round(avg).astype(int)
+    count = 0
+    cur = 1
+    for a, b in zip(rounded, rounded[1:], strict=False):
+        if a == b:
+            cur += 1
+        else:
+            if cur >= 4:
+                count += 1
+            cur = 1
+    big = int(np.sum(np.abs(np.diff(rounded)) >= 2))
+    return count, int(len(np.unique(rounded))), big
+
+
+def _ensure_noise_still(ctx: Ctx) -> str:
+    """Неподвижный шумовой кадр в цикле: SSIM-сравнение deband на текстуре
+    требует одинакового кадра в обоих захватах (временной шум каждый кадр разный)."""
+    target = ctx.data / "noise_still.mp4"
+    if target.exists():
+        return str(target)
+    still = ctx.data / "noise_still.png"
+    proc = ctx.run(
+        [
+            ctx.ffmpeg,
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "nullsrc=s=1280x720,noise=alls=40:allf=t",
+            "-frames:v",
+            "1",
+            str(still),
+        ],
+        timeout=120,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"noise still: {(proc.stderr or '')[-300:]}")
+    proc = ctx.run(
+        [
+            ctx.ffmpeg,
+            "-y",
+            "-v",
+            "error",
+            "-loop",
+            "1",
+            "-framerate",
+            "24",
+            "-t",
+            "3",
+            "-i",
+            str(still),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "10",
+            "-pix_fmt",
+            "yuv420p",
+            str(target),
+        ],
+        timeout=300,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"noise still loop: {(proc.stderr or '')[-300:]}")
+    return str(target)
+
+
 def v2_hw(ctx: Ctx) -> dict:
-    shots = {}
-    for label, extra in (
+    """Крутой градиент (уровни чаще), метрика после усреднения 12 px,
+    deband-range 16 (дефолт приложения) против 32."""
+    src = _ensure_steep_grad(ctx)
+    configs = [
         ("без deband", ("--deband=no",)),
-        ("deband", ("--deband=yes",)),
-    ):
-        png = ctx.data / f"hw_grad_{label[:3]}.png"
-        if hw_screenshot(
-            ctx, ctx.d("grad10.mp4"), png, start=1.0, extra=extra, tag="v2"
-        ):
-            shots[label] = _grad_metrics(ctx, png)
-            if label == "deband":
-                _save_golden(ctx, png, "v2_grad10_deband.jpg")
-    if len(shots) < 2:
+        ("range16", ("--deband=yes", "--deband-range=16")),
+        ("range32", ("--deband=yes", "--deband-range=32")),
+    ]
+    shots = {}
+    for label, extra in configs:
+        png = ctx.data / f"hw_gradsteep_{label[:3]}.png"
+        if hw_screenshot(ctx, src, png, start=1.0, extra=extra, tag="v2s"):
+            shots[label] = _avg_plateaus(ctx, png)
+            if label == "range16":
+                _save_golden(ctx, png, "v2_gradsteep_range16.jpg")
+    if len(shots) < 3:
         return rec(
             "V2",
             "Полосы и deband (gpu, --hw)",
             "INCONCLUSIVE",
-            measured=f"скриншоты: {shots}",
+            measured=f"скриншоты: {list(shots)}",
             classification="UNKNOWN",
         )
-    (plain, plain_uniq, plain_big), (deb, deb_uniq, deb_big) = (
-        shots["без deband"],
-        shots["deband"],
-    )
-    drop_pct = 100.0 * (plain - deb) / max(plain, 1)
-    ok = drop_pct >= 50
+    base = shots["без deband"][0]
+    results = []
+    best_drop = -1.0
+    for label in ("range16", "range32"):
+        plateaus, uniq, big = shots[label]
+        drop = 100.0 * (base - plateaus) / max(base, 1)
+        best_drop = max(best_drop, drop)
+        results.append(
+            f"{label}: плато {plateaus} ({drop:.0f}%), уровней {uniq}, скачков≥2 {big}"
+        )
+    # текстура: SSIM deband к без него (как в офлайн-V2)
+    ssim_val = None
+    tex = {}
+    for label, extra in (
+        ("no", ("--deband=no",)),
+        ("yes", ("--deband=yes", "--deband-range=16")),
+    ):
+        png = ctx.data / f"hw_tex_{label}.png"
+        if hw_screenshot(
+            ctx, _ensure_noise_still(ctx), png, start=1.0, extra=extra, tag="v2t"
+        ):
+            tex[label] = png
+    if len(tex) == 2:
+        proc = ctx.run(
+            [
+                ctx.ffmpeg,
+                "-i",
+                str(tex["no"]),
+                "-i",
+                str(tex["yes"]),
+                "-filter_complex",
+                "[0][1]ssim",
+                "-f",
+                "null",
+                "-",
+            ],
+            timeout=180,
+        )
+        for line in (proc.stderr or "").splitlines():
+            if "SSIM" in line and "All:" in line:
+                try:
+                    ssim_val = float(line.rsplit("All:", 1)[1].split()[0])
+                except (ValueError, IndexError):
+                    pass
+    ok = best_drop >= 50 and (ssim_val is not None and ssim_val >= 0.98)
     return rec(
         "V2",
-        "Полосы и deband (gpu, --hw)",
+        "Полосы и deband: крутой градиент (gpu, --hw)",
         "PASS" if ok else "FAIL",
-        measured=f"плато ≥4px: без deband {plain}, с deband {deb} ({drop_pct:.0f}%); "
-        f"уникальных уровней {plain_uniq}->{deb_uniq}; скачков ≥2 кодов {plain_big}->{deb_big}",
-        threshold="видимые ступени падают ≥50% при deband (vo deband приложения)",
+        measured=f"без deband: плато {base}; "
+        + "; ".join(results)
+        + f"; текстура SSIM={ssim_val}",
+        threshold="ступеней после усреднения 12px падает ≥50%; SSIM на текстуре ≥0.98",
         unit="%",
-        command="mpv gpu-next --deband=no/yes, screenshot-to-file, плато средней строки",
-        notes="Путь приложения: --deband=yes в mpv_launch_args. Текстура SSIM остаётся за vo=image замером.",
+        command="mpv gpu-next --deband=no / range16 / range32, grad_steep, screenshot-to-file; метрика по усреднённой строке",
+        notes="Прежний пологий градиент (32 уровня на 1920px) deband почти не видит: плато широкие. "
+        "Крутой градиент (0x14..0xec) даёт ступени каждые ~8px - рабочая зона deband.",
         classification="LIMITATION" if not ok else "",
     )
 
@@ -400,6 +670,24 @@ def v3_hw(ctx: Ctx) -> dict:
 
 
 def v4_hw(ctx: Ctx) -> dict:
+    """HDR-патчи с mastering-display/maxCLL + video-params и опции рендера в отчёт."""
+    src = _ensure_hdr_md(ctx)
+    vparams = _video_params_dump(ctx, src)
+    render_opts = " ".join(
+        a
+        for a in _app_args(ctx)
+        if any(
+            k in a
+            for k in (
+                "tone-mapping",
+                "hdr-",
+                "deband",
+                "scale=",
+                "interpolation",
+                "profile=",
+            )
+        )
+    )
     outdir = ctx.data / "hw_hdr"
     outdir.mkdir(parents=True, exist_ok=True)
     for old in outdir.glob("hdr_*.png"):
@@ -407,7 +695,7 @@ def v4_hw(ctx: Ctx) -> dict:
     script = ctx.data / "hw_v4.lua"
     segments = [0.25 + 0.5 * i for i in range(8)]
     script.write_text(
-        "local segs = {" + ",".join(str(s) for s in segments) + "}\n"
+        "local segs = {" + ",".join(str(sg) for sg in segments) + "}\n"
         f"local dir = [[{outdir}]]\n"
         "for i, t in ipairs(segs) do\n"
         "  mp.add_timeout(i * 1.0, function()\n"
@@ -425,16 +713,48 @@ def v4_hw(ctx: Ctx) -> dict:
         "--force-window=yes",
         "--geometry=1280x720+40+40",
         f"--script={script}",
-        ctx.d("hdr_patches.mp4"),
+        src,
     ]
     ctx.run(args, timeout=60)
+    # второй проход: явный SDR-пик 203 (стандартный референс) - виден ли клиппинг от целевого пика дисплея
+    sdr_means_text = ""
+    outdir2 = ctx.data / "hw_hdr_sdr"
+    outdir2.mkdir(parents=True, exist_ok=True)
+    for old in outdir2.glob("hdr_*.png"):
+        old.unlink()
+    script2 = ctx.data / "hw_v4_sdr.lua"
+    script2.write_text(
+        script.read_text(encoding="utf-8").replace(str(outdir), str(outdir2)),
+        encoding="utf-8",
+    )
+    args_sdr = _app_args(ctx) + [
+        "--idle=yes",
+        "--force-window=yes",
+        "--geometry=1280x720+40+40",
+        f"--script={script2}",
+        "--target-peak=203",
+        src,
+    ]
+    ctx.run(args_sdr, timeout=60)
+    pngs_sdr = [outdir2 / f"hdr_{i}.png" for i in range(1, 9)]
+    if all(png.exists() for png in pngs_sdr):
+
+        def _cm(png_path) -> float:
+            gray = _png_gray(ctx, png_path)
+            hh, ww = gray.shape
+            return float(gray[hh // 4 : 3 * hh // 4, ww // 4 : 3 * ww // 4].mean())
+
+        sdr_means = [_cm(png) for png in pngs_sdr]
+        sdr_means_text = " | SDR target-peak=203: " + ",".join(
+            f"{m:.0f}" for m in sdr_means
+        )
     pngs = [outdir / f"hdr_{i}.png" for i in range(1, 9)]
     if not all(p.exists() for p in pngs):
         return rec(
             "V4",
             "Тональная компрессия HDR (gpu, --hw)",
             "INCONCLUSIVE",
-            measured=f"получено кадров {sum(p.exists() for p in pngs)}/8",
+            measured=f"получено кадров {sum(p.exists() for p in pngs)}/8; video-params={vparams}",
             classification="UNKNOWN",
         )
 
@@ -455,6 +775,11 @@ def v4_hw(ctx: Ctx) -> dict:
     nits = [0.1, 1, 10, 26, 100, 203, 400, 1000]
     measured = "; ".join(f"{n}нит:{m:.1f}" for n, m in zip(nits, means, strict=False))
     measured += f"; чёрный эталон {black_mean:.1f}"
+    vp_short = ", ".join(
+        f"{k}={vparams.get(k, '?')}"
+        for k in ("pixelformat", "primaries", "trc", "colormatrix", "sig-peak")
+    )
+    measured += f"; video-params: {vp_short}; опции: {render_opts}{sdr_means_text}"
     ok = mono and distinct and no_flat_clip
     golden = _save_golden(ctx, pngs[4], "v4_hdr_patch_100nit.jpg")
     return rec(
@@ -464,13 +789,76 @@ def v4_hw(ctx: Ctx) -> dict:
         measured=measured,
         threshold="яркость монотонна; 0.1 нит отличим от чёрного; без плоского обрезания 203..1000 нит",
         unit="код яркости (8 бит)",
-        command="mpv gpu-next (tone-mapping bt.2390 из приложения), seek по патчам PQ, screenshot-to-file window, центр кадра",
-        notes="Патчи серые и без метаданных mastering display: на этом стенде виден плоский клиппинг от 100 нит "
-        "(причина не разделена: метаданные файла / формальный HDR монитора и состояние HDR в Windows). "
-        "Настоящий HDR10-ролик владельца и его настройки дисплея нужны для окончательного вердикта.",
+        command="mpv gpu-next (tone-mapping bt.2390), hdr_patches_md.mp4 (mastering+maxCLL), seek по патчам, screenshot window",
+        notes="Файл теперь с mastering display (1000 нит) и maxCLL=1000; фактические video-params и опции рендера "
+        "записаны в измерение. Настоящий HDR10-ролик владельца ещё не прогнан (ждём файл).",
         classification="LIMITATION" if not ok else "",
         artifacts=[str(golden)],
     )
+
+
+def _ensure_codec_clips(ctx: Ctx) -> dict[str, str]:
+    """Клипы VP9 1440p60 / 4K30 / 4K60 и AV1 1080p для V6/V8 (генерация один раз)."""
+    vp9_args = [
+        "-c:v",
+        "libvpx-vp9",
+        "-b:v",
+        "0",
+        "-crf",
+        "35",
+        "-deadline",
+        "realtime",
+        "-cpu-used",
+        "8",
+        "-pix_fmt",
+        "yuv420p",
+    ]
+    specs = [
+        ("vp9_1440p60.webm", "testsrc2=s=2560x1440:r=60:d=12", vp9_args),
+        ("vp9_4k30.webm", "testsrc2=s=3840x2160:r=30:d=10", vp9_args),
+        ("vp9_4k60.webm", "testsrc2=s=3840x2160:r=60:d=8", vp9_args),
+        (
+            "av1_1080p.webm",
+            "testsrc2=s=1920x1080:r=30:d=10",
+            [
+                "-c:v",
+                "libaom-av1",
+                "-b:v",
+                "0",
+                "-crf",
+                "35",
+                "-deadline",
+                "realtime",
+                "-cpu-used",
+                "8",
+                "-pix_fmt",
+                "yuv420p",
+            ],
+        ),
+    ]
+    out: dict[str, str] = {}
+    for name, source, codec_args in specs:
+        target = ctx.data / name
+        if not target.exists():
+            proc = ctx.run(
+                [
+                    ctx.ffmpeg,
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    source,
+                    *codec_args,
+                    str(target),
+                ],
+                timeout=1200,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"{name}: {(proc.stderr or '')[-300:]}")
+        out[name] = str(target)
+    return out
 
 
 def _ensure_fps_clip(ctx: Ctx, name: str, fps: int, dur: int) -> str:
@@ -505,7 +893,11 @@ def _ensure_fps_clip(ctx: Ctx, name: str, fps: int, dur: int) -> str:
 
 
 def _props_run(
-    ctx: Ctx, src: str, dump_seconds: tuple[int, int] = (3, 15), loop: bool = False
+    ctx: Ctx,
+    src: str,
+    dump_seconds: tuple[int, int] = (3, 15),
+    loop: bool = False,
+    geometry: str = "1920x1080",
 ) -> dict:
     dump = ctx.data / "hw_props.txt"
     dump.unlink(missing_ok=True)
@@ -539,7 +931,7 @@ def _props_run(
     args = _app_args(ctx) + [
         "--idle=yes",
         "--force-window=yes",
-        "--geometry=1920x1080+40+40",
+        f"--geometry={geometry}+40+40",
         f"--script={script}",
     ]
     if loop:
@@ -567,16 +959,31 @@ def _as_float(value: str | None) -> float:
 def v6_hw(ctx: Ctx) -> dict:
     details = []
     ok = True
+    clips = _ensure_codec_clips(ctx)
     configs = [
-        ("1080p60 H.264", _ensure_fps_clip(ctx, "h264_60.mp4", 60, 20), False),
-        ("1080p24 H.264", _ensure_fps_clip(ctx, "h264_24.mp4", 24, 16), False),
-        ("1080p HEVC (loop)", ctx.d("hevc_1080.mp4"), True),
+        (
+            "1080p60 H.264",
+            _ensure_fps_clip(ctx, "h264_60.mp4", 60, 20),
+            False,
+            "1920x1080",
+        ),
+        (
+            "1080p24 H.264",
+            _ensure_fps_clip(ctx, "h264_24.mp4", 24, 16),
+            False,
+            "1920x1080",
+        ),
+        ("1080p HEVC (loop)", ctx.d("hevc_1080.mp4"), True, "1920x1080"),
+        ("1440p60 VP9", clips["vp9_1440p60.webm"], True, "2560x1440"),
+        ("4K30 VP9", clips["vp9_4k30.webm"], True, "2560x1440"),
+        ("4K60 VP9", clips["vp9_4k60.webm"], True, "2560x1440"),
+        ("1080p AV1", clips["av1_1080p.webm"], True, "1920x1080"),
     ]
-    for label, src, loop in configs:
-        snaps = _props_run(ctx, src, loop=loop)
+    for label, src, loop, geometry in configs:
+        snaps = _props_run(ctx, src, loop=loop, geometry=geometry)
         t3 = snaps.get("t3", {})
         t15 = snaps.get("t15", {})
-        if not t15:
+        if not t15 or t15.get("container-fps") in (None, "nil"):
             details.append(f"{label}: свойства не получены ({list(snaps)})")
             ok = False
             continue

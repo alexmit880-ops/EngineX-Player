@@ -1,0 +1,51 @@
+{
+  "environment": {
+    "commit": "4a576323150af5fe72a9d7f81aff8cb181e409fb",
+    "python": "3.11.9",
+    "mpv": "mpv v0.42.0-3-g902818753 Copyright В© 2000-2026 mpv/MPlayer/mplayer2 projects",
+    "ffmpeg": "ffmpeg version 9.1-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+    "ffprobe": "ffprobe version 9.1-essentials_build-www.gyan.dev Copyright (c) 2007-2026 the FFmpeg developers",
+    "generated_at": "2026-12-10T22:34:54"
+  },
+  "results": [
+    {
+      "id": "V1",
+      "title": "Цвет и диапазон: среднее по патчу + dither-off (gpu, --hw)",
+      "status": "FAIL",
+      "level": "MEASURED",
+      "measured": "patches_tv.mp4: dither auto: макс. 3 (R-подписи [0, -1, -3, -2, -2, -2, 0, 0]); dither=no: макс. 3 (R-подписи [0, -1, -3, -2, -2, -2, 0, 0]); patches_pc.mp4: dither auto: макс. 2 (R-подписи [0, -1, -1, -1, -1, -1, 0, 0]); dither=no: макс. 2 (R-подписи [0, -1, -1, -1, -1, -1, 0, 0])",
+      "threshold": "среднее по патчу ≤ 1 код от эталона (8 бит), конфиг приложения (dither auto)",
+      "unit": "коды",
+      "command": "mpv gpu-next окно, screenshot-to-file video; --dither-depth=no для сравнения",
+      "artifacts": [],
+      "notes": "Метрика изменена с точки 10x10 на среднее центральной половины блока: дизер-умножение на точку давало шум ±2 кода, среднее показывает систематику конверсии. Сравнение dither=no отделяет вклад дизеринга.",
+      "classification": "LIMITATION"
+    },
+    {
+      "id": "V2",
+      "title": "Полосы и deband: крутой градиент (gpu, --hw)",
+      "status": "FAIL",
+      "level": "MEASURED",
+      "measured": "без deband: плато 153; range16: плато 144 (6%), уровней 163, скачков≥2 11; range32: плато 146 (5%), уровней 163, скачков≥2 11; текстура SSIM=0.061936",
+      "threshold": "ступеней после усреднения 12px падает ≥50%; SSIM на текстуре ≥0.98",
+      "unit": "%",
+      "command": "mpv gpu-next --deband=no / range16 / range32, grad_steep, screenshot-to-file; метрика по усреднённой строке",
+      "artifacts": [],
+      "notes": "Прежний пологий градиент (32 уровня на 1920px) deband почти не видит: плато широкие. Крутой градиент (0x14..0xec) даёт ступени каждые ~8px - рабочая зона deband.",
+      "classification": "LIMITATION"
+    },
+    {
+      "id": "V4",
+      "title": "Тональная компрессия HDR",
+      "status": "INCONCLUSIVE",
+      "level": "MEASURED",
+      "measured": "TimeoutExpired: Command '['C:\\\\Program Files\\\\MPV Player\\\\mpv.exe', '--no-terminal', '--really-quiet', '--keep-open=no', '--no-osc', '--no-osd-bar', '--osd-level=0', '--no-border', '--no-window-dragging', '--input-ipc-server=\\\\\\\\.\\\\pipe\\\\bench_hw', '--volume=80', '--audio-channels=auto', '--hwdec=auto-safe', '--cache=yes', '--demuxer-max-bytes=64MiB', '--audio-samplerate=48000', '--profile=high-quality', '--scale=ewa_lanczossharp', '--cscale=ewa_lanczossharp', '--video-sync=display-resample', '--interpolation=yes', '--tscale=oversample', '--deband=yes', '--tone-mapping=bt.2390', '--hdr-compute-peak=yes', '--icc-profile-auto=yes', '--idle=yes', '--force-window=yes', '--geometry=1280x720+40+40', '--script=C:\\\\Users\\\\btc\\\\youtube_music_widget\\\\bench\\\\data\\\\hw_vparams.lua', 'C:\\\\Users\\\\btc\\\\youtube_music_widget\\\\bench\\\\data\\\\hdr_patches_md.mp4']' timed out after 60 seconds",
+      "threshold": "",
+      "unit": "",
+      "command": "",
+      "artifacts": [],
+      "notes": "Traceback (most recent call last):\n  File \"C:\\Users\\btc\\youtube_music_widget\\bench\\run.py\", line 101, in main\n    record = fn(ctx)\n             ^^^^^^^\n  File \"C:\\Users\\btc\\youtube_music_widget\\bench\\suites\\video.py\", line 289, in v4\n    return v4_hw(ctx)\n           ^^^^^^^^^^\n  File \"C:\\Users\\btc\\youtube_music_widget\\bench\\suites\\video_hw.py\", line 550, in v4_hw\n    vparams = _video_params_dump(ctx, src)\n              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nsubprocess.TimeoutExpired: Command '['C:\\\\Program Files\\\\MPV Player\\\\mpv.exe', '--no-terminal', '--really-quiet', '--keep-open=no', '--no-osc', '--no-osd-bar', '--osd-level=0', '--no-border', '--no-window-dragging', '--input-ipc-server=\\\\\\\\.\\\\pipe\\\\bench_hw', '--volume=80', '--audio-channels=auto', '--hwdec=auto-safe', '--cache=yes', '--demuxer-max-bytes=64MiB', '--audio-samplerate=48000', '--profile=high-quality', '--scale=ewa_lanczossharp', '--cscale=ewa_lanczossharp', '--video-sync=display-resample', '--interpolation=yes', '--tscale=oversample', '--deband=yes', '--tone-mapping=bt.2390', '--hdr-compute-peak=yes', '--icc-profile-auto=yes', '--idle=yes', '--force-window=yes', '--geometry=1280x720+40+40', '--script=C:\\\\Users\\\\btc\\\\youtube_music_widget\\\\bench\\\\data\\\\hw_vparams.lua', 'C:\\\\Users\\\\btc\\\\youtube_music_widget\\\\bench\\\\data\\\\hdr_patches_md.mp4']' timed out after 60 seconds\n",
+      "classification": "UNKNOWN"
+    }
+  ]
+}

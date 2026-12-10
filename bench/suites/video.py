@@ -436,7 +436,10 @@ def v7(ctx: Ctx) -> dict:
 def v8(ctx: Ctx) -> dict:
     details = []
     ok = True
-    for src in ("h264_1080.mp4", "hevc_1080.mp4"):
+    from bench.suites.video_hw import _ensure_codec_clips
+
+    extra_clips = _ensure_codec_clips(ctx)
+    for src in ("h264_1080.mp4", "hevc_1080.mp4", *extra_clips.keys()):
         dump = ctx.data / f"hwdec_{Path(src).stem}.txt"
         script = ctx.data / f"hwdec_{Path(src).stem}.lua"
         script.write_text(

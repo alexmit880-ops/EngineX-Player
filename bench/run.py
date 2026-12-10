@@ -81,7 +81,17 @@ def main(argv: list[str] | None = None) -> int:
     runp.add_argument("--quick", action="store_true")
     runp.add_argument("--only", default="")
     runp.add_argument("--hw", action="store_true")
+    p1p = sub.add_parser("p1")
+    p1p.add_argument("--hours", type=float, default=2.0)
     args = parser.parse_args(argv if argv is not None else sys.argv[1:])
+    if args.cmd == "p1":
+        from bench.suites.perf import p1_long
+
+        ctx = Ctx()
+        ensure(ctx)
+        record = p1_long(ctx, hours=args.hours)
+        print(f"{record['status']} P1 {record['measured']}")
+        return 1 if record["status"] == "FAIL" else 0
     if args.cmd != "run":
         parser.print_help()
         return 2
