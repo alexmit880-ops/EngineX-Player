@@ -185,7 +185,7 @@ def build_audio_filters(
         parts.append(profile_filter)
     if normalize:
         parts.append(AUDIO_LOUDNORM)
-    parts.append("alimiter=limit=0.95")
+    parts.append("alimiter=limit=0.95:level=0:latency=1")
     return ",".join(parts)
 
 
@@ -3124,7 +3124,7 @@ def mpv_audio_chain(
     parts = _surround_parts(
         source_channels, upmix_mode, dist_m, trim_db, center_boost_db
     )
-    parts.append(f"alimiter=limit={limiter}")
+    parts.append(f"alimiter=limit={limiter}:level=0:latency=1")
     return "lavfi=[" + ",".join(parts) + "]"
 
 
@@ -3201,7 +3201,7 @@ def mpv_music_chain(
         profile_filter = AUDIO_PROFILE_FILTERS.get(profile, "")
         if profile_filter:
             parts.append(profile_filter)
-    parts.append("alimiter=limit=0.95")
+    parts.append("alimiter=limit=0.95:level=0:latency=1")
     return "lavfi=[" + ",".join(parts) + "]"
 
 

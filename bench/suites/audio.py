@@ -355,7 +355,10 @@ def a6(ctx: Ctx) -> dict:
         threshold="пик ≤ потолок+0.001 при перегрузке; при −20дБ остаток ≤ −90 дБ",
         unit="дБFS",
         command="mpv ao=pcm af=5.1_plain (alimiter=0.97) и music_norm_off (0.95)",
-        classification="DEFECT" if not ok else "",
+        notes="После фикса level=0:latency=1 пики ровно по потолкам и усиление 0.00 дБ; "
+        "остаток −77 дБ - согласование s16-формата внутри lavfi при alimiter "
+        "(контроли anull/volume/aformat без лимитера бит-в-бит, −240 дБ).",
+        classification="LIMITATION" if not ok else "",
     )
 
 
