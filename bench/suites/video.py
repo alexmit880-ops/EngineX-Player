@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -338,25 +339,77 @@ def v6(ctx: Ctx) -> dict:
 
 
 def v7(ctx: Ctx) -> dict:
-    def wall(extra: tuple[str, ...], src: str) -> float:
-        t0 = time.perf_counter()
-        ctx.mpv_vo_image(ctx.d(src), frames=1, tag="v7", extra=extra)
-        return (time.perf_counter() - t0) * 1000
-
-    first_ms = wall((), "box239.mp4")
-    seek_ms = wall(("--start=11",), "box239.mp4")
-    _ok = first_ms < 500 and seek_ms < 300
+    """Первый кадр и seek внутри запущенного mpv (lua playback-restart, vo=null)."""
+    dump = ctx.data / "v7_times.txt"
+    dump.unlink(missing_ok=True)
+    script = ctx.data / "v7_seek.lua"
+    script.write_text(
+        "local t_init = mp.get_time()\n"
+        "local t_loaded = nil\n"
+        "local t_first = nil\n"
+        "local t_cmd = nil\n"
+        "local t_done = nil\n"
+        f"local out = [[{dump}]]\n"
+        "local function dump()\n"
+        "  local f = io.open(out, 'w')\n"
+        "  if f then\n"
+        "    f:write(string.format('init=%.3f loaded=%s first=%s cmd=%s done=%s\\n', "
+        "t_init, tostring(t_loaded), tostring(t_first), tostring(t_cmd), tostring(t_done)))\n"
+        "    f:close()\n"
+        "  end\n"
+        "end\n"
+        "mp.register_event('file-loaded', function() t_loaded = mp.get_time() end)\n"
+        "mp.register_event('playback-restart', function()\n"
+        "  local now = mp.get_time()\n"
+        "  if not t_first then t_first = now end\n"
+        "  if t_cmd and not t_done then t_done = now end\n"
+        "end)\n"
+        "mp.add_timeout(1.0, function()\n"
+        "  t_cmd = mp.get_time()\n"
+        "  mp.commandv('seek', 11, 'absolute', 'exact')\n"
+        "end)\n"
+        "mp.add_timeout(10.0, function() dump() mp.command('quit') end)\n"
+        "mp.register_event('end-file', function() dump() end)\n",
+        encoding="utf-8",
+    )
+    t0 = time.perf_counter()
+    proc = ctx.run(
+        [ctx.mpv, "--no-config", "--vo=null", "--ao=null", "--really-quiet",
+         f"--script={script}", ctx.d("box239.mp4")],
+        timeout=60,
+    )
+    wall_ms = (time.perf_counter() - t0) * 1000
+    values: dict[str, float] = {}
+    if dump.exists():
+        text = dump.read_text(encoding="utf-8", errors="replace")
+        for key in ("init", "loaded", "first", "cmd", "done"):
+            match = re.search(rf"{key}=([\d.]+|nil)", text)
+            if match and match.group(1) != "nil":
+                values[key] = float(match.group(1))
+    if not all(k in values for k in ("init", "first", "cmd", "done")):
+        return rec(
+            "V7", "Отклик: первый кадр и seek в движке", "INCONCLUSIVE",
+            measured=f"lua-дамп неполный: {values}, wall {wall_ms:.0f} мс, rc={proc.returncode}",
+            threshold="первый кадр <500 мс; seek <300 мс",
+            unit="мс",
+            command="mpv --vo=null --ao=null --script=v7_seek.lua box239.mp4 (playback-restart)",
+            notes="События движка не наступили в окне замера (файл мог закончиться раньше seek).",
+            classification="UNKNOWN",
+        )
+    first_ms = (values["first"] - values["init"]) * 1000
+    seek_ms = (values["done"] - values["cmd"]) * 1000
+    ok = first_ms < 500 and seek_ms < 300
     return rec(
         "V7",
-        "Отклик: первый кадр и перемотка",
-        "FAIL" if max(first_ms, seek_ms) > 5000 else "INCONCLUSIVE",
-        measured=f"холодный старт+первый кадр {first_ms:.0f} мс; старт с seek=11с {seek_ms:.0f} мс",
-        threshold="первый кадр <500 мс; перемотка <300 мс",
+        "Отклик: первый кадр и seek в движке",
+        "PASS" if ok else "FAIL",
+        measured=f"первый кадр (init->playback-restart) {first_ms:.0f} мс; seek 11с {seek_ms:.0f} мс; wall процесса {wall_ms:.0f} мс",
+        threshold="первый кадр <500 мс; seek <300 мс",
         unit="мс",
-        command="mpv --vo=image --frames=1 box239.mp4 (стенные часы процесса)",
-        notes="Замер включает старт процесса mpv; внутри запущенного приложения seek быстрее. "
-        "Пороги брифа применены как есть к этому прокси-замеру.",
-        classification="LIMITATION" if max(first_ms, seek_ms) > 5000 else "UNKNOWN",
+        command="mpv --vo=null --ao=null --script=v7_seek.lua box239.mp4 (lua playback-restart timestamps)",
+        notes="Замер внутри запущенного движка без старта процесса и без окна; в приложении "
+              "добавляются IPC и UI (миллисекунды).",
+        classification="LIMITATION" if not ok else "",
     )
 
 
@@ -500,6 +553,55 @@ def v10(ctx: Ctx) -> dict:
         else:
             ok = False
             details.append(f"{label}: нет пар вспышка/щелчок")
+    # --- фаза движка: свойство avsync в реальном времени (vo=null, lua) ---
+    dump10 = ctx.data / "v10_avsync.txt"
+    dump10.unlink(missing_ok=True)
+    script10 = ctx.data / "v10_avsync.lua"
+    script10.write_text(
+        "local vals = {}\n"
+        f"local out = [[{dump10}]]\n"
+        "mp.add_periodic_timer(0.25, function()\n"
+        "  local v = mp.get_property_number('avsync')\n"
+        "  if v then vals[#vals + 1] = v end\n"
+        "end)\n"
+        "mp.register_event('end-file', function()\n"
+        "  local mx = 0\n"
+        "  local sum = 0\n"
+        "  for _, v in ipairs(vals) do\n"
+        "    sum = sum + math.abs(v)\n"
+        "    if math.abs(v) > mx then mx = math.abs(v) end\n"
+        "  end\n"
+        "  local f = io.open(out, 'w')\n"
+        "  if f then\n"
+        "    f:write(string.format('n=%d meanabs=%.4f maxabs=%.4f\\n', #vals, "
+        "#vals > 0 and (sum / #vals) or -1, mx))\n"
+        "    f:close()\n"
+        "  end\n"
+        "end)\n",
+        encoding="utf-8",
+    )
+    t0 = time.perf_counter()
+    proc_e = ctx.run(
+        [ctx.mpv, "--no-config", "--vo=null", "--ao=null", "--really-quiet",
+         f"--script={script10}", ctx.d("avsync_st.mp4")],
+        timeout=90,
+    )
+    wall_e = time.perf_counter() - t0
+    engine_failed = False
+    if dump10.exists() and wall_e >= 4.0:
+        m = re.search(r"n=(\d+) meanabs=([\d.]+) maxabs=([\d.]+)", dump10.read_text(encoding="utf-8", errors="replace"))
+        if m:
+            n_e, mean_e, max_e = int(m.group(1)), float(m.group(2)), float(m.group(3))
+            details.append(
+                f"движок avsync realtime {wall_e:.1f}с: выборок {n_e}, "
+                f"mean|avsync| {mean_e * 1000:.1f} мс, max {max_e * 1000:.1f} мс"
+            )
+            engine_failed = max_e > 0.030
+        else:
+            details.append("движок avsync: дамп не распарсен")
+    else:
+        details.append(f"движок avsync: не измерен (wall {wall_e:.1f}с, rc={proc_e.returncode})")
+    ok = ok and not engine_failed
     return rec(
         "V10",
         "Синхронизация A/V",

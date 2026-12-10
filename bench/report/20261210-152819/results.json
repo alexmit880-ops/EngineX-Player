@@ -1,0 +1,38 @@
+{
+  "environment": {
+    "commit": "fc7cb90615ed7ce96e4a3b824749c1c4e5507fc9",
+    "python": "3.11.9",
+    "mpv": "mpv v0.42.0-3-g902818753 Copyright В© 2000-2026 mpv/MPlayer/mplayer2 projects",
+    "ffmpeg": "ffmpeg version 9.1-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+    "ffprobe": "ffprobe version 9.1-essentials_build-www.gyan.dev Copyright (c) 2007-2026 the FFmpeg developers",
+    "generated_at": "2026-12-10T15:28:19"
+  },
+  "results": [
+    {
+      "id": "V7",
+      "title": "Отклик: первый кадр и seek в движке",
+      "status": "PASS",
+      "level": "MEASURED",
+      "measured": "первый кадр (init->playback-restart) 29 мс; seek 11с 29 мс; wall процесса 2187 мс",
+      "threshold": "первый кадр <500 мс; seek <300 мс",
+      "unit": "мс",
+      "command": "mpv --vo=null --ao=null --script=v7_seek.lua box239.mp4 (lua playback-restart timestamps)",
+      "artifacts": [],
+      "notes": "Замер внутри запущенного движка без старта процесса и без окна; в приложении добавляются IPC и UI (миллисекунды).",
+      "classification": ""
+    },
+    {
+      "id": "V10",
+      "title": "Синхронизация A/V",
+      "status": "INCONCLUSIVE",
+      "level": "MEASURED",
+      "measured": "off: вспышек 12, щелчков 6, медианная разница -0.1 мс, дрейф +0.00 мс/мин; 5.1_upmix: вспышек 12, щелчков 6, медианная разница -9.5 мс, дрейф -0.00 мс/мин; движок avsync realtime 6.2с: выборок 23, mean|avsync| 1.4 мс, max 17.7 мс",
+      "threshold": "|avsync| ≤30 мс; дрейф ≤5 мс/мин; сравнить с апмиксом и без",
+      "unit": "мс",
+      "command": "кадры ffmpeg gray + mpv ao=pcm (off и 5.1_upmix): вспышки drawbox vs щелчки 1кГц",
+      "artifacts": [],
+      "notes": "Кадры берутся декодером ffmpeg (презентационные времена), звук - рендером mpv ao=pcm от тех же PTS источника; это офлайн-метод без окна. Живая синхронизация на реальном устройстве (WASAPI) не измерена - до --hw честнее INCONCLUSIVE.",
+      "classification": "UNKNOWN"
+    }
+  ]
+}
