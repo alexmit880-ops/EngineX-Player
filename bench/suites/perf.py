@@ -161,38 +161,146 @@ def p2(ctx: Ctx) -> dict:
     )
 
 
-def p3(ctx: Ctx) -> dict:
-    proc = _spawn_decode(ctx, "h264_1080.mp4")
-    cpu_pct = None
+def _cpu_sample(ctx: Ctx, src: str, hwdec: str = "no", seconds: int = 8) -> float | None:
+    proc = subprocess.Popen(
+        [ctx.mpv, "--no-config", "--vo=null", "--ao=null", "--really-quiet",
+         "--loop=inf", f"--hwdec={hwdec}", ctx.d(src)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
     try:
         time.sleep(2)
         start_cpu = _cpu_seconds(proc.pid)
         start_wall = time.time()
-        time.sleep(8)
+        time.sleep(seconds)
         end_cpu = _cpu_seconds(proc.pid)
         end_wall = time.time()
-        if start_cpu is not None and end_cpu is not None:
-            cpu_pct = 100.0 * (end_cpu - start_cpu) / max(end_wall - start_wall, 0.001)
+        if start_cpu is None or end_cpu is None:
+            return None
+        return 100.0 * (end_cpu - start_cpu) / max(end_wall - start_wall, 0.001)
     finally:
         proc.terminate()
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
-    measured = (
-        f"1080p H.264 (софт-декод vo=null): CPU {cpu_pct:.0f}% одного ядра"
-        if cpu_pct is not None
-        else "CPU не измерен"
+
+
+def _hwdec_current(ctx: Ctx, src: str) -> str:
+    dump = ctx.data / f"p3_hwdec_{src}.txt"
+    script = ctx.data / "p3_hwdec.lua"
+    script.write_text(
+        "local done = false\n"
+        "local function dump_and_quit(v)\n"
+        "  if done then return end\n"
+        "  done = true\n"
+        f"  local f = io.open([[{dump}]], 'w')\n"
+        "  if f then f:write((v or '') .. '\\n') f:close() end\n"
+        "  mp.command('quit')\n"
+        "end\n"
+        "mp.observe_property('hwdec-current', 'string', function(_, v)\n"
+        "  if v and v ~= '' then dump_and_quit(v) end\n"
+        "end)\n"
+        "mp.add_timeout(2.0, function() dump_and_quit(mp.get_property('hwdec-current')) end)\n",
+        encoding="utf-8",
+    )
+    ctx.run(
+        [ctx.mpv, "--no-config", "--vo=null", "--hwdec=auto-safe",
+         f"--script={script}", ctx.d(src)],
+        timeout=120,
+    )
+    return dump.read_text(encoding="utf-8", errors="replace").strip() if dump.exists() else ""
+
+
+def _gpu_total_percent(seconds: int = 6) -> float | None:
+    """Средняя суммарная утилизация GPU-движков системы через typeperf (включая рабочий стол)."""
+    try:
+        proc = subprocess.run(
+            ["typeperf", r"\GPU Engine(*)\Utilization Percentage", "-si", "1", "-sc", str(seconds)],
+            capture_output=True, text=True, timeout=seconds + 30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:
+        return None
+    row_sums = []
+    for line in (proc.stdout or "").splitlines()[1:]:
+        values = []
+        for token in line.split(",")[1:]:
+            token = token.strip().strip('"')
+            try:
+                values.append(float(token))
+            except ValueError:
+                pass
+        if values:
+            row_sums.append(sum(values))
+    if not row_sums:
+        return None
+    return sum(row_sums) / len(row_sums)
+
+
+def p3(ctx: Ctx) -> dict:
+    details = []
+    cpu_h264 = _cpu_sample(ctx, "h264_1080.mp4", hwdec="no")
+    details.append(
+        f"1080p H.264 софт-декод: CPU {cpu_h264:.0f}% ядра" if cpu_h264 is not None
+        else "1080p H.264: CPU не измерен"
+    )
+    # 4K VP9: материал + hwdec + CPU софт-декода
+    vp9 = ctx.data / "vp9_4k.webm"
+    if not vp9.exists():
+        proc_enc = ctx.run(
+            [ctx.ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i",
+             "testsrc2=s=3840x2160:r=30:d=3",
+             "-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "35",
+             "-deadline", "realtime", "-cpu-used", "8", "-pix_fmt", "yuv420p",
+             str(vp9)],
+            timeout=900,
+        )
+        if proc_enc.returncode != 0:
+            details.append(f"4K VP9 не сгенерирован: {(proc_enc.stderr or '')[-200:]}")
+            return rec(
+                "P3", "Загрузка CPU/GPU", "INCONCLUSIVE",
+                measured="; ".join(details), threshold="отчёт; предупреждение при потерях на 4K VP9",
+                unit="%",
+                command="mpv --vo=null loop; GetProcessTimes; typeperf GPU Engine",
+                notes="Генерация 4K VP9 не удалась в этом окружении.",
+                classification="UNKNOWN",
+            )
+    hwdec_vp9 = _hwdec_current(ctx, "vp9_4k.webm")
+    details.append(f"4K VP9 hwdec-current={hwdec_vp9!r}")
+    cpu_vp9 = _cpu_sample(ctx, "vp9_4k.webm", hwdec="no")
+    details.append(
+        f"4K VP9 софт-декод: CPU {cpu_vp9:.0f}% ядра" if cpu_vp9 is not None
+        else "4K VP9: CPU не измерен"
+    )
+    # GPU: аппаратный декод VP9 в цикле + typeperf параллельно
+    proc = subprocess.Popen(
+        [ctx.mpv, "--no-config", "--vo=null", "--ao=null", "--really-quiet",
+         "--loop=inf", "--hwdec=auto-safe", str(vp9)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    try:
+        time.sleep(2)
+        gpu_pct = _gpu_total_percent(6)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    details.append(
+        f"GPU суммарно по системе во время hwdec 4K VP9: {gpu_pct:.0f}%" if gpu_pct is not None
+        else "GPU typeperf недоступен"
     )
     return rec(
-        "P3",
-        "Загрузка CPU/GPU",
-        "INCONCLUSIVE",
-        measured=measured + "; 4K VP9/HDR не измерялись",
+        "P3", "Загрузка CPU/GPU", "INCONCLUSIVE",
+        measured="; ".join(details),
         threshold="отчёт; предупреждение при потерях на 4K VP9",
         unit="%",
-        command="mpv --vo=null --loop=h264_1080; GetProcessTimes по выборкам",
-        notes="GPU-загрузка и 4K VP9 требуют --hw окна/кодирования VP9; софт-декод 1080p здесь - базовая линия.",
+        command="mpv --vo=null loop (h264_1080, vp9_4k); GetProcessTimes; typeperf \GPU Engine(*)",
+        notes="GPU-оценка системная (все движки + рабочий стол), не только mpv; окна нет, "
+              "потери кадров на реальном выводе не измерялись - до --hw статус INCONCLUSIVE.",
         classification="UNKNOWN",
     )
 
