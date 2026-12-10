@@ -3838,10 +3838,40 @@ def probe_video_size(path: str) -> tuple[int, int]:
     return 0, 0
 
 
+def _bright_crop_rects(
+    text: str, min_yavg: float = 48.0
+) -> list[tuple[int, int, int, int]]:
+    """Прямоугольники cropdetect только с достаточно светлых кадров (signalstats YAVG).
+
+    Тёмные кадры cropdetect ошибочно принимает за чёрные полосы: тёмная сцена
+    выглядит как рамка. Порог 48/255 подобран по bench-материалам (нормальные
+    клипы YAVG 96-126, затемнённый тест - 38-40) и заведомо консервативен.
+    """
+    import re
+
+    rects: list[tuple[int, int, int, int]] = []
+    pending: list[tuple[int, int, int, int]] = []
+    for line in (text or "").splitlines():
+        match = re.search(r"crop=(\d+):(\d+):(\d+):(\d+)", line)
+        if match:
+            w, h, x, y = (int(group) for group in match.groups())
+            if w >= 64 and h >= 64:
+                pending.append((w, h, x, y))
+            continue
+        yavg = re.search(r"lavfi\.signalstats\.YAVG=([\d.]+)", line)
+        if yavg and pending:
+            rect = pending.pop(0)
+            if float(yavg.group(1)) >= min_yavg:
+                rects.append(rect)
+    return rects
+
+
 def detect_crop(
     path: str, frame_w: int, frame_h: int
 ) -> Optional[tuple[int, int, int, int]]:
-    """Ищет запечённые чёрные полосы по нескольким сценам (медиана)."""
+    """Ищет запечённые чёрные полосы по нескольким сценам: только светлые кадры,
+    объединение прямоугольников; обрезка пропускается при расхождении >3%
+    между позициями или если светлых кадров меньше трёх."""
     exe = _ffmpeg_exe()
     if not exe:
         return None
@@ -3868,7 +3898,8 @@ def detect_crop(
                     "6",
                     "-an",
                     "-vf",
-                    "cropdetect=limit=24:round=2:reset=0",
+                    "signalstats,cropdetect=limit=24:round=2:reset=0,"
+                    "metadata=print:key=lavfi.signalstats.YAVG",
                     "-f",
                     "null",
                     "-",
@@ -3881,7 +3912,11 @@ def detect_crop(
             chunks.append(proc.stderr or "")
         except Exception:
             continue
-    rects = filter_crop_outliers(parse_cropdetect("\n".join(chunks)))
+    paired = _bright_crop_rects("\n".join(chunks))
+    if len(paired) < 3:
+        log_video("autocrop skipped: мало светлых кадров")
+        return None
+    rects = filter_crop_outliers(paired)
     if not rects:
         return None
     if crop_divergence(rects, frame_w, frame_h) > 0.03:

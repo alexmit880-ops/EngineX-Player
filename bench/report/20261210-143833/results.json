@@ -1,0 +1,142 @@
+{
+  "environment": {
+    "commit": "c062eea1ec2b01e4d024253eccc3f489f51067f2",
+    "python": "3.11.9",
+    "mpv": "mpv v0.42.0-3-g902818753 Copyright В© 2000-2026 mpv/MPlayer/mplayer2 projects",
+    "ffmpeg": "ffmpeg version 9.1-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+    "ffprobe": "ffprobe version 9.1-essentials_build-www.gyan.dev Copyright (c) 2007-2026 the FFmpeg developers",
+    "generated_at": "2026-12-10T14:38:33"
+  },
+  "results": [
+    {
+      "id": "V1",
+      "title": "Цвет и диапазон (BT.709 limited/full)",
+      "status": "FAIL",
+      "level": "MEASURED",
+      "measured": "patches_tv.mp4 макс. отклонение 3 кодов (чёрный:0 белый:2 серый64:3 серый128:3 серый192:3 красный:2 зелёный:2 синий:3); patches_pc.mp4 макс. отклонение 11 кодов (чёрный:7 белый:2 серый64:11 серый128:7 серый192:4 красный:7 зелёный:1 синий:3); без меток: макс. 3 (чёрный:0 белый:2 серый64:3 серый128:3 серый192:3 красный:2 зелёный:2 синий:3) - поведение mpv по умолчанию",
+      "threshold": "центры патчей ≤ 1 код от эталона (8 бит); шкала монотонна",
+      "unit": "коды",
+      "command": "mpv --vo=image патчи bt709 tv/pc, центры блоков в PNG",
+      "artifacts": [],
+      "notes": "Эталон - номинальные RGB блоков; конверсия RGB↔YUV при кодировании даёт округления порядка 1-2 кодов - фиксируем измеренное, порог не смягчаем.",
+      "classification": "LIMITATION"
+    },
+    {
+      "id": "V2",
+      "title": "Полосы и deband",
+      "status": "FAIL",
+      "level": "MEASURED",
+      "measured": "градиент: плато ≥4px без deband 108, с deband 116 (-7%), уникальных значений 28→28; текстура-шум SSIM(с deband к без) = 0.99842",
+      "threshold": "видимые ступени падают ≥50% при deband; SSIM на текстуре ≥0.98",
+      "unit": "%",
+      "command": "mpv --vo=image grad10.mp4 (--vf=deband для сравнения), ffmpeg ssim",
+      "artifacts": [],
+      "notes": "В приложении стоит --deband=yes (vo-опция gpu); здесь меряем vf=deband в пути vo=image - это приближение, на реальном gpu-пути эффект может отличаться.",
+      "classification": "LIMITATION"
+    },
+    {
+      "id": "V3",
+      "title": "Масштабирование",
+      "status": "SKIP",
+      "level": "MEASURED",
+      "measured": "не выполнено без --hw",
+      "threshold": "MTF50/overshoot ≤8%; регрессия по золотым кадрам SSIM ≥0.995",
+      "unit": "",
+      "command": "",
+      "artifacts": [],
+      "notes": "vo=image не масштабирует кадр в окно, а приложение использует ewa_lanczossharp в gpu-пути (main.py mpv_launch_args). Нужен --hw прогон с окном и снимками IPC.",
+      "classification": "UNKNOWN"
+    },
+    {
+      "id": "V4",
+      "title": "Тональная компрессия HDR→SDR",
+      "status": "SKIP",
+      "level": "MEASURED",
+      "measured": "материал готов: C:\\Users\\btc\\youtube_music_widget\\bench\\data\\hdr_patches.mp4 (8 уровней PQ 0.1..1000 нит)",
+      "threshold": "монотонность; 0.1 нит отличим от 0; сдвиг оттенка ≤5°; без плоского обрезания",
+      "unit": "",
+      "command": "",
+      "artifacts": [],
+      "notes": "Нужен --hw (gpu-next tonemap bt.2390 в приложении). Монитор владельца VA с формальным HDR.",
+      "classification": "UNKNOWN"
+    },
+    {
+      "id": "V5",
+      "title": "Автообрезка (detect_crop приложения)",
+      "status": "PASS",
+      "level": "MEASURED",
+      "measured": "box239.mp4: ожид. (1280, 534, 0, 93), получ. (1280, 534, 0, 92); box20.mp4: ожид. (1280, 640, 0, 40), получ. (1280, 640, 0, 40); pillar.mp4: ожид. (960, 720, 160, 0), получ. (960, 720, 160, 0); nobars.mp4: ожид. None, получ. None; noisebars.mp4: ожид. (1280, 534, 0, 93), получ. (1280, 534, 0, 92); darkbars.mp4: ожид. None, получ. None; varfmt.mp4: ожид. None, получ. None; subbars.mp4 (субтитры в полосе): получ. (1280, 566, 0, 92) - поведение описано, строгая проверка ±2px к нему не применяется",
+      "threshold": "рамка ±2px; 0 ложных на безполосных; <2% и >25% отбрасывается; сброс на след. файле",
+      "unit": "пиксели",
+      "command": "main.detect_crop(path, 1280, 720) по сгенерированным клипам",
+      "artifacts": [],
+      "notes": "detect_crop приложения: cropdetect=limit=24:round=2:reset=0, медиана/union, normalize_crop (≥50% стороны), crop_divergence>3% -> отказ. subbars - неоднозначный случай.",
+      "classification": ""
+    },
+    {
+      "id": "V6",
+      "title": "Ритм кадров и потери",
+      "status": "SKIP",
+      "level": "MEASURED",
+      "measured": "не выполнено без --hw",
+      "threshold": "1080p60 H.264: hwdec≠no, потери 0; остальные ≤0.1%; 24p@144Гц идеальная каденция",
+      "unit": "",
+      "command": "",
+      "artifacts": [],
+      "notes": "Нужны окно, реальный дисплей 3440x1440@144Гц и свойства mpv по IPC (разрешение владельца, раздел 12.5).",
+      "classification": "UNKNOWN"
+    },
+    {
+      "id": "V7",
+      "title": "Отклик: первый кадр и перемотка",
+      "status": "PASS",
+      "level": "MEASURED",
+      "measured": "холодный старт+первый кадр 272 мс; старт с seek=11с 281 мс",
+      "threshold": "первый кадр <500 мс; перемотка <300 мс",
+      "unit": "мс",
+      "command": "mpv --vo=image --frames=1 box239.mp4 (стенные часы процесса)",
+      "artifacts": [],
+      "notes": "Замер включает старт процесса mpv; внутри запущенного приложения seek быстрее. Пороги брифа применены как есть к этому прокси-замеру.",
+      "classification": ""
+    },
+    {
+      "id": "V8",
+      "title": "Аппаратное декодирование на RX 570",
+      "status": "PASS",
+      "level": "MEASURED",
+      "measured": "h264_1080.mp4: hwdec-current='d3d11va-copy' rc=0; hevc_1080.mp4: hwdec-current='d3d11va-copy' rc=0",
+      "threshold": "FAIL, если H.264 1080p не аппаратный (hwdec-current=no)",
+      "unit": "строка",
+      "command": "mpv --vo=null --hwdec=auto-safe + lua dump hwdec-current",
+      "artifacts": [],
+      "notes": "Приложение запускается с --hwdec=auto-safe (main.py:3266); --wid окно не требуется.",
+      "classification": ""
+    },
+    {
+      "id": "V9",
+      "title": "Масштаб Windows и окно",
+      "status": "SKIP",
+      "level": "MEASURED",
+      "measured": "не выполнено без --hw",
+      "threshold": "нет мыла при 100/125/150%; полноэкранный режим возвращается в ту же раскладку",
+      "unit": "",
+      "command": "",
+      "artifacts": [],
+      "notes": "Требует смены масштаба Windows и окна приложения - разрешения владельца (раздел 12.5).",
+      "classification": "UNKNOWN"
+    },
+    {
+      "id": "V10",
+      "title": "Синхронизация A/V",
+      "status": "PASS",
+      "level": "MEASURED",
+      "measured": "off: вспышек 12, щелчков 6, медианная разница -0.1 мс, дрейф +0.00 мс/мин; 5.1_upmix: вспышек 12, щелчков 6, медианная разница -9.5 мс, дрейф -0.00 мс/мин",
+      "threshold": "|avsync| ≤30 мс; дрейф ≤5 мс/мин; сравнить с апмиксом и без",
+      "unit": "мс",
+      "command": "кадры ffmpeg gray + mpv ao=pcm (off и 5.1_upmix): вспышки drawbox vs щелчки 1кГц",
+      "artifacts": [],
+      "notes": "Кадры берутся декодером ffmpeg (презентационные времена), звук - рендером mpv ao=pcm от тех же PTS источника; это офлайн-метод без окна.",
+      "classification": ""
+    }
+  ]
+}
