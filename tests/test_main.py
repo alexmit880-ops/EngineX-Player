@@ -1901,6 +1901,21 @@ def test_iptv_library_roundtrip(tmp_path, monkeypatch):
     assert main.load_iptv_library() == []
 
 
+def test_save_iptv_check_results_persists(tmp_path, monkeypatch):
+    """Результаты проверки сохраняются на диск сразу, даже если окно закрыли."""
+    monkeypatch.setattr(main, "_app_data_dir", lambda: tmp_path)
+    main.save_iptv_library([{"url": "u1"}, {"url": "u2"}])
+    _channels, removed = main.save_iptv_check_results(
+        {"u1": False, "u2": True}, stamp="2026-12-10T12:00"
+    )
+    assert removed == 0
+    stored = {c["url"]: c for c in main.load_iptv_library()}
+    assert stored["u1"]["alive"] is False and stored["u1"]["fails"] == 1
+    assert stored["u2"]["alive"] is True
+    main.save_iptv_check_results({"u1": False})
+    assert [c["url"] for c in main.load_iptv_library()] == ["u2"]
+
+
 def test_merge_iptv_library_dedupes():
     """Библиотека сливает повторы по URL и сохраняет статусы проверки."""
     existing = [{"url": "u1", "name": "A", "group": "G", "alive": True, "fails": 0}]

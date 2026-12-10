@@ -4518,6 +4518,20 @@ def sort_iptv_channels(channels: list[dict]) -> list[dict]:
     return sorted(channels or [], key=key)
 
 
+_IPTV_LIBRARY_LOCK = threading.Lock()
+
+
+def save_iptv_check_results(
+    results: dict[str, bool], stamp: str = ""
+) -> tuple[list[dict], int]:
+    """Применяет результаты проверки к библиотеке на диске (переживает закрытие окна)."""
+    with _IPTV_LIBRARY_LOCK:
+        channels = load_iptv_library()
+        channels, removed = apply_iptv_check(channels, results, stamp=stamp)
+        save_iptv_library(channels)
+    return channels, removed
+
+
 def parse_m3u(text: str) -> list[dict]:
     """Разбирает IPTV-плейлист (M3U/M3U8 с #EXTINF) в список каналов."""
     import re
@@ -5222,6 +5236,7 @@ class IptvCheckWorker(QThread):
     def __init__(self, channels: list[dict]) -> None:
         super().__init__()
         self._stop = False
+        self._results: dict[str, bool] = {}
         self._targets: list[tuple[str, list]] = []
         seen: set[str] = set()
         # сначала перепроверяем то, что считалось живым: именно это открывают
@@ -5265,7 +5280,20 @@ class IptvCheckWorker(QThread):
         finally:
             # не ждём зависшие пробы: они не трогают Qt-объекты
             pool.shutdown(wait=False, cancel_futures=True)
+        import datetime
+
+        # результат сохраняем сами: окно могут закрыть до окончания проверки
+        try:
+            save_iptv_check_results(
+                results, datetime.datetime.now().isoformat(timespec="minutes")
+            )
+        except Exception:
+            pass  # проблемы библиотеки не должны ронять проверку
+        self._results = results
         self.finished.emit(results)
+
+    def results(self) -> dict[str, bool]:
+        return dict(self._results)
 
 
 class ArchiveSearchWorker(QThread):
@@ -9698,6 +9726,7 @@ class IptvDialog(QDialog):
         ):
             return
         self.btn_check.setEnabled(False)
+        self._check_before = len(self._channels)
         worker = IptvCheckWorker(targets)
         self._check_worker = worker
         _IPTV_CHECKERS.add(worker)
@@ -9710,11 +9739,10 @@ class IptvDialog(QDialog):
         self.lbl_info.setText(f"Проверка каналов: {done}/{total} · живых {alive}…")
 
     def _on_check_finished(self, results: dict) -> None:
-        import datetime
-
-        stamp = datetime.datetime.now().isoformat(timespec="minutes")
-        self._channels, removed = apply_iptv_check(self._channels, results, stamp=stamp)
-        self._save_cache(str(self.settings.value("iptv_source", "") or ""))
+        # воркер уже применил и сохранил результаты - подхватываем с диска
+        self._channels = load_iptv_library()
+        before = getattr(self, "_check_before", len(self._channels))
+        removed = max(0, before - len(self._channels))
         self.btn_check.setEnabled(True)
         self._refresh_group_filter()
         self._fill_list()
