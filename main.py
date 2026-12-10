@@ -8908,6 +8908,22 @@ class RadioStationsDialog(QDialog):
         return list(self._stations)
 
 
+def resize_edge_flags(edges: str):
+    """'tl' -> Qt.Edge.LeftEdge | Qt.Edge.TopEdge (для startSystemResize)."""
+    mapping = {
+        "l": Qt.Edge.LeftEdge,
+        "r": Qt.Edge.RightEdge,
+        "t": Qt.Edge.TopEdge,
+        "b": Qt.Edge.BottomEdge,
+    }
+    flags = None
+    for char in str(edges or ""):
+        edge = mapping.get(char)
+        if edge is not None:
+            flags = edge if flags is None else flags | edge
+    return flags
+
+
 class ResizeGrip(QWidget):
     """Невидимая ручка на краю окна: тянется мышкой, как рамка обычного окна."""
 
@@ -8931,6 +8947,12 @@ class ResizeGrip(QWidget):
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
         if event.button() == Qt.MouseButton.LeftButton:
+            handle = self.window().windowHandle()
+            edges = resize_edge_flags(self.edges)
+            if handle is not None and edges and handle.startSystemResize(edges):
+                # нативное изменение размера: ОС сама тянет рамку, без лагов
+                event.accept()
+                return
             self._start_pos = event.globalPosition().toPoint()
             self._start_geo = self.window().geometry()
             event.accept()
@@ -9794,10 +9816,11 @@ class MusicWidget(QMainWindow):
         search_lay = QHBoxLayout()
         self.ed_search = QLineEdit()
         self.ed_search.setPlaceholderText("Поиск песен, артистов или ссылка…")
-        self.ed_search.returnPressed.connect(self._do_search)
+        self.ed_search.returnPressed.connect(self._submit_search)
         self.ed_search.installEventFilter(self)
         self._completer = QCompleter(self._history_model, self)
         self._completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self._completer.setFilterMode(Qt.MatchFlag.MatchContains)
         self._completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
         self.ed_search.setCompleter(self._completer)
         self.btn_search = QPushButton("Искать")
@@ -10565,8 +10588,8 @@ class MusicWidget(QMainWindow):
         self._position_grips()
 
     def _position_grips(self) -> None:
-        thickness = 6
-        corner = 12
+        thickness = 8
+        corner = 18
         w, h = self.width(), self.height()
         boxes = {
             "l": (0, corner, thickness, max(1, h - 2 * corner)),
@@ -11490,7 +11513,9 @@ class MusicWidget(QMainWindow):
             and not self.ed_search.text()
             and self._history
         ):
-            QTimer.singleShot(0, self._completer.complete)
+            popup = self._completer.popup()
+            if popup is None or not popup.isVisible():
+                QTimer.singleShot(0, self._completer.complete)
         return super().eventFilter(obj, event)
 
     def _open_url(self, url: str) -> None:
@@ -11629,7 +11654,17 @@ class MusicWidget(QMainWindow):
         self.lbl_status.setText("Не удалось включить поток")
         return False
 
+    def _submit_search(self) -> None:
+        """Enter в поиске: сначала прячем подсказки, потом ищем."""
+        popup = self._completer.popup()
+        if popup is not None:
+            popup.hide()
+        self._do_search()
+
     def _do_search(self) -> None:
+        popup = getattr(self, "_completer", None)
+        if popup is not None and popup.popup() is not None:
+            popup.popup().hide()
         q = self.ed_search.text().strip()
         if not q:
             return
@@ -13980,6 +14015,11 @@ class MusicWidget(QMainWindow):
         if event.button() == Qt.MouseButton.LeftButton and self._drag_allowed(
             self.childAt(event.pos())
         ):
+            handle = self.windowHandle()
+            if handle is not None and handle.startSystemMove():
+                # нативное перемещение окна: плавно даже с видео внутри
+                event.accept()
+                return
             self._drag_pos = (
                 event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             )

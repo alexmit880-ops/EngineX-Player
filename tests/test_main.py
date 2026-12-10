@@ -2206,6 +2206,17 @@ def test_parse_m3u_tvg_id():
     assert channels[0]["tvg_id"] == "ch1"
 
 
+def test_resize_edge_flags():
+    """Края ручки окна превращаются в флаги Qt для нативного resize."""
+    from PyQt6.QtCore import Qt
+
+    assert main.resize_edge_flags("tl") == (Qt.Edge.LeftEdge | Qt.Edge.TopEdge)
+    assert main.resize_edge_flags("br") == (Qt.Edge.RightEdge | Qt.Edge.BottomEdge)
+    assert main.resize_edge_flags("l") == Qt.Edge.LeftEdge
+    assert main.resize_edge_flags("") is None
+    assert main.resize_edge_flags("xyz") is None
+
+
 def test_archive_audio_candidates_sorted():
     files = [
         {"name": "small.mp3", "size": "10"},
