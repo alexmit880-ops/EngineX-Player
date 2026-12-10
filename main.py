@@ -10934,13 +10934,15 @@ class MusicWidget(QMainWindow):
         info_lay.setSpacing(2)
         self.lbl_now_title = QLabel("Ничего не воспроизводится")
         self.lbl_now_title.setStyleSheet(
-            "color:#a6a6b3; font-weight:600; font-size:14px;"
+            "color:#ffffff; font-weight:600; font-size:14px;"
         )
         self.lbl_now_title.setWordWrap(True)
         self.lbl_now_artists = QLabel("Выберите трек в списке")
-        self.lbl_now_artists.setStyleSheet("color:#aaa; font-size:12px;")
+        self.lbl_now_artists.setStyleSheet(
+            "color:rgba(255,255,255,0.85); font-size:12px;"
+        )
         self.lbl_now_album = QLabel("")
-        self.lbl_now_album.setStyleSheet("color:#888; font-size:10px;")
+        self.lbl_now_album.setStyleSheet("color:rgba(255,255,255,0.7); font-size:10px;")
         info_lay.addWidget(self.lbl_now_title)
         info_lay.addWidget(self.lbl_now_artists)
         info_lay.addWidget(self.lbl_now_album)
@@ -11656,6 +11658,18 @@ class MusicWidget(QMainWindow):
         # "" вместо None: в apply_theme_to_tree None значит «бренд не задан, сохранить»
         apply_theme_to_tree(self, self._theme_light, self._theme_brand or "")
         refresh_all_icons()
+        # Подписи нижней панели поверх акцентного градиента - всегда светлые.
+        if getattr(self, "lbl_now_title", None) is not None:
+            size = 12 if getattr(self, "_compact", False) else 14
+            self.lbl_now_title.setStyleSheet(
+                f"color:#ffffff; font-weight:700; font-size:{size}px;"
+            )
+            self.lbl_now_artists.setStyleSheet(
+                "color:rgba(255,255,255,0.85); font-size:12px;"
+            )
+            self.lbl_now_album.setStyleSheet(
+                "color:rgba(255,255,255,0.7); font-size:10px;"
+            )
 
     def _cycle_theme(self) -> None:
         """Ctrl+Shift+T: следующая тема по кругу (выбор сохраняется)."""
@@ -11708,8 +11722,10 @@ class MusicWidget(QMainWindow):
             #root { background: qlineargradient(x1:0,y1:0,x2:1,y2:1,
                         stop:0 #0f0f11, stop:1 #1a1a1e);
                     border-radius: 16px; border: 1px solid rgba(255,255,255,0.08); }
-            #now { background: rgba(255,255,255,0.06); border-radius: 12px;
-                   border: 1px solid rgba(255,255,255,0.08); }
+            #now { background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+                         stop:0 #f43f5e, stop:1 #23232b);
+                   border-radius: 14px;
+                   border: 2px solid #f43f5e; }
 
             /* тонкие тёмные скроллбары вместо светлых системных */
             QScrollBar:vertical { background: transparent; width: 6px; margin: 3px; }
