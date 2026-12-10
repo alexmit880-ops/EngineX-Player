@@ -14,3 +14,6 @@ dist/
 
 # Логи и временные файлы
 *.log
+
+# Bench: сгенерированные материалы (воссоздаются bench/gen/materials.py)
+bench/data/
