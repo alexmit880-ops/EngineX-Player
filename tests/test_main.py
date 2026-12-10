@@ -1227,6 +1227,54 @@ def test_group_home_picks():
     assert groups[3][1][0]["id"] == "x1"
 
 
+def test_youtube_category_picks():
+    """Категории youtube.com в подборках: 8 тем, группа в меню, query в load_id."""
+    picks = main.youtube_category_picks()
+    assert [p["title"] for p in picks] == [
+        "Видеоигры",
+        "Сейчас в эфире",
+        "Подкасты",
+        "Музыка",
+        "Джемы",
+        "Экшен и приключения",
+        "Анимация",
+        "Туризм",
+    ]
+    assert all(p["source"] == "youtube_category" for p in picks)
+    assert all(p["load_id"] for p in picks)
+    groups = main.group_home_picks(picks)
+    assert [label for label, _items in groups] == ["YouTube — категории"]
+
+
+def test_search_videos_uses_videos_filter(monkeypatch):
+    """search_videos ищет именно videos и собирает Song с video_id."""
+    captured = {}
+
+    class FakeYT:
+        def search(self, query, filter=None, limit=10):
+            captured["query"] = query
+            captured["filter"] = filter
+            return [
+                {
+                    "videoId": "abc123",
+                    "title": "Видео одно",
+                    "resultType": "video",
+                    "artists": [{"name": "Канал"}],
+                    "duration": "3:21",
+                    "thumbnails": [{"url": "http://x/y.jpg"}],
+                }
+            ]
+
+    monkeypatch.setattr("main._HAS_YTMUSIC", True)
+    monkeypatch.setattr("main.YTMusic", lambda: FakeYT())
+    svc = YTMusicService()
+    songs = svc.search_videos("видеоигры", limit=5)
+    assert captured == {"query": "видеоигры", "filter": "videos"}
+    assert len(songs) == 1
+    assert songs[0].video_id == "abc123"
+    assert songs[0].kind == "video"
+
+
 def test_songs_from_soundcloud_entries():
     """Плоские записи yt-dlp -> Song (поиск и сеты SoundCloud)."""
     songs = main.songs_from_soundcloud_entries(

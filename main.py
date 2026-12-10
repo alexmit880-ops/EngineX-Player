@@ -1622,8 +1622,40 @@ def rutube_category_songs(category_id: str, limit: int = 30) -> list["Song"]:
     return parse_rutube_results(response.json(), limit)
 
 
+YOUTUBE_CATEGORY_QUERIES = (
+    ("Видеоигры", "видеоигры прохождения"),
+    ("Сейчас в эфире", "прямой эфир"),
+    ("Подкасты", "подкасты"),
+    ("Музыка", "популярные музыкальные клипы"),
+    ("Джемы", "джем сессия музыканты"),
+    ("Экшен и приключения", "приключенческие фильмы трейлеры"),
+    ("Анимация", "анимация мультфильмы"),
+    ("Туризм", "туризм путешествия"),
+)
+
+
+def youtube_category_picks() -> list[dict]:
+    """Категории главной youtube.com как подборки: видео по темам (поиск).
+
+    Точная персональная лента главной («Новое для вас» и т.п.) без входа в
+    аккаунт не отдаётся, поэтому это тематические подборки видео-поиска;
+    грузятся через search_videos по load_id=запрос.
+    """
+    return [
+        {
+            "id": f"ytcat:{query}",
+            "title": label,
+            "byline": "Видео по теме",
+            "source": "youtube_category",
+            "load_id": query,
+        }
+        for label, query in YOUTUBE_CATEGORY_QUERIES
+    ]
+
+
 PICK_GROUPS = (
     ("youtube", "YouTube Music"),
+    ("youtube_category", "YouTube — категории"),
     ("rutube", "Rutube — категории"),
     ("soundcloud", "SoundCloud"),
 )
@@ -1822,6 +1854,18 @@ class YTMusicService:
                     liked=bool(item.get("likeStatus")),
                 )
             )
+        return songs
+
+    def search_videos(self, query: str, limit: int = 30) -> list[Song]:
+        """Видео по запросу (категории-подборки): фильтр videos у поиска."""
+        if not self.yt:
+            raise RuntimeError("ytmusicapi не установлен")
+        raw = self.yt.search(query, filter="videos", limit=limit)
+        songs: list[Song] = []
+        for item in raw or []:
+            song = song_from_yt_item(item)
+            if song is not None and song.video_id:
+                songs.append(song)
         return songs
 
     def get_related(self, video_id: str, limit: int = 15) -> list[Song]:
@@ -6017,6 +6061,10 @@ class HomeFeedWorker(QThread):
                 pass
             picks = merged[:16]
             try:
+                picks = picks + youtube_category_picks()
+            except Exception:
+                pass
+            try:
                 picks = picks + rutube_categories()
             except Exception:
                 pass
@@ -6067,6 +6115,8 @@ class HomePickWorker(QThread):
                 songs = rutube_category_songs(load_id)
             elif source == "soundcloud":
                 songs = soundcloud_set_songs(load_id)
+            elif source == "youtube_category":
+                songs = self.service.search_videos(load_id)
             else:
                 songs = self.service.get_playlist_songs(load_id)
             self.finished.emit((pick_id, songs))
