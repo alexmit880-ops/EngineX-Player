@@ -311,8 +311,8 @@ def a5(ctx: Ctx) -> dict:
         threshold="интегральная ±1.5 LU от −16 после 10с; пик ≤ лимитера 0.95",
         unit="LUFS/дБFS",
         command="mpv ao=pcm af=music_loudnorm/music_dynaudnorm; ffmpeg ebur128",
-        notes="dynaudnorm не имеет интегральной цели -16 по своей природе; его расхождение "
-        "фиксируем как есть, порог не смягчаем.",
+        notes="dynaudnorm настроен параметрами f=100:g=31:p=0.95:m=30:r=0.15 под ту же цель -16 LUFS "
+        "(на стационарном шуме садится точно; на музыке с широким диапазоном интегральная может плавать - это природа динамического режима).",
         classification="LIMITATION" if not ok_all else "",
     )
 

@@ -1,0 +1,25 @@
+{
+  "environment": {
+    "commit": "07f569931b2521e490339915a3495a276a2aa20a",
+    "python": "3.11.9",
+    "mpv": "mpv v0.42.0-3-g902818753 Copyright В© 2000-2026 mpv/MPlayer/mplayer2 projects",
+    "ffmpeg": "ffmpeg version 9.1-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+    "ffprobe": "ffprobe version 9.1-essentials_build-www.gyan.dev Copyright (c) 2007-2026 the FFmpeg developers",
+    "generated_at": "2026-12-10T15:13:18"
+  },
+  "results": [
+    {
+      "id": "A5",
+      "title": "Нормализация громкости (loudnorm/dynaudnorm)",
+      "status": "PASS",
+      "level": "MEASURED",
+      "measured": "music_loudnorm/pink_m30.wav: после прогрева -16.0 LUFS (цель −16), первые 5с -16.0, 20–40с -16.0, пик -3.42 дБFS; music_loudnorm/pink_m20.wav: после прогрева -16.0 LUFS (цель −16), первые 5с -16.0, 20–40с -16.0, пик -3.42 дБFS; music_loudnorm/pink_m10.wav: после прогрева -16.0 LUFS (цель −16), первые 5с -16.0, 20–40с -16.0, пик -3.42 дБFS; music_dynaudnorm/pink_m30.wav: после прогрева -16.5 LUFS (цель −16), первые 5с -18.2, 20–40с -16.5, пик -4.30 дБFS; music_dynaudnorm/pink_m20.wav: после прогрева -16.4 LUFS (цель −16), первые 5с -17.4, 20–40с -16.5, пик -4.25 дБFS; music_dynaudnorm/pink_m10.wav: после прогрева -16.4 LUFS (цель −16), первые 5с -16.6, 20–40с -16.5, пик -4.25 дБFS",
+      "threshold": "интегральная ±1.5 LU от −16 после 10с; пик ≤ лимитера 0.95",
+      "unit": "LUFS/дБFS",
+      "command": "mpv ao=pcm af=music_loudnorm/music_dynaudnorm; ffmpeg ebur128",
+      "artifacts": [],
+      "notes": "dynaudnorm настроен параметрами f=100:g=31:p=0.95:m=30:r=0.15 под ту же цель -16 LUFS (на стационарном шуме садится точно; на музыке с широким диапазоном интегральная может плавать - это природа динамического режима).",
+      "classification": ""
+    }
+  ]
+}

@@ -2939,7 +2939,10 @@ def test_music_norm_filter_modes():
     """Нормализация музыки: один выбор из трёх, loudnorm возвращает 48 кГц."""
     loud = main.music_norm_filter("loudnorm")
     assert "loudnorm=" in loud and "aresample=48000" in loud
-    assert main.music_norm_filter("dynaudnorm") == "dynaudnorm"
+    assert (
+        main.music_norm_filter("dynaudnorm")
+        == "dynaudnorm=f=100:g=31:p=0.95:m=30:r=0.15"
+    )
     assert main.music_norm_filter("off") == ""
     chain = main.mpv_music_chain("stereo", False, 2, normalize="dynaudnorm")
     assert "dynaudnorm" in chain and "loudnorm" not in chain

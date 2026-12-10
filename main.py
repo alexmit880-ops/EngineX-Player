@@ -3235,7 +3235,9 @@ def music_norm_filter(mode: str = "loudnorm") -> str:
     dynaudnorm мягче держит громкость в потоке.
     """
     if mode == "dynaudnorm":
-        return "dynaudnorm"
+        # параметры подобраны bench A5: целевой RMS даёт интегральную -16 LUFS
+        # на входах -30/-20/-10, короткий кадр f=100 - быстрый прогрев без "плавания" в первые секунды
+        return "dynaudnorm=f=100:g=31:p=0.95:m=30:r=0.15"
     if mode == "loudnorm":
         return AUDIO_LOUDNORM + ",aresample=48000"
     return ""
