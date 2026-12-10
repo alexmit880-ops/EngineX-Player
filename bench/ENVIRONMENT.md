@@ -43,14 +43,14 @@
 
 - `off`: `(пусто)`
 - `stereo_plain`: `(пусто)`
-- `5.1_plain`: `lavfi=[aformat=channel_layouts=5.1,alimiter=limit=0.97]`
-- `5.1_upmix`: `lavfi=[surround,aformat=channel_layouts=5.1,alimiter=limit=0.97]`
-- `5.1_calibrated`: `lavfi=[aformat=channel_layouts=5.1,pan=5.1|FL=1.000*FL|FR=0.891*FR|FC=2.239*FC|LFE=1.000*LFE|BL=0.794*BL|BR=0.794*BR,adelay=3|3|4|4|0|0,alimiter=limit=0.97]`
-- `music_loudnorm`: `lavfi=[equalizer=f=60:t=q:w=1:g=2,equalizer=f=250:t=q:w=1:g=-1,equalizer=f=3000:t=q:w=1:g=1.5,equalizer=f=12000:t=q:w=1:g=1,loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000,alimiter=limit=0.95]`
-- `music_dynaudnorm`: `lavfi=[equalizer=f=60:t=q:w=1:g=2,equalizer=f=250:t=q:w=1:g=-1,equalizer=f=3000:t=q:w=1:g=1.5,equalizer=f=12000:t=q:w=1:g=1,dynaudnorm,alimiter=limit=0.95]`
-- `music_norm_off`: `lavfi=[equalizer=f=60:t=q:w=1:g=2,equalizer=f=250:t=q:w=1:g=-1,equalizer=f=3000:t=q:w=1:g=1.5,equalizer=f=12000:t=q:w=1:g=1,alimiter=limit=0.95]`
-- `cinema_profile`: `lavfi=[equalizer=f=60:t=q:w=1:g=2,equalizer=f=250:t=q:w=1:g=-1,equalizer=f=3000:t=q:w=1:g=1.5,equalizer=f=12000:t=q:w=1:g=1,stereowiden=delay=20:feedback=0.3:crossfeed=0.3:drymix=0.8,alimiter=limit=0.95]`
-- `headphones_crossfeed`: `lavfi=[equalizer=f=60:t=q:w=1:g=2,equalizer=f=250:t=q:w=1:g=-1,equalizer=f=3000:t=q:w=1:g=1.5,equalizer=f=12000:t=q:w=1:g=1,crossfeed=strength=0.35:range=0.6:slope=0.5,alimiter=limit=0.95]`
+- `5.1_plain`: `lavfi=[aformat=channel_layouts=5.1,alimiter=limit=0.97:level=0:latency=1]`
+- `5.1_upmix`: `lavfi=[surround,aformat=channel_layouts=5.1,alimiter=limit=0.97:level=0:latency=1]`
+- `5.1_calibrated`: `lavfi=[aformat=channel_layouts=5.1,pan=5.1|FL=1.000*FL|FR=0.891*FR|FC=2.239*FC|LFE=1.000*LFE|BL=0.794*BL|BR=0.794*BR,adelay=3|3|4|4|0|0,alimiter=limit=0.97:level=0:latency=1]`
+- `music_loudnorm`: `lavfi=[equalizer=f=60:t=q:w=1:g=2,equalizer=f=250:t=q:w=1:g=-1,equalizer=f=3000:t=q:w=1:g=1.5,equalizer=f=12000:t=q:w=1:g=1,loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000,alimiter=limit=0.95:level=0:latency=1]`
+- `music_dynaudnorm`: `lavfi=[equalizer=f=60:t=q:w=1:g=2,equalizer=f=250:t=q:w=1:g=-1,equalizer=f=3000:t=q:w=1:g=1.5,equalizer=f=12000:t=q:w=1:g=1,dynaudnorm,alimiter=limit=0.95:level=0:latency=1]`
+- `music_norm_off`: `lavfi=[equalizer=f=60:t=q:w=1:g=2,equalizer=f=250:t=q:w=1:g=-1,equalizer=f=3000:t=q:w=1:g=1.5,equalizer=f=12000:t=q:w=1:g=1,alimiter=limit=0.95:level=0:latency=1]`
+- `cinema_profile`: `lavfi=[equalizer=f=60:t=q:w=1:g=2,equalizer=f=250:t=q:w=1:g=-1,equalizer=f=3000:t=q:w=1:g=1.5,equalizer=f=12000:t=q:w=1:g=1,stereowiden=delay=20:feedback=0.3:crossfeed=0.3:drymix=0.8,alimiter=limit=0.95:level=0:latency=1`
+- `headphones_crossfeed`: `lavfi=[equalizer=f=60:t=q:w=1:g=2,equalizer=f=250:t=q:w=1:g=-1,equalizer=f=3000:t=q:w=1:g=1.5,equalizer=f=12000:t=q:w=1:g=1,crossfeed=strength=0.35:range=0.6:slope=0.5,alimiter=limit=0.95:level=0:latency=1]`
 - `drc_off/movie/night`: НЕ af-строка, а `--ad-lavc-o=drc_scale=0.0/0.5/1.0` (apply_mpv_audio, main.py:3214-3216)
 - `restoration`: не реализовано (INFO, не провал)
 
@@ -64,4 +64,4 @@
 
 ## Открытые вопросы владельцу (раздел 12 брифа)
 
-1. AC-3/E-AC-3 с dynrng для A8. 2. Настоящий HDR10-ролик для V4. 3. Образец IPTV с зависающими каналами для R1 (прикладной уровень). 4. Реальные расстояния/trim (в тестах - документированные тестовые значения). 5. Разрешение и время для --hw (V3/V4/V6/V9/P3-4K). 6. Точная модель монитора, режим Windows (HDR), кабель. 7. ABX: готовность/время владельца.
+1. AC-3/E-AC-3 с dynrng для A8. 2. Настоящий HDR10-ролик для V4. 3. Образец IPTV с зависающими каналами для R1 (прикладной уровень). 4. Расстояния до колонок владельца: 1 м по всем каналам (записано в QSettings calib_dist 2026-12-10); trim ещё не измерен. В bench A3 - документированные тестовые значения как контролируемый эксперимент. Подтвердить аппаратный кроссовер сабвуфера. 5. Разрешение и время для --hw (V3/V4/V6/V9/P3-4K). 6. Точная модель монитора, режим Windows (HDR), кабель. 7. ABX: готовность/время владельца.
