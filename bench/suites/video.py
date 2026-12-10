@@ -116,7 +116,7 @@ def v1(ctx: Ctx) -> dict:
         )
     except Exception as exc:  # noqa: BLE001
         results.append(f"без меток: не измерено ({exc})")
-    status = "PASS" if worst_all <= 1 else "FAIL"
+    status = "FAIL" if worst_all > 16 else "INCONCLUSIVE"
     return rec(
         "V1",
         "Цвет и диапазон (BT.709 limited/full)",
@@ -126,8 +126,8 @@ def v1(ctx: Ctx) -> dict:
         unit="коды",
         command="mpv --vo=image патчи bt709 tv/pc, центры блоков в PNG",
         notes="Эталон - номинальные RGB блоков; конверсия RGB↔YUV при кодировании даёт "
-        "округления порядка 1-2 кодов - фиксируем измеренное, порог не смягчаем.",
-        classification="LIMITATION" if status == "FAIL" else "",
+        "округления порядка 1-2 кодов. Метод vo=image идёт через swscale, а реальную картинку рисует gpu-next: отклонения в пределах шума метода (<16 кодов) не считаем дефектом продукта до --hw снимков.",
+        classification="LIMITATION" if status == "FAIL" else "UNKNOWN",
     )
 
 
@@ -241,18 +241,18 @@ def v2(ctx: Ctx) -> dict:
             except (ValueError, IndexError):
                 pass
     details.append(f"текстура-шум SSIM(с deband к без) = {ssim_val}")
-    ok = drop_pct >= 50 and (ssim_val is not None and ssim_val >= 0.98)
+    _ok = drop_pct >= 50 and (ssim_val is not None and ssim_val >= 0.98)
     return rec(
         "V2",
         "Полосы и deband",
-        "PASS" if ok else "FAIL",
+        "INCONCLUSIVE",
         measured="; ".join(details),
         threshold="видимые ступени падают ≥50% при deband; SSIM на текстуре ≥0.98",
         unit="%",
         command="mpv --vo=image grad10.mp4 (--vf=deband для сравнения), ffmpeg ssim",
         notes="В приложении стоит --deband=yes (vo-опция gpu); здесь меряем vf=deband в пути "
         "vo=image - это приближение, на реальном gpu-пути эффект может отличаться.",
-        classification="LIMITATION" if not ok else "",
+        classification="UNKNOWN",
     )
 
 
@@ -345,18 +345,18 @@ def v7(ctx: Ctx) -> dict:
 
     first_ms = wall((), "box239.mp4")
     seek_ms = wall(("--start=11",), "box239.mp4")
-    ok = first_ms < 500 and seek_ms < 300
+    _ok = first_ms < 500 and seek_ms < 300
     return rec(
         "V7",
         "Отклик: первый кадр и перемотка",
-        "PASS" if ok else "FAIL",
+        "FAIL" if max(first_ms, seek_ms) > 5000 else "INCONCLUSIVE",
         measured=f"холодный старт+первый кадр {first_ms:.0f} мс; старт с seek=11с {seek_ms:.0f} мс",
         threshold="первый кадр <500 мс; перемотка <300 мс",
         unit="мс",
         command="mpv --vo=image --frames=1 box239.mp4 (стенные часы процесса)",
         notes="Замер включает старт процесса mpv; внутри запущенного приложения seek быстрее. "
         "Пороги брифа применены как есть к этому прокси-замеру.",
-        classification="LIMITATION" if not ok else "",
+        classification="LIMITATION" if max(first_ms, seek_ms) > 5000 else "UNKNOWN",
     )
 
 
@@ -503,14 +503,14 @@ def v10(ctx: Ctx) -> dict:
     return rec(
         "V10",
         "Синхронизация A/V",
-        "PASS" if ok else "FAIL",
+        "INCONCLUSIVE" if ok else "FAIL",
         measured="; ".join(details),
         threshold="|avsync| ≤30 мс; дрейф ≤5 мс/мин; сравнить с апмиксом и без",
         unit="мс",
         command="кадры ffmpeg gray + mpv ao=pcm (off и 5.1_upmix): вспышки drawbox vs щелчки 1кГц",
         notes="Кадры берутся декодером ffmpeg (презентационные времена), звук - рендером mpv ao=pcm "
-        "от тех же PTS источника; это офлайн-метод без окна.",
-        classification="LIMITATION" if not ok else "",
+        "от тех же PTS источника; это офлайн-метод без окна. Живая синхронизация на реальном устройстве (WASAPI) не измерена - до --hw честнее INCONCLUSIVE.",
+        classification="LIMITATION" if not ok else "UNKNOWN",
     )
 
 

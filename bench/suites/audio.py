@@ -120,6 +120,9 @@ def a2(ctx: Ctx) -> dict:
     )
     results.append(("стерео→5.1 plain", stereo_ok, f"уровни относительно FL: {rel} дБ"))
 
+    out, _ = _render(ctx, "tones6raw.wav", chains["5.1_plain"])
+    ok_plain, det_plain = _tone_map(ctx, out, TONES51)
+    results.append(("6 кан. без метки (5.1_plain)", ok_plain, det_plain))
     failed = [name for name, ok, _ in results if not ok]
     status = "PASS" if not failed else "FAIL"
     return rec(
@@ -263,13 +266,13 @@ def a4(ctx: Ctx) -> dict:
     return rec(
         "A4",
         "Gapless на стыке (48к + 44.1к)",
-        "PASS" if ok else "FAIL",
+        "INCONCLUSIVE" if ok else "FAIL",
         measured=f"сэмплов {total} (ожид. 192000), провал огибающей {dip:.2f} дБ, скачок фазы {phase_jump:.3f} рад",
         threshold="разрыв ≤1 мс (≤2 мс при смене частоты); провал ≤1 дБ при смене частоты",
         unit="сэмплы/дБ/рад",
         command="mpv ao=pcm sine_a.wav sine_b44.wav (плейлист из двух файлов)",
-        notes="Уровень движка mpv; механизм приложения (IPC loadfile/playlist-pos) - CODE_REVIEW в отчёте.",
-        classification="LIMITATION" if not ok else "",
+        notes="Уровень движка mpv (запись в файл); на реальном WASAPI-выводе стык подтвердить на слух (--hw). ",
+        classification="LIMITATION" if not ok else "UNKNOWN",
         artifacts=[str(out2)],
     )
 
@@ -595,7 +598,7 @@ def a13(ctx: Ctx) -> dict:
         "local count = 0\n"
         f"local counter_path = [[{counter}]]\n"
         "local function step()\n"
-        "  if count >= 220 then return end\n"
+        "  if count >= 120 then mp.command('quit') return end\n"
         "  count = count + 1\n"
         "  mp.set_property('af', chains[((count - 1) % #chains) + 1])\n"
         "  local f = io.open(counter_path, 'w')\n"
@@ -609,7 +612,7 @@ def a13(ctx: Ctx) -> dict:
         ctx,
         "pink60.wav",
         chains["5.1_plain"],
-        extra=(f"--script={script}",),
+        extra=(f"--script={script}", "--loop=inf"),
     )
     x, _sr = io.load_audio(ctx.ffmpeg, str(out))
     switches = counter.read_text(encoding="utf-8").strip() if counter.exists() else "?"

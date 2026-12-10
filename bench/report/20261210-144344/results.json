@@ -1,0 +1,27 @@
+{
+  "environment": {
+    "commit": "dd7973df648bc8e6e55d8e909b292e7a26392ae0",
+    "python": "3.11.9",
+    "mpv": "mpv v0.42.0-3-g902818753 Copyright В© 2000-2026 mpv/MPlayer/mplayer2 projects",
+    "ffmpeg": "ffmpeg version 9.1-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+    "ffprobe": "ffprobe version 9.1-essentials_build-www.gyan.dev Copyright (c) 2007-2026 the FFmpeg developers",
+    "generated_at": "2026-12-10T14:43:44"
+  },
+  "results": [
+    {
+      "id": "A13",
+      "title": "Живая смена цепочки af x100",
+      "status": "PASS",
+      "level": "MEASURED",
+      "measured": "переключений по стеночным часам (lua timer 1 мс): 120 за 10с рендера, каналов на выходе 6, скачков сэмпла >8x медианы: 2, rc=0",
+      "threshold": "без падений; ≥90 переключений; af одним set_property; выход 6 каналов",
+      "unit": "переключений",
+      "command": "mpv ao=pcm --script=churn.lua (mp.set_property af по lua-таймеру 1 мс во время рендера)",
+      "artifacts": [
+        "C:\\Users\\btc\\youtube_music_widget\\bench\\data\\render_001.wav"
+      ],
+      "notes": "Скачки считаем индикативно: при быстрой смене фильтров возможны одиночные разрывы фазы; приложение меняет весь af одной командой (CODE_REVIEW).",
+      "classification": ""
+    }
+  ]
+}

@@ -14968,7 +14968,7 @@ class MusicWidget(QMainWindow):
         current_norm = str(self.settings.value("music_norm", "loudnorm") or "loudnorm")
         for key, label in (
             ("loudnorm", "loudnorm (как было)"),
-            ("dynaudnorm", "dynaudnorm (мягче)"),
+            ("dynaudnorm", "dynaudnorm (мягче, без точной цели)"),
             ("off", "выкл"),
         ):
             action = norm_menu.addAction(label)
