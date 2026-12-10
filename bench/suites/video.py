@@ -81,6 +81,10 @@ def _patches_score(ctx: Ctx, src: str, extra: tuple[str, ...] = ()) -> tuple[int
 
 
 def v1(ctx: Ctx) -> dict:
+    if ctx.hw:
+        from bench.suites.video_hw import v1_hw
+
+        return v1_hw(ctx)
     results = []
     worst_all = 0
     for src in ("patches_tv.mp4", "patches_pc.mp4"):
@@ -162,6 +166,10 @@ def _gray_row(ctx: Ctx, png: Path, y: int) -> np.ndarray:
 
 
 def v2(ctx: Ctx) -> dict:
+    if ctx.hw:
+        from bench.suites.video_hw import v2_hw
+
+        return v2_hw(ctx)
     details = []
     plain_dir, _ = ctx.mpv_vo_image(
         ctx.d("grad10.mp4"), frames=1, start=1.0, tag="grad_plain"
@@ -258,6 +266,10 @@ def v2(ctx: Ctx) -> dict:
 
 
 def v3(ctx: Ctx) -> dict:
+    if ctx.hw:
+        from bench.suites.video_hw import v3_hw
+
+        return v3_hw(ctx)
     return rec(
         "V3",
         "Масштабирование",
@@ -271,6 +283,10 @@ def v3(ctx: Ctx) -> dict:
 
 
 def v4(ctx: Ctx) -> dict:
+    if ctx.hw:
+        from bench.suites.video_hw import v4_hw
+
+        return v4_hw(ctx)
     return rec(
         "V4",
         "Тональная компрессия HDR→SDR",
@@ -327,6 +343,10 @@ def v5(ctx: Ctx) -> dict:
 
 
 def v6(ctx: Ctx) -> dict:
+    if ctx.hw:
+        from bench.suites.video_hw import v6_hw
+
+        return v6_hw(ctx)
     return rec(
         "V6",
         "Ритм кадров и потери",

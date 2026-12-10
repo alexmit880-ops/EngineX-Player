@@ -1,0 +1,25 @@
+{
+  "environment": {
+    "commit": "ec2ae82b0156ef84ac32e7c84d7c797e7dcf5026",
+    "python": "3.11.9",
+    "mpv": "mpv v0.42.0-3-g902818753 Copyright В© 2000-2026 mpv/MPlayer/mplayer2 projects",
+    "ffmpeg": "ffmpeg version 9.1-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+    "ffprobe": "ffprobe version 9.1-essentials_build-www.gyan.dev Copyright (c) 2007-2026 the FFmpeg developers",
+    "generated_at": "2026-12-10T19:13:17"
+  },
+  "results": [
+    {
+      "id": "V6",
+      "title": "Ритм кадров и потери",
+      "status": "INCONCLUSIVE",
+      "level": "MEASURED",
+      "measured": "TimeoutExpired: Command '['C:\\\\Program Files\\\\MPV Player\\\\mpv.exe', '--no-terminal', '--really-quiet', '--keep-open=no', '--no-osc', '--no-osd-bar', '--osd-level=0', '--no-border', '--no-window-dragging', '--input-ipc-server=\\\\\\\\.\\\\pipe\\\\bench_hw', '--volume=80', '--audio-channels=auto', '--hwdec=auto-safe', '--cache=yes', '--demuxer-max-bytes=64MiB', '--audio-samplerate=48000', '--profile=high-quality', '--scale=ewa_lanczossharp', '--cscale=ewa_lanczossharp', '--video-sync=display-resample', '--interpolation=yes', '--tscale=oversample', '--deband=yes', '--tone-mapping=bt.2390', '--hdr-compute-peak=yes', '--icc-profile-auto=yes', '--idle=yes', '--force-window=yes', '--geometry=1920x1080+40+40', '--script=C:\\\\Users\\\\btc\\\\youtube_music_widget\\\\bench\\\\data\\\\hw_props.lua', 'C:\\\\Users\\\\btc\\\\youtube_music_widget\\\\bench\\\\data\\\\h264_60.mp4']' timed out after 60 seconds",
+      "threshold": "",
+      "unit": "",
+      "command": "",
+      "artifacts": [],
+      "notes": "Traceback (most recent call last):\n  File \"C:\\Users\\btc\\youtube_music_widget\\bench\\run.py\", line 101, in main\n    record = fn(ctx)\n             ^^^^^^^\n  File \"C:\\Users\\btc\\youtube_music_widget\\bench\\suites\\video.py\", line 349, in v6\n    return v6_hw(ctx)\n           ^^^^^^^^^^\n  File \"C:\\Users\\btc\\youtube_music_widget\\bench\\suites\\video_hw.py\", line 575, in v6_hw\n    snaps = _props_run(ctx, src, loop=loop)\n            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nsubprocess.TimeoutExpired: Command '['C:\\\\Program Files\\\\MPV Player\\\\mpv.exe', '--no-terminal', '--really-quiet', '--keep-open=no', '--no-osc', '--no-osd-bar', '--osd-level=0', '--no-border', '--no-window-dragging', '--input-ipc-server=\\\\\\\\.\\\\pipe\\\\bench_hw', '--volume=80', '--audio-channels=auto', '--hwdec=auto-safe', '--cache=yes', '--demuxer-max-bytes=64MiB', '--audio-samplerate=48000', '--profile=high-quality', '--scale=ewa_lanczossharp', '--cscale=ewa_lanczossharp', '--video-sync=display-resample', '--interpolation=yes', '--tscale=oversample', '--deband=yes', '--tone-mapping=bt.2390', '--hdr-compute-peak=yes', '--icc-profile-auto=yes', '--idle=yes', '--force-window=yes', '--geometry=1920x1080+40+40', '--script=C:\\\\Users\\\\btc\\\\youtube_music_widget\\\\bench\\\\data\\\\hw_props.lua', 'C:\\\\Users\\\\btc\\\\youtube_music_widget\\\\bench\\\\data\\\\h264_60.mp4']' timed out after 60 seconds\n",
+      "classification": "UNKNOWN"
+    }
+  ]
+}

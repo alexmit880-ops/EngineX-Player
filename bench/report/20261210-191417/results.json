@@ -1,0 +1,25 @@
+{
+  "environment": {
+    "commit": "ec2ae82b0156ef84ac32e7c84d7c797e7dcf5026",
+    "python": "3.11.9",
+    "mpv": "mpv v0.42.0-3-g902818753 Copyright В© 2000-2026 mpv/MPlayer/mplayer2 projects",
+    "ffmpeg": "ffmpeg version 9.1-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+    "ffprobe": "ffprobe version 9.1-essentials_build-www.gyan.dev Copyright (c) 2007-2026 the FFmpeg developers",
+    "generated_at": "2026-12-10T19:14:17"
+  },
+  "results": [
+    {
+      "id": "V6",
+      "title": "Ритм кадров и потери (gpu, --hw)",
+      "status": "FAIL",
+      "level": "MEASURED",
+      "measured": "1080p60 H.264: свойства не получены ([]); 1080p24 H.264: свойства не получены ([]); 1080p HEVC (loop): свойства не получены ([])",
+      "threshold": "1080p60 H.264: hwdec != no, потери 0; остальные ≤0.1%; ритм по mistimed",
+      "unit": "%",
+      "command": "mpv gpu-next окно 1920x1080, lua-дамп свойств на 3с/15с (интервал 12с)",
+      "artifacts": [],
+      "notes": "display-resample приложения включён (mpv_launch_args). Потери считаются между дампами t3->t15, без старта.",
+      "classification": "DEFECT"
+    }
+  ]
+}

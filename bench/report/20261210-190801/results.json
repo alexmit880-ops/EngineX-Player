@@ -1,0 +1,38 @@
+{
+  "environment": {
+    "commit": "ec2ae82b0156ef84ac32e7c84d7c797e7dcf5026",
+    "python": "3.11.9",
+    "mpv": "mpv v0.42.0-3-g902818753 Copyright В© 2000-2026 mpv/MPlayer/mplayer2 projects",
+    "ffmpeg": "ffmpeg version 9.1-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+    "ffprobe": "ffprobe version 9.1-essentials_build-www.gyan.dev Copyright (c) 2007-2026 the FFmpeg developers",
+    "generated_at": "2026-12-10T19:08:02"
+  },
+  "results": [
+    {
+      "id": "V1",
+      "title": "Цвет и диапазон (gpu-next, --hw)",
+      "status": "FAIL",
+      "level": "MEASURED",
+      "measured": "patches_tv.mp4 (gpu): макс. 2 кодов (чёрный:0 белый:1 серый64:2 серый128:2 серый192:2 красный:1 зелёный:1 синий:2); patches_pc.mp4 (gpu): макс. 2 кодов (чёрный:1 белый:1 серый64:2 серый128:1 серый192:1 красный:1 зелёный:0 синий:1)",
+      "threshold": "центры патчей ≤ 1 код от эталона (8 бит)",
+      "unit": "коды",
+      "command": "mpv gpu-next окно + screenshot-to-file video, патчи bt709 tv/pc",
+      "artifacts": [],
+      "notes": "Реальный путь приложения (vo gpu-next). Золотой кадр сохранён в bench/golden.",
+      "classification": "LIMITATION"
+    },
+    {
+      "id": "V2",
+      "title": "Полосы и deband (gpu, --hw)",
+      "status": "FAIL",
+      "level": "MEASURED",
+      "measured": "плато ≥4px: без deband 23, с deband 101 (-339%)",
+      "threshold": "видимые ступени падают ≥50% при deband (vo deband приложения)",
+      "unit": "%",
+      "command": "mpv gpu-next --deband=no/yes, screenshot-to-file, плато средней строки",
+      "artifacts": [],
+      "notes": "Путь приложения: --deband=yes в mpv_launch_args. Текстура SSIM остаётся за vo=image замером.",
+      "classification": "LIMITATION"
+    }
+  ]
+}

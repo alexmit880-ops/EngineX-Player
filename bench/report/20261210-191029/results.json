@@ -1,0 +1,42 @@
+{
+  "environment": {
+    "commit": "ec2ae82b0156ef84ac32e7c84d7c797e7dcf5026",
+    "python": "3.11.9",
+    "mpv": "mpv v0.42.0-3-g902818753 Copyright В© 2000-2026 mpv/MPlayer/mplayer2 projects",
+    "ffmpeg": "ffmpeg version 9.1-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+    "ffprobe": "ffprobe version 9.1-essentials_build-www.gyan.dev Copyright (c) 2007-2026 the FFmpeg developers",
+    "generated_at": "2026-12-10T19:10:29"
+  },
+  "results": [
+    {
+      "id": "V3",
+      "title": "Масштабирование: выброс на наклонном ребре (gpu, --hw)",
+      "status": "FAIL",
+      "level": "MEASURED",
+      "measured": "окно 2560x1440, скриншот 2474x1392: провал на белой стороне 12.1%, выброс на чёрной 1.0% (ewa_lanczossharp приложения)",
+      "threshold": "overshoot ≤8%; золотой кадр сохранён для SSIM-регрессии",
+      "unit": "%",
+      "command": "mpv gpu-next окно 2560x1440, screenshot-to-file window, профиль ребра по строкам",
+      "artifacts": [
+        "C:\\Users\\btc\\youtube_music_widget\\bench\\golden\\v3_slanted_edge_1440p.jpg"
+      ],
+      "notes": "Первый --hw прогон создаёт золотой кадр (bench/golden/v3_slanted_edge_1440p.jpg); дальнейшие регрессии меряются SSIM к нему. MTF50/муар - отдельная работа.",
+      "classification": "LIMITATION"
+    },
+    {
+      "id": "V4",
+      "title": "Тональная компрессия HDR->SDR (gpu, --hw)",
+      "status": "PASS",
+      "level": "MEASURED",
+      "measured": "0.1нит:18.4; 1нит:63.4; 10нит:100.5; 26нит:186.7; 100нит:255.0; 203нит:255.0; 400нит:255.0; 1000нит:255.0; чёрный эталон 0.0",
+      "threshold": "яркость монотонна по уровням; 0.1 нит отличим от чёрного",
+      "unit": "код яркости (8 бит)",
+      "command": "mpv gpu-next (tone-mapping bt.2390 из приложения), seek по патчам PQ, screenshot-to-file",
+      "artifacts": [
+        "C:\\Users\\btc\\youtube_music_widget\\bench\\golden\\v4_hdr_patch_100nit.jpg"
+      ],
+      "notes": "Патчи серые: сдвиг оттенка насыщенных цветов не проверяется (нет цветных патчей). Монитор владельца VA с формальным HDR: tonemap работает в SDR-окне.",
+      "classification": ""
+    }
+  ]
+}
