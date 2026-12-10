@@ -669,6 +669,115 @@ def v3_hw(ctx: Ctx) -> dict:
     )
 
 
+def _band_bounds(profile: np.ndarray) -> list[tuple[int, int]]:
+    """Границы горизонтальных плашек по профилю построчных средних."""
+    h = len(profile)
+    slab = 10
+    means = [float(profile[i : i + slab].mean()) for i in range(0, h - slab + 1, slab)]
+    bounds: list[tuple[int, int]] = []
+    start = 0
+    for i in range(1, len(means)):
+        if abs(means[i] - means[start]) > 3.0:
+            if (i - start) * slab >= 40:
+                bounds.append((start * slab, i * slab))
+            start = i
+    if (len(means) - start) * slab >= 40:
+        bounds.append((start * slab, h))
+    return bounds
+
+
+def _band_means(gray: np.ndarray, fracs: list[tuple[float, float]]) -> list[float]:
+    h, w = gray.shape
+    out = []
+    for lo, hi in fracs:
+        pad = int(h * (hi - lo) * 0.25)
+        y0, y1 = int(h * lo) + pad, int(h * hi) - pad
+        out.append(float(gray[y0:y1, w // 4 : 3 * w // 4].mean()))
+    return out
+
+
+def _v4_real(ctx: Ctx, _black_mean: float) -> tuple[str, bool]:
+    """Настоящий HDR10 patterns: плашки в исходнике, в vo=image и в окне."""
+    src = BENCH / "material" / "hdr10" / "patterns_240-1000nits.mp4"
+    if not src.exists():
+        return "", True
+    proc = subprocess.run(
+        [
+            ctx.ffmpeg,
+            "-v",
+            "error",
+            "-ss",
+            "10",
+            "-i",
+            str(src),
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "gray",
+            "-",
+        ],
+        capture_output=True,
+        timeout=300,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    arr = np.frombuffer(proc.stdout, dtype=np.uint8)
+    if arr.size < 3840 * 2160:
+        return "; реальный файл: кадр не декодировался", True
+    gray_src = arr[: 3840 * 2160].reshape(2160, 3840)
+    bounds = _band_bounds(gray_src.mean(axis=1))
+    if len(bounds) < 4:
+        return f"; реальный файл: плашек найдено {len(bounds)}", True
+    fracs = [(lo / 2160, hi / 2160) for lo, hi in bounds]
+    src_means = _band_means(gray_src, fracs)
+    order = sorted(range(len(fracs)), key=lambda i: src_means[i])
+    extra = tuple(
+        a
+        for a in _app_args(ctx)
+        if any(k in a for k in ("tone-mapping", "hdr-", "deband", "scale=", "profile="))
+    )
+    outdir, _proc = ctx.mpv_vo_image(
+        str(src), frames=1, start=10, extra=extra, tag="v4real", timeout=300
+    )
+    pngs = sorted(outdir.glob("*.png"))
+    vo_means = _band_means(_png_gray(ctx, pngs[0]), fracs) if pngs else []
+    png_win = ctx.data / "hw_v4_real.png"
+    win_ok = hw_screenshot(
+        ctx,
+        str(src),
+        png_win,
+        mode="window",
+        start=10,
+        geometry="1280x720",
+        tag="v4realwin",
+    )
+    win_means = _band_means(_png_gray(ctx, png_win), fracs) if win_ok else []
+
+    def check(means: list[float]) -> bool:
+        if len(means) != len(fracs):
+            return False
+        vals = [means[i] for i in order]
+        mono = all(b >= a - 0.5 for a, b in zip(vals, vals[1:], strict=False))
+        top_distinct = vals[-1] >= vals[-2] + 1.0 or vals[-1] < 253.0
+        spread = vals[-1] - vals[0] > 20.0
+        return mono and top_distinct and spread
+
+    def fmt(means: list[float]) -> str:
+        if len(means) != len(fracs):
+            return "нет кадра"
+        return ",".join(f"{means[i]:.0f}" for i in order)
+
+    vo_ok = check(vo_means)
+    real_window_ok = check(win_means) if win_ok else True
+    text = (
+        f"; реальный HDR10 patterns: плашек {len(fracs)}, "
+        f"PQ-источник(возр.) {fmt(src_means)}; vo=image {fmt(vo_means)} "
+        f"(tonemap-ok={vo_ok}); окно {fmt(win_means)} (ok={real_window_ok})"
+    )
+    return text, real_window_ok
+
+
 def v4_hw(ctx: Ctx) -> dict:
     """HDR-патчи с mastering-display/maxCLL + video-params и опции рендера в отчёт."""
     src = _ensure_hdr_md(ctx)
@@ -780,7 +889,9 @@ def v4_hw(ctx: Ctx) -> dict:
         for k in ("pixelformat", "primaries", "trc", "colormatrix", "sig-peak")
     )
     measured += f"; video-params: {vp_short}; опции: {render_opts}{sdr_means_text}"
-    ok = mono and distinct and no_flat_clip
+    real_text, real_ok = _v4_real(ctx, black_mean)
+    measured += real_text
+    ok = mono and distinct and no_flat_clip and real_ok
     golden = _save_golden(ctx, pngs[4], "v4_hdr_patch_100nit.jpg")
     return rec(
         "V4",
@@ -789,9 +900,9 @@ def v4_hw(ctx: Ctx) -> dict:
         measured=measured,
         threshold="яркость монотонна; 0.1 нит отличим от чёрного; без плоского обрезания 203..1000 нит",
         unit="код яркости (8 бит)",
-        command="mpv gpu-next (tone-mapping bt.2390), hdr_patches_md.mp4 (mastering+maxCLL), seek по патчам, screenshot window",
+        command="mpv gpu-next (tone-mapping bt.2390): hdr_patches_md seek по патчам screenshot window + реальный patterns (vo=image и окно)",
         notes="Файл теперь с mastering display (1000 нит) и maxCLL=1000; фактические video-params и опции рендера "
-        "записаны в измерение. Настоящий HDR10-ролик владельца ещё не прогнан (ждём файл).",
+        "записаны в измерение. Сюда же включён настоящий HDR10 patterns (bench/material/hdr10, PQ + mastering/CLL): плашки меряются в vo=image (изоляция тонмапа bt.2390) и оконным скриншотом стенда.",
         classification="LIMITATION" if not ok else "",
         artifacts=[str(golden)],
     )

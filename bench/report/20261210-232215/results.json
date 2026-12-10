@@ -1,0 +1,27 @@
+{
+  "environment": {
+    "commit": "999265dc7cfa346499be507890debe29d70658ee",
+    "python": "3.11.9",
+    "mpv": "mpv v0.42.0-3-g902818753 Copyright В© 2000-2026 mpv/MPlayer/mplayer2 projects",
+    "ffmpeg": "ffmpeg version 9.1-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+    "ffprobe": "ffprobe version 9.1-essentials_build-www.gyan.dev Copyright (c) 2007-2026 the FFmpeg developers",
+    "generated_at": "2026-12-10T23:22:15"
+  },
+  "results": [
+    {
+      "id": "V4",
+      "title": "Тональная компрессия HDR->SDR (gpu, --hw)",
+      "status": "FAIL",
+      "level": "MEASURED",
+      "measured": "0.1нит:14.3; 1нит:62.9; 10нит:100.5; 26нит:186.5; 100нит:255.0; 203нит:255.0; 400нит:255.0; 1000нит:255.0; чёрный эталон 0.0; video-params: pixelformat=d3d11, primaries=bt.2020, trc=?, colormatrix=bt.2020-ncl, sig-peak=4.9261083602905; опции: --profile=high-quality --scale=ewa_lanczossharp --cscale=ewa_lanczossharp --interpolation=yes --tscale=oversample --deband=yes --tone-mapping=bt.2390 --hdr-compute-peak=yes | SDR target-peak=203: 14,63,101,186,255,255,255,255; реальный HDR10 patterns: плашек 10, PQ-источник(возр.) 0,0,2,21,56,78,113,135,170,191; vo=image 0,0,2,22,57,79,113,135,171,193 (tonemap-ok=True); окно 0,0,1,39,77,103,150,176,223,254 (ok=True)",
+      "threshold": "яркость монотонна; 0.1 нит отличим от чёрного; без плоского обрезания 203..1000 нит",
+      "unit": "код яркости (8 бит)",
+      "command": "mpv gpu-next (tone-mapping bt.2390): hdr_patches_md seek по патчам screenshot window + реальный patterns (vo=image и окно)",
+      "artifacts": [
+        "C:\\Users\\btc\\youtube_music_widget\\bench\\golden\\v4_hdr_patch_100nit.jpg"
+      ],
+      "notes": "Файл теперь с mastering display (1000 нит) и maxCLL=1000; фактические video-params и опции рендера записаны в измерение. Сюда же включён настоящий HDR10 patterns (bench/material/hdr10, PQ + mastering/CLL): плашки меряются в vo=image (изоляция тонмапа bt.2390) и оконным скриншотом стенда.",
+      "classification": "LIMITATION"
+    }
+  ]
+}

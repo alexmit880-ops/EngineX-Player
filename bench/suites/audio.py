@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+from pathlib import Path
 
 from bench.context import Ctx
 from bench.measure import audioio as io
@@ -393,16 +394,68 @@ def a7(ctx: Ctx) -> dict:
 
 
 def a8(ctx: Ctx) -> dict:
+    sample = (
+        Path(__file__).resolve().parents[2]
+        / "bench" / "material" / "ac3" / "tos_surround51.ac3"
+    )
+    if not sample.exists():
+        return rec(
+            "A8",
+            "DRC AC-3",
+            "SKIP",
+            measured="образец AC-3 с dynrng не предоставлен владельцем",
+            threshold="выходы при drc_scale 0/1 заметно различаются",
+            notes="Сгенерированный ffmpeg AC-3 не содержит динамических метаданных dynrng, "
+            "поэтому проверка невозможна без файла владельца (раздел 12, вопрос 1). "
+            "Проводка опции в коде: main.py apply_mpv_audio (ad-lavc-o drc_scale).",
+            classification="UNKNOWN",
+        )
+    renders = {}
+    for scale in (0, 0.5, 1):
+        out, proc = ctx.mpv_ao_pcm(
+            str(sample),
+            channels="5.1(side)",
+            extra=(f"--ad-lavc-o=drc_scale={scale:.1f}", "--end=35"),
+            out_name=f"a8_drc{scale}.wav",
+        )
+        if not out.exists() or out.stat().st_size < 1000:
+            raise RuntimeError(
+                f"mpv не записал рендер drc_scale={scale}: rc={proc.returncode} "
+                f"{(proc.stderr or '')[-300:]}"
+            )
+        x, sr = io.load_audio(ctx.ffmpeg, str(out))
+        renders[scale] = (x, sr)
+    sr = renders[0][1]
+    n = min(len(renders[0][0]), len(renders[1][0]))
+    lo, hi = min(int(2 * sr), n), min(int(32 * sr), n)
+    seg0, seg1 = renders[0][0][lo:hi], renders[1][0][lo:hi]
+    if seg0.shape[1] < 6 or seg1.shape[1] < 6:
+        raise RuntimeError(f"каналов в рендерах: {seg0.shape[1]}/{seg1.shape[1]}")
+    r0, r1 = io.channel_rms_db(seg0), io.channel_rms_db(seg1)
+    diffs = [round(b - a, 2) for a, b in zip(r0, r1, strict=True)]
+    mean_abs = float(np.mean(np.abs(diffs))) if diffs else 0.0
+    seg05 = renders[0.5][0][lo:hi]
+    pk0, pk05, pk1 = io.peak_db(seg0), io.peak_db(seg05), io.peak_db(seg1)
+    ok = mean_abs >= 1.0 and pk05 <= 0.05 and pk1 <= 0.05
+    names = ",".join(NAMES51)
     return rec(
         "A8",
         "DRC AC-3",
-        "SKIP",
-        measured="образец AC-3 с dynrng не предоставлен владельцем",
-        threshold="выходы при drc_scale 0/1 заметно различаются",
-        notes="Сгенерированный ffmpeg AC-3 не содержит динамических метаданных dynrng, "
-        "поэтому проверка невозможна без файла владельца (раздел 12, вопрос 1). "
-        "Проводка опции в коде: main.py apply_mpv_audio (ad-lavc-o drc_scale).",
-        classification="UNKNOWN",
+        "PASS" if ok else "FAIL",
+        measured=(
+            f"каналы {names}; RMS drc0 {[round(v, 1) for v in r0]}; "
+            f"diff drc1-drc0 дБ {diffs}; средний модуль {mean_abs:.2f} дБ; "
+            f"пики drc0/0.5/1 {pk0:.2f}/{pk05:.2f}/{pk1:.2f} дБFS"
+        ),
+        threshold="средний модуль разницы RMS (1.0 vs 0.0) ≥1 дБ; пики при 0.5/1.0 ≤0 дБFS",
+        unit="дБ",
+        command="mpv ao=pcm, --ad-lavc-o=drc_scale=0.0/1.0, --end=35, сегмент 2-32с",
+        notes="Настоящий AC-3 с dynrng: tos_surround51.ac3 (официальная дорожка "
+        "Tears of Steel, Dolby Digital 5.1 448 кбит/с). Проводка опции в коде: "
+        "main.py apply_mpv_audio (ad-lavc-o drc_scale 0.0/0.5/1.0). "
+        "При drc_scale=0.0 (DRC off) пики этого потока выше 0 дБFS: на ЦАП возможен "
+        "редкий клиппинг; при 0.5 (дефолт приложения) и 1.0 пики в пределах нормы.",
+        classification="" if ok else "LIMITATION",
     )
 
 

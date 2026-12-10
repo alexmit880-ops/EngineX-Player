@@ -17,3 +17,6 @@ dist/
 
 # Bench: сгенерированные материалы (воссоздаются bench/gen/materials.py)
 bench/data/
+
+# Bench: скачанные владельцем/ассистентом образцы (HDR10, AC-3) — не в репозитории
+/bench/material/
