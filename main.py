@@ -4331,8 +4331,46 @@ def find_iptv_mirror(songs, current, tried_urls=()) -> Optional["Song"]:
     return None
 
 
+PROBE_VERSION = 2  # версия алгоритма проверки: старые статусы перепроверяются
+
+
+def _probe_url(url: str, headers: dict, timeout, depth: int = 0) -> bool:
+    """Проверяет поток по цепочке: HLS-плейлист -> вариант -> первый сегмент."""
+    from urllib.parse import urljoin
+
+    try:
+        response = requests.get(url, headers=headers, timeout=timeout, stream=True)
+    except Exception:
+        return False
+    try:
+        if response.status_code not in (200, 206):
+            return False
+        chunk = next(response.iter_content(4096), b"")
+        if not chunk:
+            return False
+        content_type = str(getattr(response, "headers", {}).get("Content-Type") or "")
+        text = chunk.decode("utf-8", "ignore")
+        if text.lstrip().startswith("#EXTM3U"):
+            if depth >= 2:
+                return True
+            for line in text.splitlines():
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    # плейлист ссылается на вариант/сегмент: проверяем и его
+                    return _probe_url(urljoin(url, line), headers, timeout, depth + 1)
+            return False
+        if "text/html" in content_type.lower() or chunk.lstrip().startswith(b"<"):
+            return False  # заглушка/страница ошибки вместо потока
+        return True
+    except Exception:
+        return False
+    finally:
+        with contextlib.suppress(Exception):
+            response.close()
+
+
 def probe_stream_url(url: str, headers=None, timeout=(3, 6)) -> bool:
-    """Живой ли поток: первые килобайты с коротким таймаутом (без скачивания)."""
+    """Живой ли поток: не только HTTP 200, но и реальная цепочка HLS-сегментов."""
     if not url or not str(url).startswith(("http://", "https://")):
         return False
     hdrs: dict[str, str] = {}
@@ -4340,20 +4378,7 @@ def probe_stream_url(url: str, headers=None, timeout=(3, 6)) -> bool:
         name, _, value = str(header).partition(":")
         if name.strip() and value.strip():
             hdrs[name.strip()] = value.strip()
-    response = None
-    try:
-        response = requests.get(url, headers=hdrs, timeout=timeout, stream=True)
-        if response.status_code not in (200, 206):
-            return False
-        for _chunk in response.iter_content(chunk_size=2048):
-            return True
-        return response.status_code == 206
-    except Exception:
-        return False
-    finally:
-        if response is not None:
-            with contextlib.suppress(Exception):
-                response.close()
+    return _probe_url(str(url), hdrs, timeout)
 
 
 def iptv_library_path() -> Path:
@@ -4440,6 +4465,7 @@ def apply_iptv_check(
             ok = bool(results[url])
             channel["alive"] = ok
             channel["checked_at"] = stamp
+            channel["probe_v"] = PROBE_VERSION
             channel["fails"] = 0 if ok else int(channel.get("fails") or 0) + 1
             if not ok and channel["fails"] >= max_fails:
                 removed += 1
@@ -4458,6 +4484,8 @@ def iptv_check_stale(
 
     now = now or datetime.datetime.now()
     for channel in channels:
+        if channel.get("probe_v") != PROBE_VERSION:
+            return True  # проверка старым алгоритмом ненадёжна
         if channel.get("alive") is None:
             return True
         stamp = str(channel.get("checked_at") or "")
@@ -5188,7 +5216,9 @@ class IptvCheckWorker(QThread):
         self._stop = False
         self._targets: list[tuple[str, list]] = []
         seen: set[str] = set()
-        for channel in channels:
+        # сначала перепроверяем то, что считалось живым: именно это открывают
+        ordered = sorted(channels, key=lambda c: 0 if c.get("alive") is True else 1)
+        for channel in ordered:
             url = str(channel.get("url") or "")
             if url and url not in seen:
                 seen.add(url)
@@ -9371,11 +9401,15 @@ class IptvDialog(QDialog):
             "Фоновая проверка: жив ли каждый канал (первые килобайты потока)"
         )
         self.btn_check.clicked.connect(self._check_channels)
+        self.btn_clean = QPushButton("Удалить без сигнала")
+        self.btn_clean.setToolTip("Убрать из библиотеки каналы, не прошедшие проверку")
+        self.btn_clean.clicked.connect(self._remove_dead)
         play = QPushButton("Смотреть")
         play.clicked.connect(lambda: self._play_item(self.list.currentItem()))
         close = QPushButton("Закрыть")
         close.clicked.connect(self.reject)
         bottom.addWidget(self.lbl_info, 1)
+        bottom.addWidget(self.btn_clean)
         bottom.addWidget(self.btn_check)
         bottom.addWidget(play)
         bottom.addWidget(close)
@@ -9575,9 +9609,12 @@ class IptvDialog(QDialog):
             self.lbl_info.setText("Библиотека пуста: загрузите M3U")
             return
         alive = sum(1 for c in self._channels if c.get("alive") is True)
+        dead = sum(1 for c in self._channels if c.get("alive") is False)
         text = f"Библиотека: {total}"
         if alive:
             text += f" · живых {alive}"
+        if dead and not show_dead:
+            text += f" · скрыто без сигнала {dead}"
         if shown != total:
             text += f" · показано {shown}"
         self.lbl_info.setText(text)
@@ -9605,6 +9642,16 @@ class IptvDialog(QDialog):
             tvg_id,
         )
         self.accept()
+
+    def _remove_dead(self) -> None:
+        """Убирает из библиотеки каналы, помеченные как без сигнала."""
+        before = len(self._channels)
+        self._channels = [c for c in self._channels if c.get("alive") is not False]
+        removed = before - len(self._channels)
+        self._save_cache(str(self.settings.value("iptv_source", "") or ""))
+        self._refresh_group_filter()
+        self._fill_list()
+        self.lbl_info.setText(f"Удалено без сигнала: {removed}")
 
     def _check_channels(self) -> None:
         if not self._channels:
@@ -13477,9 +13524,26 @@ class MusicWidget(QMainWindow):
         )
         return True
 
+    def _mark_channel_dead(self) -> None:
+        """Реальный сбой воспроизведения тоже пополняет счётчик провалов канала."""
+        song = self.current_song
+        if song is None or not song.video_id.startswith("tv:"):
+            return
+        channels = load_iptv_library()
+        url = str(song.source_url or "")
+        for channel in channels:
+            if str(channel.get("url") or "") != url:
+                continue
+            channel["fails"] = int(channel.get("fails") or 0) + 1
+            if channel["fails"] >= 2:
+                channel["alive"] = False
+            save_iptv_library(channels)
+            break
+
     def _on_video_failed(self) -> None:
         if self._try_iptv_mirror():
             return
+        self._mark_channel_dead()
         log_video("video_failed -> fallback to audio")
         self._video_active = False
         self._video_enabled = False

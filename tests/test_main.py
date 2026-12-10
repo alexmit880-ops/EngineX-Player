@@ -1930,14 +1930,19 @@ def test_iptv_check_stale():
     import datetime
 
     now = datetime.datetime(2026, 12, 10, 12, 0)
+    v = main.PROBE_VERSION
     assert main.iptv_check_stale([]) is False
     assert main.iptv_check_stale([{"url": "u"}]) is True
-    fresh = [{"url": "u", "alive": True, "checked_at": "2026-12-10T11:00"}]
+    fresh = [
+        {"url": "u", "alive": True, "checked_at": "2026-12-10T11:00", "probe_v": v}
+    ]
     assert main.iptv_check_stale(fresh, now=now) is False
-    old = [{"url": "u", "alive": True, "checked_at": "2026-12-09T10:00"}]
+    old = [{"url": "u", "alive": True, "checked_at": "2026-12-09T10:00", "probe_v": v}]
     assert main.iptv_check_stale(old, now=now) is True
     legacy = [{"url": "u", "alive": True, "checked_at": "14:32"}]
     assert main.iptv_check_stale(legacy, now=now) is True
+    old_algo = [{"url": "u", "alive": True, "checked_at": "2026-12-10T11:00"}]
+    assert main.iptv_check_stale(old_algo, now=now) is True
 
 
 def test_sort_iptv_channels_by_genre():
@@ -2229,6 +2234,7 @@ def test_theme_transform_css():
 def test_probe_stream_url(monkeypatch):
     class Response:
         status_code = 206
+        headers = {}
 
         def iter_content(self, chunk_size=2048):
             yield b"x" * 10
@@ -2246,6 +2252,50 @@ def test_probe_stream_url(monkeypatch):
         raise OSError("network")
 
     monkeypatch.setattr(main.requests, "get", boom)
+    assert main.probe_stream_url("http://x/stream") is False
+
+
+def test_probe_stream_url_follows_hls(monkeypatch):
+    """Плейлист 200 - ещё не поток: проверяется и первый сегмент (502 = мёртв)."""
+
+    class Response:
+        def __init__(self, status, body, headers=None):
+            self.status_code = status
+            self._body = body
+            self.headers = headers or {}
+
+        def iter_content(self, chunk_size=2048):
+            yield self._body
+
+        def close(self):
+            pass
+
+    pages = {
+        "http://x/master.m3u8": Response(
+            200,
+            b"#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\nseg.ts\n",
+            {"Content-Type": "application/x-mpegURL"},
+        ),
+        "http://x/seg.ts": Response(200, b"\x47" * 32, {"Content-Type": "video/mp2t"}),
+    }
+    monkeypatch.setattr(main.requests, "get", lambda url, **k: pages[url])
+    assert main.probe_stream_url("http://x/master.m3u8") is True
+    pages["http://x/seg.ts"] = Response(502, b"Bad Gateway")
+    assert main.probe_stream_url("http://x/master.m3u8") is False
+
+
+def test_probe_stream_url_rejects_html(monkeypatch):
+    class Response:
+        status_code = 200
+        headers = {"Content-Type": "text/html"}
+
+        def iter_content(self, chunk_size=2048):
+            yield b"<html>login</html>"
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(main.requests, "get", lambda *a, **k: Response())
     assert main.probe_stream_url("http://x/stream") is False
 
 
