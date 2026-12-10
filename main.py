@@ -11658,18 +11658,18 @@ class MusicWidget(QMainWindow):
         # "" вместо None: в apply_theme_to_tree None значит «бренд не задан, сохранить»
         apply_theme_to_tree(self, self._theme_light, self._theme_brand or "")
         refresh_all_icons()
-        # Подписи нижней панели поверх акцентного градиента - всегда светлые.
+        # Подписи нижней панели: светлые на тёмном фоне, тёмные в светлой теме.
         if getattr(self, "lbl_now_title", None) is not None:
             size = 12 if getattr(self, "_compact", False) else 14
+            if getattr(self, "_theme_light", False):
+                title_color, sub_color = "#17171c", "rgba(23,23,28,0.72)"
+            else:
+                title_color, sub_color = "#ffffff", "rgba(255,255,255,0.82)"
             self.lbl_now_title.setStyleSheet(
-                f"color:#ffffff; font-weight:700; font-size:{size}px;"
+                f"color:{title_color}; font-weight:700; font-size:{size}px;"
             )
-            self.lbl_now_artists.setStyleSheet(
-                "color:rgba(255,255,255,0.85); font-size:12px;"
-            )
-            self.lbl_now_album.setStyleSheet(
-                "color:rgba(255,255,255,0.7); font-size:10px;"
-            )
+            self.lbl_now_artists.setStyleSheet(f"color:{sub_color}; font-size:12px;")
+            self.lbl_now_album.setStyleSheet(f"color:{sub_color}; font-size:10px;")
 
     def _cycle_theme(self) -> None:
         """Ctrl+Shift+T: следующая тема по кругу (выбор сохраняется)."""
@@ -11723,9 +11723,9 @@ class MusicWidget(QMainWindow):
                         stop:0 #0f0f11, stop:1 #1a1a1e);
                     border-radius: 16px; border: 1px solid rgba(255,255,255,0.08); }
             #now { background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                         stop:0 #f43f5e, stop:1 #23232b);
+                         stop:0 #2d2d38, stop:1 #1a1a20);
                    border-radius: 14px;
-                   border: 2px solid #f43f5e; }
+                   border: 1px solid #3a3a47; }
 
             /* тонкие тёмные скроллбары вместо светлых системных */
             QScrollBar:vertical { background: transparent; width: 6px; margin: 3px; }
