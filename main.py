@@ -9439,6 +9439,20 @@ class IptvDialog(QDialog):
         for item in self._saved_playlists():
             self.cmb_saved.addItem(item.get("name") or item["source"], item["source"])
 
+    def _remember_source(self, source: str) -> None:
+        """Плейлист запоминается сам, без напоминаний и кнопки сохранения."""
+        source = str(source or "")
+        if not source:
+            return
+        items = self._saved_playlists()
+        if any(str(item.get("source")) == source for item in items):
+            return
+        name = (
+            Path(source).stem if not source.startswith("http") else source.split("/")[2]
+        )
+        items.insert(0, {"name": name, "source": source})
+        self._store_playlists(items)
+
     def _save_current(self) -> None:
         if not self._source:
             self.lbl_info.setText("Сначала загрузите плейлист")
@@ -9477,6 +9491,7 @@ class IptvDialog(QDialog):
         source = str(self.settings.value("iptv_source", "") or "")
         if source:
             self.ed_url.setText(source)
+            self._remember_source(source)
         self._channels = load_iptv_library()
         if not self._channels:
             # переносим старый разовый кэш в постоянную библиотеку
@@ -9551,6 +9566,7 @@ class IptvDialog(QDialog):
             return
         self._channels, stats = merge_iptv_library(self._channels, channels)
         self._source = source
+        self._remember_source(source)
         self._save_cache(source)
         self._refresh_group_filter()
         self._fill_list()

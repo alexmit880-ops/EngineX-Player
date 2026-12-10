@@ -1891,6 +1891,16 @@ def test_parse_m3u():
     assert main.parse_m3u("#EXTM3U\n# только комментарии\n") == []
 
 
+def test_iptv_library_roundtrip(tmp_path, monkeypatch):
+    """Библиотека каналов сама сохраняется на диск и переживает перезапуск."""
+    monkeypatch.setattr(main, "_app_data_dir", lambda: tmp_path)
+    channels = [{"url": "u1", "name": "Канал"}]
+    main.save_iptv_library(channels)
+    assert main.load_iptv_library() == channels
+    (tmp_path / "iptv_library.json").write_text("broken", encoding="utf-8")
+    assert main.load_iptv_library() == []
+
+
 def test_merge_iptv_library_dedupes():
     """Библиотека сливает повторы по URL и сохраняет статусы проверки."""
     existing = [{"url": "u1", "name": "A", "group": "G", "alive": True, "fails": 0}]
