@@ -2068,12 +2068,14 @@ class YTMusicService:
                 "skip_download": True,
                 "noplaylist": True,
             }
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(
-                    f"https://music.youtube.com/watch?v={video_id}", download=False
-                )
+            info, _variant = _extract_with_variants(
+                f"https://music.youtube.com/watch?v={video_id}", ydl_opts
+            )
             return info.get("url")
         except Exception:
+            fallback = resolve_via_invidious(video_id, 0)
+            if fallback:
+                return fallback[1] or fallback[0] or None
             return None
 
 
@@ -3868,10 +3870,9 @@ def _auto_video_height(video_id: str) -> int:
         return pick_auto_height(_SPEED_CACHE["bps"])
     opts = {"quiet": True, "no_warnings": True, "noplaylist": True}
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(
-                f"https://music.youtube.com/watch?v={video_id}", download=False
-            )
+        info, _variant = _extract_with_variants(
+            f"https://music.youtube.com/watch?v={video_id}", opts
+        )
         formats = [
             f for f in info.get("formats") or [] if f.get("url") and f.get("height")
         ]
@@ -4160,6 +4161,451 @@ def _prepare_captions(info: dict, video_id: str) -> str:
         return ""
 
 
+# ---------------------------------------------------------------------------
+# Устойчивость YouTube: варианты кук браузера + запасной Invidious
+# ---------------------------------------------------------------------------
+# YouTube всё чаще отвечает yt-dlp «Sign in to confirm you're not a bot»,
+# а с куками браузера может не отдать медиаформаты (SABR без PO-токена).
+# Поэтому пробуем варианты (без кук / куки Firefox, Chrome, Edge): рабочий
+# запоминаем на сессию, мёртвые не повторяем. Если не помогло ничто, берём
+# потоки через публичный Invidious-инстанс (local=true проксирует медиа
+# через инстанс, поэтому ссылки работают с любого IP).
+_YT_GOOD_VARIANT: Optional[str] = None
+_YT_DEAD_VARIANTS: set[str] = set()
+_YT_COOKIE_BROWSERS = ("firefox", "chrome", "edge")
+_INVIDIOUS_GOOD: Optional[str] = None
+_INVIDIOUS_HOSTS_CACHE: Optional[list[str]] = None
+_YT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def _is_bot_wall_error(error) -> bool:
+    """Ошибка похожа на антибот-стену/пустые форматы YouTube, а не на сеть."""
+    text = str(error or "")
+    return (
+        "not a bot" in text
+        or "Requested format is not available" in text
+        or "Sign in to confirm" in text
+    )
+
+
+def _yt_cookie_mode() -> str:
+    try:
+        mode = str(
+            QSettings("SubQ", "YouTubeMusicWidget").value(
+                "youtube_cookies", "auto"
+            )
+            or "auto"
+        ).lower()
+    except Exception:
+        return "auto"
+    return mode if mode in ("auto", "off", *_YT_COOKIE_BROWSERS) else "auto"
+
+
+def _yt_variants(mode: Optional[str] = None) -> list[tuple[str, dict]]:
+    """Варианты yt-dlp по порядку: рабочий, выбранный браузер, без кук, остальные."""
+    mode = _yt_cookie_mode() if mode is None else mode
+    variants: list[tuple[str, dict]] = []
+
+    def add(label: str, extra: dict) -> None:
+        if label in _YT_DEAD_VARIANTS:
+            return
+        if all(label != item[0] for item in variants):
+            variants.append((label, extra))
+
+    if mode != "off":
+        good = _YT_GOOD_VARIANT
+        if good in _YT_COOKIE_BROWSERS and (mode == "auto" or mode == good):
+            add(good, {"cookiesfrombrowser": (good,)})
+        if mode in _YT_COOKIE_BROWSERS:
+            add(mode, {"cookiesfrombrowser": (mode,)})
+    add("none", {})
+    if mode == "off":
+        return variants
+    browsers = (mode,) if mode in _YT_COOKIE_BROWSERS else _YT_COOKIE_BROWSERS
+    for browser in browsers:
+        add(browser, {"cookiesfrombrowser": (browser,)})
+    return variants
+
+
+def _reset_yt_variants() -> None:
+    """Сброс кэша вариантов (смена настройки кук в меню)."""
+    global _YT_GOOD_VARIANT
+    _YT_GOOD_VARIANT = None
+    _YT_DEAD_VARIANTS.clear()
+
+
+def _best_yt_variant_opts() -> dict:
+    """Опции рабочего варианта с куками для скачивания (пусто — без кук)."""
+    if _YT_GOOD_VARIANT in _YT_COOKIE_BROWSERS and _yt_cookie_mode() != "off":
+        return {"cookiesfrombrowser": (_YT_GOOD_VARIANT,)}
+    return {}
+
+
+def _media_formats(info) -> list[dict]:
+    """Форматы с реальным медиа (без storyboard mhtml-заглушек SABR)."""
+    if not isinstance(info, dict):
+        return []
+    out: list[dict] = []
+    for fmt in info.get("formats") or []:
+        if not isinstance(fmt, dict) or not fmt.get("url"):
+            continue
+        if fmt.get("protocol") == "mhtml":
+            continue
+        if fmt.get("vcodec") in (None, "none") and fmt.get("acodec") in (
+            None,
+            "none",
+        ):
+            continue
+        out.append(fmt)
+    return out
+
+
+def _extract_with_variants(url: str, base_opts: dict):
+    """extract_info по вариантам кук; успех — есть медиаформаты.
+
+    Возвращает (info, вариант). Бросает последнюю ошибку, если не вышло.
+    """
+    global _YT_GOOD_VARIANT
+    last_exc: Optional[Exception] = None
+    for label, extra in _yt_variants():
+        opts = {**base_opts, **extra}
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+        except Exception as exc:
+            last_exc = exc
+            text = str(exc)
+            # антибот и детерминированные сбои загрузки кук не повторяем в сессии
+            if _is_bot_wall_error(exc) or any(
+                marker in text
+                for marker in (
+                    "Could not copy",
+                    "Failed to decrypt",
+                    "could not find",
+                    "unsupported browser",
+                    "cookies database",
+                )
+            ):
+                _YT_DEAD_VARIANTS.add(label)
+            log_video(f"yt-dlp variant {label} failed: {str(exc)[:160]}")
+            continue
+        if _media_formats(info):
+            _YT_GOOD_VARIANT = label
+            _YT_DEAD_VARIANTS.discard(label)
+            if label != "none":
+                log_video(f"yt-dlp works with cookies: {label}")
+            return info, label
+        _YT_DEAD_VARIANTS.add(label)
+        log_video(f"yt-dlp variant {label}: no media formats (SABR/antibot)")
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("YouTube не отдал медиаформаты (антибот/SABR)")
+
+
+def _invidious_hosts() -> list[str]:
+    """Инстансы Invidious: рабочий, проверенный, затем список с api.invidious.io."""
+    global _INVIDIOUS_HOSTS_CACHE
+    hosts: list[str] = []
+
+    def add(host) -> None:
+        host = str(host or "").rstrip("/")
+        if host and host not in hosts:
+            hosts.append(host)
+
+    add(_INVIDIOUS_GOOD)
+    add("https://yt.chocolatemoo53.com")
+    if _INVIDIOUS_HOSTS_CACHE is None:
+        found: list[str] = []
+        try:
+            resp = requests.get(
+                "https://api.invidious.io/instances.json",
+                headers={"User-Agent": _YT_UA},
+                timeout=(5, 10),
+            )
+            resp.raise_for_status()
+            for entry in resp.json():
+                if (
+                    isinstance(entry, list)
+                    and len(entry) > 1
+                    and isinstance(entry[1], dict)
+                    and entry[1].get("api")
+                ):
+                    found.append("https://" + str(entry[0]))
+        except Exception as exc:
+            log_video(f"invidious instances list failed: {exc}")
+        _INVIDIOUS_HOSTS_CACHE = found
+    for host in _INVIDIOUS_HOSTS_CACHE:
+        add(host)
+    return hosts
+
+
+def _localize_invidious_url(url: str, instance_host: str) -> str:
+    """Companion-хост инстанса (yt-comp3...) -> основной хост инстанса.
+
+    Companion-ссылки привязаны к IP инстанса и с нашего IP дают 403,
+    а через основной хост инстанс проксирует медиа сам.
+    """
+    from urllib.parse import urlparse, urlunparse
+
+    try:
+        parsed = urlparse(url)
+        ihost = urlparse(instance_host).netloc or instance_host
+        parts = ihost.split(".")
+        domain = ".".join(parts[-2:]) if len(parts) >= 2 else ihost
+        if parsed.netloc != ihost and (
+            parsed.netloc == domain or parsed.netloc.endswith("." + domain)
+        ):
+            return urlunparse(parsed._replace(netloc=ihost))
+    except Exception:
+        pass
+    return url
+
+
+def _invidious_data(video_id: str):
+    """(host, json) первого живого инстанса или (None, None)."""
+    global _INVIDIOUS_GOOD
+    for host in _invidious_hosts():
+        data = None
+        for attempt in range(3):
+            try:
+                resp = requests.get(
+                    f"{host}/api/v1/videos/{video_id}",
+                    params={"local": "true"},
+                    headers={"User-Agent": _YT_UA},
+                    timeout=(5, 15),
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                break
+            except Exception as exc:
+                if attempt < 2:
+                    time.sleep(1.5)  # инстансы отдают 500 под нагрузкой
+                    continue
+                log_video(f"invidious {host} failed: {str(exc)[:120]}")
+        if not isinstance(data, dict):
+            continue
+        if isinstance(data, dict) and (
+            data.get("adaptiveFormats") or data.get("formatStreams")
+        ):
+            for key in ("adaptiveFormats", "formatStreams"):
+                for fmt in data.get(key) or []:
+                    if isinstance(fmt, dict) and fmt.get("url"):
+                        fmt["url"] = _localize_invidious_url(str(fmt["url"]), host)
+            _INVIDIOUS_GOOD = host
+            return host, data
+    return None, None
+
+
+def _height_of(fmt: dict) -> int:
+    height = fmt.get("height")
+    if height:
+        try:
+            return int(height)
+        except (TypeError, ValueError):
+            pass
+    digits = "".join(ch for ch in str(fmt.get("qualityLabel") or "") if ch.isdigit())
+    return int(digits) if digits else 0
+
+
+def _pick_invidious_streams(data, max_height: int = 0):
+    """(видео, аудио) URL из ответа Invidious (local=true)."""
+    adaptive = [
+        f
+        for f in (data or {}).get("adaptiveFormats") or []
+        if isinstance(f, dict) and f.get("url")
+    ]
+    muxed = [
+        f
+        for f in (data or {}).get("formatStreams") or []
+        if isinstance(f, dict) and f.get("url")
+    ]
+    audios = [f for f in adaptive if str(f.get("type") or "").startswith("audio/")]
+    videos = [f for f in adaptive if str(f.get("type") or "").startswith("video/")]
+    audio_url = (
+        str(max(audios, key=lambda f: int(f.get("bitrate") or 0))["url"])
+        if audios
+        else None
+    )
+
+    def under(items: list[dict]):
+        if not items:
+            return None
+        if max_height and max_height > 0:
+            fits = [f for f in items if 0 < _height_of(f) <= max_height]
+            if fits:
+                return max(fits, key=_height_of)
+            known = [f for f in items if _height_of(f) > 0]
+            return min(known, key=_height_of) if known else items[0]
+        return max(items, key=_height_of)
+
+    video_fmt = under(videos)
+    if video_fmt is None and muxed:
+        video_fmt = under(muxed)
+        if video_fmt is not None:
+            return str(video_fmt["url"]), audio_url
+    if video_fmt is None:
+        return None, audio_url
+    return str(video_fmt["url"]), audio_url
+
+
+def resolve_via_invidious(
+    video_id: str, max_height: int = 0
+) -> Optional[tuple[str, str, list[str]]]:
+    """Запасной резолвер YouTube через Invidious: (video, audio, headers)."""
+    _host, data = _invidious_data(video_id)
+    if not data:
+        return None
+    video_url, audio_url = _pick_invidious_streams(data, max_height)
+    if not video_url and not audio_url:
+        return None
+    log_video(f"stream via invidious fallback: {video_id}")
+    return video_url or "", audio_url or "", [f"User-Agent: {_YT_UA}"]
+
+
+def _download_url_file(url: str, target: Path) -> bool:
+    """Скачивает файл по URL (потоки Invidious) с докачкой при обрывах.
+
+    Публичные инстансы рвут соединение на середине (IncompleteRead) —
+    продолжаем с Range. При 403 (companion отклонил по IP) начинаем
+    заново: повторный запрос часто попадает в другой узел инстанса.
+    """
+    current = url
+    offset = 0
+    for _attempt in range(8):
+        headers = {"User-Agent": _YT_UA}
+        if offset:
+            headers["Range"] = f"bytes={offset}-"
+        try:
+            with requests.get(
+                current,
+                headers=headers,
+                stream=True,
+                timeout=(10, 60),
+            ) as resp:
+                if resp.status_code == 416 and offset > 0:
+                    return True  # Range уже за концом файла — докачано
+                resp.raise_for_status()
+                expected = int(resp.headers.get("Content-Length") or 0)
+                append = bool(offset) and resp.status_code == 206
+                if not append:
+                    offset = 0
+                received = 0
+                with open(target, "ab" if append else "wb") as handle:
+                    for chunk in resp.iter_content(65536):
+                        if chunk:
+                            handle.write(chunk)
+                            received += len(chunk)
+                offset += received
+                if expected and received < expected:
+                    log_video(
+                        f"invidious download short: {received}/{expected} bytes"
+                    )
+                    continue  # докачаем со сдвигом offset
+                return target.exists() and target.stat().st_size > 0
+        except Exception as exc:
+            log_video(
+                f"invidious download interrupted at {offset}: {str(exc)[:140]}"
+            )
+            if "403" in str(exc):
+                offset = 0
+                with contextlib.suppress(OSError):
+                    target.unlink(missing_ok=True)
+            elif target.exists():
+                offset = target.stat().st_size
+            continue
+    with contextlib.suppress(OSError):
+        target.unlink(missing_ok=True)
+    return False
+
+
+def _download_via_invidious(
+    video_id: str, out_dir_p: Path, name: str, kind: str, max_height: int = 720
+) -> Optional[str]:
+    """Скачивает аудио/видео через Invidious (запасной путь). Путь или None."""
+    _host, data = _invidious_data(video_id)
+    if not data:
+        return None
+    adaptive = [
+        f
+        for f in data.get("adaptiveFormats") or []
+        if isinstance(f, dict) and f.get("url")
+    ]
+    if kind == "audio":
+        audios = [
+            f for f in adaptive if str(f.get("type") or "").startswith("audio/")
+        ]
+        if not audios:
+            return None
+        best = max(audios, key=lambda f: int(f.get("bitrate") or 0))
+        ext = ".webm" if "webm" in str(best.get("type") or "") else ".m4a"
+        target = out_dir_p / f"{name}{ext}"
+        return str(target) if _download_url_file(str(best["url"]), target) else None
+    muxed = [
+        f
+        for f in data.get("formatStreams") or []
+        if isinstance(f, dict) and f.get("url")
+    ]
+    if muxed:
+        fits = [f for f in muxed if not max_height or _height_of(f) <= max_height]
+        best_muxed = max(fits or muxed, key=_height_of)
+        target = out_dir_p / f"{name}.mp4"
+        if _download_url_file(str(best_muxed["url"]), target):
+            return str(target)
+    video_url, audio_url = _pick_invidious_streams(
+        {**data, "formatStreams": []}, max_height
+    )
+    if not video_url or not audio_url:
+        return None
+    # _find_ffmpeg возвращает папку: нужен сам exe (иначе WinError 5)
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        ffmpeg_dir = _find_ffmpeg()
+        if ffmpeg_dir:
+            candidate = Path(ffmpeg_dir) / "ffmpeg.exe"
+            if candidate.exists():
+                ffmpeg = str(candidate)
+    if not ffmpeg:
+        return None
+    video_tmp = out_dir_p / f"{name}.video.mp4"
+    audio_tmp = out_dir_p / f"{name}.audio.m4a"
+    target = out_dir_p / f"{name}.mp4"
+    try:
+        if not _download_url_file(video_url, video_tmp):
+            return None
+        if not _download_url_file(audio_url, audio_tmp):
+            return None
+        proc = subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(video_tmp),
+                "-i",
+                str(audio_tmp),
+                "-c",
+                "copy",
+                str(target),
+            ],
+            capture_output=True,
+            timeout=300,
+        )
+        if proc.returncode == 0 and target.exists() and target.stat().st_size > 0:
+            return str(target)
+        return None
+    except Exception as exc:
+        log_video(f"invidious video merge failed: {str(exc)[:160]}")
+        return None
+    finally:
+        for tmp in (video_tmp, audio_tmp):
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+
+
 def resolve_stream_urls(
     video_id: str, max_height: int = 0
 ) -> tuple[str, str, list[str], str]:
@@ -4167,12 +4613,20 @@ def resolve_stream_urls(
     if not _HAS_YTDLP:
         raise RuntimeError("yt-dlp не установлен")
     opts = {"quiet": True, "no_warnings": True, "noplaylist": True}
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(
-            f"https://music.youtube.com/watch?v={video_id}", download=False
+    try:
+        info, _variant = _extract_with_variants(
+            f"https://music.youtube.com/watch?v={video_id}", opts
         )
+    except Exception as exc:
+        fallback = resolve_via_invidious(video_id, max_height)
+        if fallback and fallback[0]:
+            return fallback[0], fallback[1], fallback[2], ""
+        raise RuntimeError(str(exc)) from exc
     picked = pick_stream_formats(list((info or {}).get("formats") or []), max_height)
     if picked is None:
+        fallback = resolve_via_invidious(video_id, max_height)
+        if fallback and fallback[0]:
+            return fallback[0], fallback[1], fallback[2], ""
         raise RuntimeError("нет отдельных видео/аудио потоков")
     headers = [
         f"{key}: {value}"
@@ -4745,10 +5199,25 @@ def download_video(
     ffmpeg = _find_ffmpeg()
     if ffmpeg:
         opts["ffmpeg_location"] = ffmpeg
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        host = "www.youtube.com" if site == "youtube" else "music.youtube.com"
-        ydl.download([f"https://{host}/watch?v={video_id}"])
+    opts.update(_best_yt_variant_opts())
+    host = "www.youtube.com" if site == "youtube" else "music.youtube.com"
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.download([f"https://{host}/watch?v={video_id}"])
+    except Exception as exc:
+        log_video(f"video download via yt-dlp failed: {str(exc)[:160]}")
+        if site in ("youtube", "music"):
+            fallback = _download_via_invidious(
+                video_id, out_dir_p, name, "video", max_height
+            )
+            if fallback:
+                return fallback
+        raise
     found = _find_video_file(out_dir_p, name)
+    if found is None and site in ("youtube", "music"):
+        return _download_via_invidious(
+            video_id, out_dir_p, name, "video", max_height
+        )
     return str(found) if found is not None else None
 
 
@@ -5004,10 +5473,29 @@ def download_audio_original(
     ffmpeg = _find_ffmpeg()
     if ffmpeg:
         opts["ffmpeg_location"] = ffmpeg
+    opts.update(_best_yt_variant_opts())
     target = source_url or f"https://music.youtube.com/watch?v={video_id}"
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        ydl.download([target])
+    is_youtube = "youtube.com" in target
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.download([target])
+    except Exception as exc:
+        log_video(f"audio download via yt-dlp failed: {str(exc)[:160]}")
+        if is_youtube:
+            fallback = _download_via_invidious(
+                video_id, out_dir_p, name, "audio"
+            )
+            if fallback:
+                log_video(f"audio via invidious fallback: {video_id}")
+                prune_audio_cache(out_dir_p)
+                return fallback
+        raise
     found = find_cached_audio(out_dir_p, name)
+    if found is None and is_youtube:
+        fallback = _download_via_invidious(video_id, out_dir_p, name, "audio")
+        if fallback:
+            prune_audio_cache(out_dir_p)
+            return fallback
     if found is not None:
         log_video(f"audio original cached: {found.name}")
         # не ждём следующего запуска: держим кэш в лимите
@@ -8988,7 +9476,7 @@ class LyricsScreen(QWidget):
         # окно не тащится за экран: иначе картинка «ползёт» при любом клике
         if event.button() == Qt.MouseButton.LeftButton:
             self._drag_pos = None
-            self.setFocus(Qt.FocusPolicy.ClickFocus)
+            self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
             event.ignore()
             super().mousePressEvent(event)
             return
@@ -11422,8 +11910,7 @@ class MusicWidget(QMainWindow):
         for song in songs:
             self.home_list.add_song(song)
         self._home_playlists = list(playlists)
-        # история теперь в карусели «Недавно играли», дублировать не нужно
-        self._rebuild_picks(playlists)
+        # подборки показывает всплывающее меню (_show_home_picks_menu)
 
     def _section_line(self) -> QFrame:
         """Тонкий разделитель между секциями."""
@@ -12284,10 +12771,14 @@ class MusicWidget(QMainWindow):
         if error or not path:
             song = self.current_song
             # 1) одна повторная загрузка при сетевом сбое
-            if video_id not in self._dl_retry_tried and song.source in (
-                "youtube",
-                "soundcloud",
-                "rutube",
+            if (
+                video_id not in self._dl_retry_tried
+                and not _is_bot_wall_error(error)
+                and song.source in (
+                    "youtube",
+                    "soundcloud",
+                    "rutube",
+                )
             ):
                 self._dl_retry_tried.add(video_id)
                 self.lbl_status.setText("Загрузка не удалась — пробую ещё раз…")
@@ -12305,9 +12796,21 @@ class MusicWidget(QMainWindow):
                 log_video(f"download failed -> direct stream: {video_id}")
                 self._start_rutube_video(song)
                 return
+            # волна/радио-очередь: мёртвый трек пропускаем, а не стопорим поток
+            if getattr(self, "_wave_enabled", False) or getattr(
+                self, "_radio_enabled", False
+            ):
+                self._fail_streak = getattr(self, "_fail_streak", 0) + 1
+                log_video(
+                    f"autoskip failed track {video_id} streak={self._fail_streak}"
+                )
+                if self._fail_streak <= 12:
+                    self._next()
+                    return
             self.lbl_status.setText("Не удалось загрузить — откройте в браузере")
             self._set_play_icon(False)
             return
+        self._fail_streak = 0
         self._current_file = path
         if self._video_active:
             # видео уже играет - не запускаем второй поток
@@ -12331,14 +12834,17 @@ class MusicWidget(QMainWindow):
         # старая загрузка не должна перетирать обложку нового трека
         if not self.current_song or self.current_song.video_id != video_id:
             return
-        pixmap = QPixmap.fromImage(image) if image is not None else None
-        if pixmap is not None and not pixmap.isNull():
-            self.lbl_cover.setPixmap(pixmap)
-            self.lbl_cover.setText("")
-        else:
-            self.lbl_cover.setPixmap(draw_icon("note", 32, "#666"))
-            self.lbl_cover.setStyleSheet("border-radius:8px; background:#222;")
-            self.lbl_cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        try:
+            pixmap = QPixmap.fromImage(image) if image is not None else None
+            if pixmap is not None and not pixmap.isNull():
+                self.lbl_cover.setPixmap(pixmap)
+                self.lbl_cover.setText("")
+            else:
+                self.lbl_cover.setPixmap(draw_icon("note", 32, "#666"))
+                self.lbl_cover.setStyleSheet("border-radius:8px; background:#222;")
+                self.lbl_cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        except RuntimeError:
+            pass  # виджет уже удалён (закрытие окна) — обложка не нужна
 
     def _load_related(self, video_id: str) -> None:
         self.list_similar.clear()
@@ -13384,8 +13890,7 @@ class MusicWidget(QMainWindow):
         if error or not path:
             reason = (error or "файл не создан")[:120]
             self.lbl_status.setText(f"Видео недоступно: {reason}")
-            self._video_enabled = False
-            self.settings.setValue("video_enabled", "false")
+            # один сбой не отключает видео навсегда: следующий трек попробует снова
             if self._lyrics_screen is not None:
                 self._lyrics_screen.stop_video()
                 self._lyrics_screen.btn_video.blockSignals(True)
@@ -13974,6 +14479,23 @@ class MusicWidget(QMainWindow):
             action.triggered.connect(
                 lambda _checked=False, k=key: self._set_theme_mode(k)
             )
+        cookies_menu = menu.addMenu("YouTube: куки браузера")
+        current_cookies = str(
+            self.settings.value("youtube_cookies", "auto") or "auto"
+        ).lower()
+        for key, label in (
+            ("auto", "Авто (Firefox, Chrome, Edge)"),
+            ("firefox", "Firefox"),
+            ("chrome", "Chrome"),
+            ("edge", "Edge"),
+            ("off", "Без кук"),
+        ):
+            action = cookies_menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(current_cookies == key)
+            action.triggered.connect(
+                lambda _checked=False, k=key: self._set_youtube_cookies(k)
+            )
         menu.addSeparator()
         disliked = menu.addAction("Дизлайки…")
         disliked.triggered.connect(self._show_disliked)
@@ -13996,6 +14518,21 @@ class MusicWidget(QMainWindow):
         self._refresh_mpv_audio()
         labels = {"stereo": "Стерео", "cinema": "Кино", "headphones": "Наушники"}
         self.lbl_status.setText(f"Звук: {labels[profile]}")
+
+    def _set_youtube_cookies(self, mode: str) -> None:
+        """Куки браузера для yt-dlp: средство от антибота YouTube."""
+        self.settings.setValue("youtube_cookies", mode)
+        _reset_yt_variants()
+        labels = {
+            "auto": "авто",
+            "firefox": "Firefox",
+            "chrome": "Chrome",
+            "edge": "Edge",
+            "off": "без кук",
+        }
+        self.lbl_status.setText(
+            f"YouTube куки: {labels.get(mode, mode)} — со следующего трека"
+        )
 
     def _set_stream_video(self, enabled: bool) -> None:
         self._stream_video = enabled
@@ -14083,6 +14620,8 @@ class MusicWidget(QMainWindow):
             "Перетащите за заголовок, чтобы переместить.\n"
             "Поиск и похожие треки — через YouTube Music (ytmusicapi).\n"
             "Звук: скачивание через yt-dlp и конвертация в MP3 (нужен ffmpeg в PATH).\n\n"
+            "YouTube может требовать вход: меню «Настройки» → «YouTube: куки браузера».\n"
+            "Если куки не помогли, потоки подтягиваются через запасной сервис.\n\n"
             "Установка:\nuv add PyQt6 ytmusicapi yt-dlp Pillow pygame",
         )
 

@@ -1557,6 +1557,76 @@ def test_normalize_cues_sorts_and_keeps_all_lines():
     assert long_text.count("word") == 30
 
 
+def test_media_formats_filters_storyboards():
+    """Медиаформаты без storyboard mhtml-заглушек и безпустых URL."""
+    info = {
+        "formats": [
+            {"url": "http://x/sb", "protocol": "mhtml", "vcodec": "none", "acodec": "none"},
+            {"url": "http://x/v", "vcodec": "avc1", "acodec": "none"},
+            {"url": "http://x/a", "vcodec": "none", "acodec": "opus"},
+            {"vcodec": "avc1"},
+        ]
+    }
+    assert [f["url"] for f in main._media_formats(info)] == ["http://x/v", "http://x/a"]
+    assert main._media_formats(None) == []
+
+
+def test_pick_invidious_streams():
+    """Invidious: лучший звук по битрейту, видео не выше лимита высоты."""
+    data = {
+        "adaptiveFormats": [
+            {"type": "audio/webm; codecs=opus", "bitrate": 50000, "url": "http://x/a1"},
+            {"type": "audio/mp4; codecs=mp4a", "bitrate": 130000, "url": "http://x/a2"},
+            {"type": "video/mp4; codecs=avc1", "height": 2160, "url": "http://x/v4k"},
+            {"type": "video/mp4; codecs=avc1", "height": 720, "url": "http://x/v720"},
+        ],
+        "formatStreams": [],
+    }
+    video, audio = main._pick_invidious_streams(data, 1080)
+    assert video == "http://x/v720" and audio == "http://x/a2"
+    video, _audio = main._pick_invidious_streams(data, 0)
+    assert video == "http://x/v4k"
+    assert main._pick_invidious_streams({}, 0) == (None, None)
+
+
+def test_yt_variants_modes():
+    """Варианты кук: off - только без кук; браузер - он первый; мёртвые пропускаются."""
+    main._YT_DEAD_VARIANTS.clear()
+    main._YT_GOOD_VARIANT = None
+    assert main._yt_variants("off") == [("none", {})]
+    assert [label for label, _ in main._yt_variants("auto")] == [
+        "none",
+        "firefox",
+        "chrome",
+        "edge",
+    ]
+    assert main._yt_variants("firefox")[0] == (
+        "firefox",
+        {"cookiesfrombrowser": ("firefox",)},
+    )
+    main._YT_DEAD_VARIANTS.add("chrome")
+    assert "chrome" not in [label for label, _ in main._yt_variants("auto")]
+    main._YT_DEAD_VARIANTS.clear()
+
+
+def test_is_bot_wall_error():
+    """Антибот-стена распознаётся, обычные сетевые ошибки - нет."""
+    assert main._is_bot_wall_error("Sign in to confirm you're not a bot")
+    assert main._is_bot_wall_error("Requested format is not available")
+    assert not main._is_bot_wall_error("HTTP Error 403")
+    assert not main._is_bot_wall_error(None)
+
+
+def test_localize_invidious_url():
+    """Companion-хост инстанса переписывается на основной; прочие URL не трогаем."""
+    companion = "https://yt-comp3.example.com/videoplayback?ip=1.2.3.4&x=1"
+    assert main._localize_invidious_url(
+        companion, "https://yt.example.com"
+    ) == "https://yt.example.com/videoplayback?ip=1.2.3.4&x=1"
+    google = "https://rr5---sn.googlevideo.com/videoplayback?x=1"
+    assert main._localize_invidious_url(google, "https://yt.example.com") == google
+
+
 def test_parse_lrc_and_cues():
     """LRC -> тайминги, дубли склеиваются, длинные строки переносятся."""
     lrc = (
@@ -2851,7 +2921,16 @@ def test_auto_video_height_caches_speed(monkeypatch):
 
         def extract_info(self, url, download=False):
             calls["extract"] += 1
-            return {"formats": [{"url": "http://stream", "height": 360}]}
+            return {
+                "formats": [
+                    {
+                        "url": "http://stream",
+                        "height": 360,
+                        "vcodec": "avc1.640028",
+                        "acodec": "none",
+                    }
+                ]
+            }
 
     def fake_measure(url, headers=None):
         calls["measure"] += 1
