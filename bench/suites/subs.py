@@ -155,8 +155,8 @@ def s3(ctx: Ctx) -> dict:
     merged = app.merge_rolling_captions(cues)
     merged_words = " ".join(t for _s, _e, t in merged).split()
     preserved = len(set(merged_words) & set(words)) / len(words) * 100
-    dupes = sum(1 for a, b in zip(merged, merged[1:]) if a[2] == b[2])
-    overlaps = sum(1 for a, b in zip(merged, merged[1:]) if a[1] > b[0] + 1e-9)
+    dupes = sum(1 for a, b in zip(merged, merged[1:], strict=False) if a[2] == b[2])
+    overlaps = sum(1 for a, b in zip(merged, merged[1:], strict=False) if a[1] > b[0] + 1e-9)
     # финальный ASS (путь субтитров ролика, без караоке): строки после \N
     ass = app.build_ass(merged, 1280, 720, karaoke=False)
     long_lines = 0

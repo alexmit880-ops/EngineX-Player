@@ -11,7 +11,6 @@ import threading
 import time
 from pathlib import Path
 
-import numpy as np
 
 from bench.context import Ctx
 from bench.measure import audioio as io
@@ -183,12 +182,11 @@ def r3(ctx: Ctx) -> dict:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     details = []
     try:
-        from PyQt6.QtCore import QCoreApplication
         from PyQt6.QtWidgets import QApplication
 
         app = QApplication.instance() or QApplication([])
         player = ctx.app.MpvAudioPlayer()
-        ok_play = player.play_file(ctx.d("sine997_st.wav"))
+        _ok_play = player.play_file(ctx.d("sine997_st.wav"))
         player.set_volume(33)
         # ждём воспроизведение
         t0 = time.time()

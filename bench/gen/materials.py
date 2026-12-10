@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 
 import numpy as np
@@ -79,7 +78,7 @@ def _audio(ctx: Ctx) -> None:
         "sine=f=3500:r=48000:d=3",
     ]
     ins: list[str] = []
-    for i, src in enumerate(tones):
+    for _i, src in enumerate(tones):
         ins += ["-f", "lavfi", "-i", src]
     join = "".join(f"[{i}]" for i in range(6))
     if not (d / "tones51.wav").exists():

@@ -180,7 +180,7 @@ def v2(ctx: Ctx) -> dict:
         runs = 1
         longest = 0
         cur = 1
-        for a, b in zip(row, row[1:]):
+        for a, b in zip(row, row[1:], strict=False):
             if a == b:
                 cur += 1
             else:
@@ -191,7 +191,7 @@ def v2(ctx: Ctx) -> dict:
         # число плато длиной >=4
         count = 0
         cur = 1
-        for a, b in zip(row, row[1:]):
+        for a, b in zip(row, row[1:], strict=False):
             if a == b:
                 cur += 1
             else:
@@ -301,7 +301,7 @@ def v5(ctx: Ctx) -> dict:
             details.append(f"{name}: ожид. None, получ. {got}")
         else:
             good = got is not None and all(
-                abs(a - b) <= 2 for a, b in zip(got, expected)
+                abs(a - b) <= 2 for a, b in zip(got, expected, strict=False)
             )
             details.append(f"{name}: ожид. {expected}, получ. {got}")
         ok = ok and good
@@ -426,7 +426,6 @@ def v10(ctx: Ctx) -> dict:
     from bench.measure import audioio as io
 
     frames_dir, _ = ctx.mpv_vo_image(ctx.d("avsync_st.mp4"), frames=180, tag="avsync")
-    pngs = sorted(frames_dir.glob("*.png"))
     # яркость каждого кадра одним ffmpeg-проходом в сером
     proc = subprocess.run(
         [

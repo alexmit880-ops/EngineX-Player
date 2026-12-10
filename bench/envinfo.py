@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import subprocess
 import sys
 from ctypes import wintypes
 
@@ -130,7 +129,7 @@ def main() -> int:
         f"- ffmpeg: `{_first(ctx, [ctx.ffmpeg, '-version'])}`",
         f"- ffprobe: `{_first(ctx, [ctx.ffprobe, '-version'])}`",
         f"- python: `{sys.version.split()[0]}`",
-        f"- PyQt6: проверяется импортом в приложении (main.py)",
+        "- PyQt6: проверяется импортом в приложении (main.py)",
         "",
         "## Возможности ffmpeg",
         "",

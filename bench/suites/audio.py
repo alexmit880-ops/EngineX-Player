@@ -233,7 +233,7 @@ def a4(ctx: Ctx) -> dict:
         ctx.d("sine_a.wav"),
         ctx.d("sine_b44.wav"),
     ]
-    proc2 = ctx.run(cmd, timeout=120)
+    ctx.run(cmd, timeout=120)
     x, sr = io.load_audio(ctx.ffmpeg, str(out2))
     mono = x.mean(axis=1)
     seam = 96000
@@ -279,7 +279,7 @@ def a5(ctx: Ctx) -> dict:
     details = []
     ok_all = True
     for cfg in ("music_loudnorm", "music_dynaudnorm"):
-        for src, target in (
+        for src, _target in (
             ("pink_m30.wav", -30),
             ("pink_m20.wav", -20),
             ("pink_m10.wav", -10),
@@ -547,10 +547,9 @@ def a12(ctx: Ctx) -> dict:
         x, _sr = io.load_audio(ctx.ffmpeg, str(out))
         levels[v] = io.rms_db(x[:, 0])
     seq = [levels[v] for v in (0, 10, 25, 50, 75, 100)]
-    mono = all(b >= a - 0.05 for a, b in zip(seq, seq[1:]))
+    mono = all(b >= a - 0.05 for a, b in zip(seq, seq[1:], strict=False))
     # прозрачность при 100%: сравнение с рендером без --volume
     ref, _ = io.load_audio(ctx.ffmpeg, ctx.d("sine997_st.wav"))
-    out100 = ctx.data / "render_012.wav"  # последний рендер выше - volume=100
     candidates = sorted(ctx.data.glob("render_*.wav"), key=lambda p: p.stat().st_mtime)
     got100, _ = io.load_audio(ctx.ffmpeg, str(candidates[-1]))
     resid, _lag = io.align_residual_db(ref, got100, 48000)

@@ -13,7 +13,6 @@ import json
 import subprocess
 import sys
 from datetime import datetime
-from pathlib import Path
 
 from bench.context import Ctx, REPORTS, ROOT
 from bench.gen.materials import ensure
