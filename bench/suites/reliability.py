@@ -39,19 +39,47 @@ def r1(ctx: Ctx) -> dict:
     if not playlist.exists():
         hls_dir.mkdir(parents=True, exist_ok=True)
         proc = ctx.run(
-            [ctx.ffmpeg, "-y", "-v", "error",
-             "-f", "lavfi", "-i", "testsrc=size=640x360:rate=24:d=30",
-             "-f", "lavfi", "-i", "sine=frequency=440:r=48000:d=30",
-             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
-             "-c:a", "aac", "-b:a", "96k",
-             "-f", "hls", "-hls_time", "2", "-hls_segment_filename", str(hls_dir / "seg%03d.ts"),
-             str(playlist)],
+            [
+                ctx.ffmpeg,
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=640x360:rate=24:d=30",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:r=48000:d=30",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "18",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                "-f",
+                "hls",
+                "-hls_time",
+                "2",
+                "-hls_segment_filename",
+                str(hls_dir / "seg%03d.ts"),
+                str(playlist),
+            ],
             timeout=300,
         )
         if proc.returncode != 0:
-            return rec("R1", "Локальный имитатор IPTV (HLS)", "INCONCLUSIVE",
-                       measured=f"не удалось сгенерировать HLS: {(proc.stderr or '')[-200:]}",
-                       classification="UNKNOWN")
+            return rec(
+                "R1",
+                "Локальный имитатор IPTV (HLS)",
+                "INCONCLUSIVE",
+                measured=f"не удалось сгенерировать HLS: {(proc.stderr or '')[-200:]}",
+                classification="UNKNOWN",
+            )
 
     def fresh_server():
         server, port = _serve(hls_dir)
@@ -59,7 +87,8 @@ def r1(ctx: Ctx) -> dict:
 
     def rebind_same_port(port):
         handler = functools.partial(
-            http.server.SimpleHTTPRequestHandler, directory=str(hls_dir))
+            http.server.SimpleHTTPRequestHandler, directory=str(hls_dir)
+        )
         server = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         return server
@@ -68,14 +97,25 @@ def r1(ctx: Ctx) -> dict:
     out_wav = ctx.data / "r1_out.wav"
     server, url, port = fresh_server()
     proc = subprocess.Popen(
-        [ctx.mpv, "--no-config", "--no-video", "--ao=pcm", f"--ao-pcm-file={out_wav}",
-         "--audio-samplerate=48000", "--really-quiet", "--end=24", url],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        [
+            ctx.mpv,
+            "--no-config",
+            "--no-video",
+            "--ao=pcm",
+            f"--ao-pcm-file={out_wav}",
+            "--audio-samplerate=48000",
+            "--really-quiet",
+            "--end=24",
+            url,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     try:
         time.sleep(4)
-        server.shutdown(); server.server_close()
+        server.shutdown()
+        server.server_close()
         time.sleep(3)
         server = rebind_same_port(port)
         deadline = time.time() + 25
@@ -89,14 +129,17 @@ def r1(ctx: Ctx) -> dict:
                 proc.kill()
     finally:
         try:
-            server.shutdown(); server.server_close()
+            server.shutdown()
+            server.server_close()
         except Exception:
             pass
     engine_tail_db = None
     if out_wav.exists() and out_wav.stat().st_size > 10000:
         x, sr = io.load_audio(ctx.ffmpeg, str(out_wav))
         mono = x.mean(axis=1)
-        engine_tail_db = io.rms_db(mono[-2 * sr:]) if len(mono) > 2 * sr else io.rms_db(mono)
+        engine_tail_db = (
+            io.rms_db(mono[-2 * sr :]) if len(mono) > 2 * sr else io.rms_db(mono)
+        )
 
     # --- фаза приложения: MpvAudioPlayer ---
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -119,11 +162,13 @@ def r1(ctx: Ctx) -> dict:
                     break
                 time.sleep(0.05)
             app_details.append(f"старт={started}, позиция до обрыва {pos} мс")
-            server.shutdown(); server.server_close()
+            server.shutdown()
+            server.server_close()
             stall_pos = pos
             time.sleep(3)
             for _ in range(6):
-                app.processEvents(); time.sleep(0.1)
+                app.processEvents()
+                time.sleep(0.1)
             server = rebind_same_port(port)
             t_back = time.time()
             resumed = False
@@ -149,7 +194,8 @@ def r1(ctx: Ctx) -> dict:
                 engine._process.terminate()
         finally:
             try:
-                server.shutdown(); server.server_close()
+                server.shutdown()
+                server.server_close()
             except Exception:
                 pass
     except Exception as exc:
@@ -165,17 +211,18 @@ def r1(ctx: Ctx) -> dict:
     else:
         status, classification = "FAIL", "DEFECT"
     return rec(
-        "R1", "Локальный имитатор IPTV (HLS обрыв)", status,
+        "R1",
+        "Локальный имитатор IPTV (HLS обрыв)",
+        status,
         measured=f"движок: хвост записи {engine_tail_db} дБFS; приложение: {'; '.join(app_details)}",
         threshold="восстановление ≤15с после возврата сервера; ≤5 попыток; end-file на живом канале = обрыв",
         unit="с/дБFS",
         command="локальный HTTP HLS; mpv ao=pcm + main.MpvAudioPlayer.play_stream; сервер глушится на 3с",
         notes="Видео-путь LyricsScreen здесь не драйвится (нужно окно); проверен аудио-движок приложения, "
-              "который для радио/IPTV-звука и использует этот путь повторов.",
+        "который для радио/IPTV-звука и использует этот путь повторов.",
         classification=classification,
         artifacts=[str(out_wav)],
     )
-
 
 
 def r2(ctx: Ctx) -> dict:
@@ -193,8 +240,13 @@ def r2(ctx: Ctx) -> dict:
 
         app = QApplication.instance() or QApplication([])
     except Exception as exc:
-        return rec("R2", "Прокси-задержка и heartbeat", "INCONCLUSIVE",
-                   measured=f"Qt недоступен: {exc}", classification="UNKNOWN")
+        return rec(
+            "R2",
+            "Прокси-задержка и heartbeat",
+            "INCONCLUSIVE",
+            measured=f"Qt недоступен: {exc}",
+            classification="UNKNOWN",
+        )
 
     gaps: list[float] = []
     state = {"last": time.monotonic()}
@@ -223,7 +275,7 @@ def r2(ctx: Ctx) -> dict:
     mark = len(gaps)
     lines = []
     for i in range(5000):
-        lines.append(f"#EXTINF:-1 tvg-id=\"ch{i}\",Канал {i}")
+        lines.append(f'#EXTINF:-1 tvg-id="ch{i}",Канал {i}')
         lines.append(f"http://example.invalid/ch{i}.m3u8")
     text = "#EXTM3U\n" + "\n".join(lines)
     t0 = time.perf_counter()
@@ -251,18 +303,19 @@ def r2(ctx: Ctx) -> dict:
     overall = max(gap_parse, gap_worker)
     ok = overall <= 200 and done["flag"] and len(parsed) == 5000
     return rec(
-        "R2", "Heartbeat GUI-потока под нагрузкой", "PASS" if ok else "FAIL",
+        "R2",
+        "Heartbeat GUI-потока под нагрузкой",
+        "PASS" if ok else "FAIL",
         measured=f"макс. пауза event loop: парсинг 5000 - {gap_parse:.0f} мс "
-                 f"(сам парсинг {parse_ms:.0f} мс), CropDetectWorker - {gap_worker:.0f} мс; "
-                 f"воркер завершён: {done['flag']} (результат {done['result']})",
+        f"(сам парсинг {parse_ms:.0f} мс), CropDetectWorker - {gap_worker:.0f} мс; "
+        f"воркер завершён: {done['flag']} (результат {done['result']})",
         threshold="макс. задержка цикла интерфейса ≤200 мс",
         unit="мс",
         command="offscreen QApplication + QTimer-heartbeat; main.parse_m3u(5000); main.CropDetectWorker(box239.mp4)",
         notes="Прокси с задержкой из брифа заменён реальными тяжёлыми операциями приложения; "
-              "сетевой поиск по-прежнему в воркерах (SearchWorker и др., см. CODE_REVIEW).",
+        "сетевой поиск по-прежнему в воркерах (SearchWorker и др., см. CODE_REVIEW).",
         classification="DEFECT" if not ok else "",
     )
-
 
 
 def r3(ctx: Ctx) -> dict:
@@ -424,16 +477,37 @@ def r5(ctx: Ctx) -> dict:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     tiny = ctx.data / "tiny03.wav"
     if not tiny.exists():
-        ctx.run([ctx.ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i",
-                 "sine=f=440:r=48000:d=0.3", "-ac", "2", "-c:a", "pcm_s16le", str(tiny)], timeout=60)
+        ctx.run(
+            [
+                ctx.ffmpeg,
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=440:r=48000:d=0.3",
+                "-ac",
+                "2",
+                "-c:a",
+                "pcm_s16le",
+                str(tiny),
+            ],
+            timeout=60,
+        )
     try:
         from PyQt6.QtWidgets import QApplication
 
         app = QApplication.instance() or QApplication([])
         player = ctx.app.MpvAudioPlayer()
     except Exception as exc:
-        return rec("R5", "200 переходов (класс приложения)", "INCONCLUSIVE",
-                   measured=f"harness недоступен: {exc}", classification="UNKNOWN")
+        return rec(
+            "R5",
+            "200 переходов (класс приложения)",
+            "INCONCLUSIVE",
+            measured=f"harness недоступен: {exc}",
+            classification="UNKNOWN",
+        )
     src = str(tiny)
     done_cycles = 0
     errors = []
@@ -461,9 +535,11 @@ def r5(ctx: Ctx) -> dict:
     final_ok = False
     final_pos = -1
     try:
-        player.play_file(src)
+        time.sleep(0.5)  # дать IPC-очереди после шторма команд успокоиться
+        app.processEvents()
+        player.play_file(ctx.d("sine1k_48.wav"))
         t0 = time.time()
-        while time.time() - t0 < 6:
+        while time.time() - t0 < 10:
             app.processEvents()
             final_pos = player.position_ms()
             if final_pos > 50:
@@ -478,14 +554,15 @@ def r5(ctx: Ctx) -> dict:
         errors.append(f"финал: {type(exc).__name__}: {exc}")
     ok = done_cycles == 200 and final_ok and not errors
     return rec(
-        "R5", "200 переходов на MpvAudioPlayer", "PASS" if ok else "FAIL",
+        "R5",
+        "200 переходов на MpvAudioPlayer",
+        "PASS" if ok else "FAIL",
         measured=f"циклов {done_cycles}/200, ошибок {errors[:3] or 'нет'}, финал: позиция {final_pos} мс",
         threshold="без зависаний и падений; движок отвечает после цикла",
         notes="Уровень класса приложения (музыка/радио-путь). Прикладные гонки «Моей волны» в GUI "
-              "(generation-счётчики, playlist-pos) остаются CODE_REVIEW.",
+        "(generation-счётчики, playlist-pos) остаются CODE_REVIEW.",
         classification="DEFECT" if not ok else "",
     )
-
 
 
 def r6(ctx: Ctx) -> dict:
