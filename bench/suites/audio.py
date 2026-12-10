@@ -135,8 +135,8 @@ def a2(ctx: Ctx) -> dict:
         threshold="частота ±1 Гц в канале; утечка ≤ −60 дБ; SL/SR→BL/BR",
         unit="Гц/дБ",
         command="mpv ao=pcm, chains off/5.1_plain, тоны по каналам",
-        notes="Единственный FAIL - 6 каналов без метки раскладки в WAV (маска 0): mpv теряет каналы 3–6 "
-        "(молчат). Реальные потоки метку имеют; это поведение mpv-разбора WAV, не цепочки приложения.",
+        notes="6 каналов без метки (plain WAVEFORMATEX, маска 0): mpv раскладывает позиционно в 5.1 "
+        "и в off-, и в 5.1_plain-цепочке. Ранее здесь был битый материал bench (stereo вместо 6ch) - исправлен генератор.",
         classification="LIMITATION" if status == "FAIL" else "",
     )
 

@@ -128,19 +128,20 @@ def _audio(ctx: Ctx) -> None:
             ],
         )
     if not (d / "tones6raw.wav").exists():
-        _ff(
-            ctx,
-            [
-                *ins,
-                "-filter_complex",
-                f"{join}join=inputs=6,volume=-20dB[a]",
-                "-map",
-                "[a]",
-                "-c:a",
-                "pcm_f32le",
-                str(d / "tones6raw.wav"),
-            ],
-        )
+        # настоящий 6-канальный WAV без маски раскладки (plain WAVEFORMATEX):
+        # ffmpeg wav-muxer сам подставил бы маску 5.1, поэтому пишем через wave
+        import wave as _wave
+
+        sr = 48000
+        tgrid = np.arange(3 * sr, dtype=np.float64) / sr
+        freqs6 = (500, 1000, 1500, 60, 2500, 3500)
+        sig6 = np.column_stack([0.1 * np.sin(2 * np.pi * f * tgrid) for f in freqs6])
+        s16 = np.clip(sig6 * 32767, -32768, 32767).astype("<i2")
+        with _wave.open(str(d / "tones6raw.wav"), "wb") as wf:
+            wf.setnchannels(6)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(s16.tobytes())
     if not (d / "sweep_st.wav").exists():
         _ff(
             ctx,

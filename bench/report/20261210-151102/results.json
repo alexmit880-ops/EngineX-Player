@@ -1,0 +1,25 @@
+{
+  "environment": {
+    "commit": "7ecd05f087c1e50cf156ea521ec745e0831b909f",
+    "python": "3.11.9",
+    "mpv": "mpv v0.42.0-3-g902818753 Copyright В© 2000-2026 mpv/MPlayer/mplayer2 projects",
+    "ffmpeg": "ffmpeg version 9.1-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+    "ffprobe": "ffprobe version 9.1-essentials_build-www.gyan.dev Copyright (c) 2007-2026 the FFmpeg developers",
+    "generated_at": "2026-12-10T15:11:04"
+  },
+  "results": [
+    {
+      "id": "A2",
+      "title": "Раскладка каналов",
+      "status": "PASS",
+      "level": "MEASURED",
+      "measured": "5.1 wav:OK FL:500Гц/-91дБ FR:1000Гц/-192дБ FC:1500Гц/-221дБ LFE:60Гц/-97дБ BL:2500Гц/-91дБ BR:3500Гц/-89дБ | 5.1(side):OK FL:500Гц/-91дБ FR:1000Гц/-192дБ FC:1500Гц/-221дБ LFE:60Гц/-97дБ BL:2500Гц/-91дБ BR:3500Гц/-89дБ | AC-3:OK FL:500Гц/-90дБ FR:1000Гц/-92дБ FC:1500Гц/-118дБ LFE:60Гц/-113дБ BL:2500Гц/-91дБ BR:3500Гц/-89дБ | 6 кан. без метки:OK FL:500Гц/-86дБ FR:1000Гц/-221дБ FC:1500Гц/-221дБ LFE:60Гц/-118дБ BL:2500Гц/-86дБ BR:3500Гц/-94дБ | 7.1→5.1:OK BL: свой 2500Гц, бок 2000Гц -3.0 дБ; BR: свой 3500Гц, бок 3000Гц -3.0 дБ | стерео→5.1 plain:OK уровни относительно FL: [np.float64(0.0), np.float64(0.0), np.float64(-215.9), np.float64(-215.9), np.float64(-215.9), np.float64(-215.9)] дБ | 6 кан. без метки (5.1_plain):OK FL:500Гц/-86дБ FR:1000Гц/-221дБ FC:1500Гц/-221дБ LFE:60Гц/-118дБ BL:2500Гц/-86дБ BR:3500Гц/-94дБ",
+      "threshold": "частота ±1 Гц в канале; утечка ≤ −60 дБ; SL/SR→BL/BR",
+      "unit": "Гц/дБ",
+      "command": "mpv ao=pcm, chains off/5.1_plain, тоны по каналам",
+      "artifacts": [],
+      "notes": "6 каналов без метки (plain WAVEFORMATEX, маска 0): mpv раскладывает позиционно в 5.1 и в off-, и в 5.1_plain-цепочке. Ранее здесь был битый материал bench (stereo вместо 6ch) - исправлен генератор.",
+      "classification": ""
+    }
+  ]
+}
