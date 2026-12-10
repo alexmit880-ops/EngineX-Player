@@ -10348,6 +10348,19 @@ class MpvCalibrationDialog(QDialog):
         self.settings.setValue("ac3_drc", self.drc_combo.currentText())
 
 
+def _initial_video_enabled(settings) -> bool:
+    """Видео включено по умолчанию.
+
+    Старые версии при одном сбое писали video_enabled=false навсегда —
+    одноразовая миграция (ключ video_enabled_default_v2) возвращает true.
+    Ручное отключение пользователем после миграции уважается.
+    """
+    if not settings.contains("video_enabled_default_v2"):
+        settings.setValue("video_enabled", "true")
+        settings.setValue("video_enabled_default_v2", "true")
+    return str(settings.value("video_enabled", "true") or "true").lower() == "true"
+
+
 class MusicWidget(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -10426,9 +10439,7 @@ class MusicWidget(QMainWindow):
         self._lrclib_worker: Optional[LrcLibWorker] = None
         self._envelope_worker: Optional[EnvelopeWorker] = None
         self._screen_cover_loader: Optional[CoverLoader] = None
-        self._video_enabled = (
-            str(self.settings.value("video_enabled", "false")).lower() == "true"
-        )
+        self._video_enabled = _initial_video_enabled(self.settings)
         self._stream_video = (
             str(self.settings.value("stream_video", "true")).lower() == "true"
         )
@@ -14114,8 +14125,8 @@ class MusicWidget(QMainWindow):
         self._mark_channel_dead()
         log_video("video_failed -> fallback to audio")
         self._video_active = False
-        self._video_enabled = False
-        self.settings.setValue("video_enabled", "false")
+        # сбой воспроизведения одного трека не отключает видео навсегда:
+        # следующий трек снова попробует видео (как в _on_video_downloaded)
         if self._lyrics_screen is not None:
             self._lyrics_screen.btn_video.blockSignals(True)
             self._lyrics_screen.btn_video.setChecked(False)

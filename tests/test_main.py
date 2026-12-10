@@ -1557,6 +1557,33 @@ def test_normalize_cues_sorts_and_keeps_all_lines():
     assert long_text.count("word") == 30
 
 
+def test_video_enabled_by_default_and_migration():
+    """Видео по умолчанию включено; старое вечное false мигрирует один раз."""
+
+    class FakeSettings:
+        def __init__(self, data=None):
+            self.data = dict(data or {})
+
+        def contains(self, key):
+            return key in self.data
+
+        def setValue(self, key, value):
+            self.data[key] = value
+
+        def value(self, key, default=None):
+            return self.data.get(key, default)
+
+    assert main._initial_video_enabled(FakeSettings()) is True
+    legacy = FakeSettings({"video_enabled": "false"})
+    assert main._initial_video_enabled(legacy) is True
+    assert legacy.data["video_enabled"] == "true"
+    # ручное отключение после миграции остаётся в силе
+    off = FakeSettings(
+        {"video_enabled": "false", "video_enabled_default_v2": "true"}
+    )
+    assert main._initial_video_enabled(off) is False
+
+
 def test_media_formats_filters_storyboards():
     """Медиаформаты без storyboard mhtml-заглушек и безпустых URL."""
     info = {
