@@ -1955,6 +1955,23 @@ def test_iptv_check_stale():
     assert main.iptv_check_stale(old_algo, now=now) is True
 
 
+def test_iptv_channels_to_check_only_new_or_stale():
+    """Перепроверяются только новые, непроверенные сутки и со старым алгоритмом."""
+    import datetime
+
+    now = datetime.datetime(2026, 12, 10, 12, 0)
+    v = main.PROBE_VERSION
+    channels = [
+        {"url": "new", "alive": None},
+        {"url": "fresh", "alive": True, "checked_at": "2026-12-10T11:00", "probe_v": v},
+        {"url": "old", "alive": True, "checked_at": "2026-12-09T11:00", "probe_v": v},
+        {"url": "algo", "alive": True, "checked_at": "2026-12-10T11:00"},
+    ]
+    pending = main.iptv_channels_to_check(channels, now=now)
+    assert [c["url"] for c in pending] == ["new", "old", "algo"]
+    assert main.iptv_channels_to_check([], now=now) == []
+
+
 def test_sort_iptv_channels_by_genre():
     items = [
         {"name": "B", "group": "Rock"},

@@ -4474,28 +4474,36 @@ def apply_iptv_check(
     return kept, removed
 
 
-def iptv_check_stale(
-    channels: list[dict], max_age_hours: float = 12.0, now=None
-) -> bool:
-    """Пора ли перепроверить библиотеку: непроверенные или старше N часов."""
+def iptv_channels_to_check(
+    channels: list[dict], max_age_hours: float = 24.0, now=None
+) -> list[dict]:
+    """Что реально проверять: новые, со старым алгоритмом или старше суток."""
     if not channels:
-        return False
+        return []
     import datetime
 
     now = now or datetime.datetime.now()
+    pending: list[dict] = []
     for channel in channels:
-        if channel.get("probe_v") != PROBE_VERSION:
-            return True  # проверка старым алгоритмом ненадёжна
-        if channel.get("alive") is None:
-            return True
+        if channel.get("alive") is None or channel.get("probe_v") != PROBE_VERSION:
+            pending.append(channel)
+            continue
         stamp = str(channel.get("checked_at") or "")
         try:
             checked = datetime.datetime.fromisoformat(stamp)
         except ValueError:
-            return True  # старый формат «ЧЧ:ММ» без даты - проверим заново
+            pending.append(channel)
+            continue
         if (now - checked).total_seconds() > max_age_hours * 3600:
-            return True
-    return False
+            pending.append(channel)
+    return pending
+
+
+def iptv_check_stale(
+    channels: list[dict], max_age_hours: float = 24.0, now=None
+) -> bool:
+    """Есть ли что проверять (обёртка над iptv_channels_to_check)."""
+    return bool(iptv_channels_to_check(channels, max_age_hours, now))
 
 
 def sort_iptv_channels(channels: list[dict]) -> list[dict]:
@@ -9400,7 +9408,7 @@ class IptvDialog(QDialog):
         self.btn_check.setToolTip(
             "Фоновая проверка: жив ли каждый канал (первые килобайты потока)"
         )
-        self.btn_check.clicked.connect(self._check_channels)
+        self.btn_check.clicked.connect(lambda: self._check_channels())
         self.btn_clean = QPushButton("Удалить без сигнала")
         self.btn_clean.setToolTip("Убрать из библиотеки каналы, не прошедшие проверку")
         self.btn_clean.clicked.connect(self._remove_dead)
@@ -9507,9 +9515,10 @@ class IptvDialog(QDialog):
                     save_iptv_library(self._channels)
         self._refresh_group_filter()
         self._fill_list()
-        if iptv_check_stale(self._channels):
-            # библиотека давно не проверялась - проверяем сама при открытии
-            QTimer.singleShot(0, self._check_channels)
+        pending = iptv_channels_to_check(self._channels)
+        if pending:
+            # проверяем только новое/устаревшее, а не всю библиотеку заново
+            QTimer.singleShot(0, lambda: self._check_channels(pending))
 
     def reject(self) -> None:
         worker = getattr(self, "_check_worker", None)
@@ -9574,6 +9583,10 @@ class IptvDialog(QDialog):
             f"{self.lbl_info.text()} · +{stats['added']} новых, "
             f"{stats['duplicates']} повторов"
         )
+        pending = iptv_channels_to_check(self._channels)
+        if pending:
+            # после загрузки плейлиста проверяем только новые/устаревшие
+            self._check_channels(pending)
 
     def _fill_list(self) -> None:
         query = self.ed_search.text().strip().lower()
@@ -9669,9 +9682,15 @@ class IptvDialog(QDialog):
         self._fill_list()
         self.lbl_info.setText(f"Удалено без сигнала: {removed}")
 
-    def _check_channels(self) -> None:
-        if not self._channels:
-            self.lbl_info.setText("Сначала загрузите плейлист")
+    def _check_channels(self, channels=None) -> None:
+        """Проверяет только новые/устаревшие каналы, если список не задан явно."""
+        targets = (
+            list(channels)
+            if isinstance(channels, list)
+            else iptv_channels_to_check(self._channels)
+        )
+        if not targets:
+            self.lbl_info.setText("Все каналы проверены недавно")
             return
         if (
             getattr(self, "_check_worker", None) is not None
@@ -9679,7 +9698,7 @@ class IptvDialog(QDialog):
         ):
             return
         self.btn_check.setEnabled(False)
-        worker = IptvCheckWorker(self._channels)
+        worker = IptvCheckWorker(targets)
         self._check_worker = worker
         _IPTV_CHECKERS.add(worker)
         worker.finished.connect(lambda _r, w=worker: _IPTV_CHECKERS.discard(w))
