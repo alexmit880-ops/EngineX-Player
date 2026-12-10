@@ -1,0 +1,77 @@
+{
+  "environment": {
+    "commit": "833cf6592b3b85768cbaceacd3d679e4e12e6bde",
+    "python": "3.11.9",
+    "mpv": "mpv v0.42.0-3-g902818753 Copyright В© 2000-2026 mpv/MPlayer/mplayer2 projects",
+    "ffmpeg": "ffmpeg version 9.1-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+    "ffprobe": "ffprobe version 9.1-essentials_build-www.gyan.dev Copyright (c) 2007-2026 the FFmpeg developers",
+    "generated_at": "2026-12-10T14:36:34"
+  },
+  "results": [
+    {
+      "id": "S1",
+      "title": "Тайминги субтитров",
+      "status": "PASS",
+      "level": "MEASURED",
+      "measured": "ASS-строки точны: True; дымовой рендер: внутри реплики ярких пикселей снизу 291, вне 0",
+      "threshold": "появление/исчезновение ±40 мс (здесь: точность строк + присутствие в кадре)",
+      "unit": "мс",
+      "command": "main.normalize_cues + main.build_ass; mpv --vo=image --sub-file на границах",
+      "artifacts": [],
+      "notes": "Точность ±40 мс на границах проверяем присутствием текста в кадрах до/внутри реплики; по-кадровая граница fade (150 мс) - визуальный профиль ASS-тегов \\fad.",
+      "classification": ""
+    },
+    {
+      "id": "S2",
+      "title": "Экранирование опасных текстов",
+      "status": "PASS",
+      "level": "MEASURED",
+      "measured": "внедрение override-тегов найдено: нет; рендер libass: ярких пикселей текста 764; 1000 реплик собрано за 22 мс (строк 1000)",
+      "threshold": "нет внедрения тегов; нет падений; { } \\ из текста не становятся ASS-управлением; текст виден в рендере",
+      "unit": "-",
+      "command": "main.build_ass по набору враждебных строк (karaoke вкл/выкл) + mpv --vo=image --sub-file",
+      "artifacts": [],
+      "notes": "main._escape_ass_text заменяет { } \\ полноширинными глифами (｛｝＼) до сборки; служебные \\fad/\\kf и ASS-разрывы строк не затронуты.",
+      "classification": ""
+    },
+    {
+      "id": "S3",
+      "title": "Нормализатор автосубтитров",
+      "status": "PASS",
+      "level": "MEASURED",
+      "measured": "сохранено слов 100.0%, дублей 0, пересечений 0, реплик длиннее 42 символов 0, реплик >2 строк 0",
+      "threshold": "нет дублей/пересечений; ≤2 строк по ≤42 символа; ≥98% слов",
+      "unit": "%",
+      "command": "main.merge_rolling_captions на синтетических накатывающихся субтитрах + build_ass",
+      "artifacts": [],
+      "notes": "Путь текста песни (normalize_cues) переносит по 42 символа (_wrap_ass), а путь субтитров ролика (merge_rolling_captions -> build_ass karaoke=False) переноса не делает.",
+      "classification": ""
+    },
+    {
+      "id": "S4",
+      "title": "Правила приёма текстов LRCLIB",
+      "status": "FAIL",
+      "level": "CODE_REVIEW",
+      "measured": "приём не сверяет длительность трека с ответом LRCLIB; второй запрос идёт только по названию (без артиста и длительности); берётся первый syncedLyrics без проверки совпадения артиста/длительности",
+      "threshold": "отброс при расхождении длительности >2–3с или чужом исполнителе; slowed - пересчёт или отказ",
+      "unit": "-",
+      "command": "code review: main.lookup_lrclib (стр. ~3034) и MusicWidget._on_lrclib_loaded (стр. ~14644)",
+      "artifacts": [],
+      "notes": "Первый запрос к LRCLIB передаёт длительность как подсказку API, но результат не валидируется локально; второй запрос по одному названию может вернуть текст другой песни.",
+      "classification": "DEFECT"
+    },
+    {
+      "id": "S5",
+      "title": "Положение и масштаб субтитров",
+      "status": "PASS",
+      "level": "MEASURED",
+      "measured": "высота 360: шрифт 16px = 4.44%, MarginV 48 = 13.3% высоты; высота 720: шрифт 32px = 4.44%, MarginV 48 = 6.7% высоты; высота 1080: шрифт 48px = 4.44%, MarginV 48 = 4.4% высоты; высота 1440: шрифт 64px = 4.44%, MarginV 48 = 3.3% высоты; высота 2160: шрифт 97px = 4.49%, MarginV 48 = 2.2% высоты",
+      "threshold": "шрифт ~4–5% высоты кадра; внутри безопасной зоны 5%",
+      "unit": "%",
+      "command": "main.build_ass для высот 360..2160 (функция, без рендера)",
+      "artifacts": [],
+      "notes": "PlayResX/Y = размер видео из аргументов build_ass, поэтому libass масштабирует пропорционально кадру в любом окне (включая компакт). MarginV фиксирован 48 в единицах PlayRes - его доля растёт на малых кадрах.",
+      "classification": ""
+    }
+  ]
+}

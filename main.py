@@ -1637,11 +1637,7 @@ def group_home_picks(picks) -> list[tuple[str, list[dict]]]:
         items = [pick for pick in picks if (pick.get("source") or "youtube") == source]
         if items:
             grouped.append((label, items))
-    rest = [
-        pick
-        for pick in picks
-        if (pick.get("source") or "youtube") not in known
-    ]
+    rest = [pick for pick in picks if (pick.get("source") or "youtube") not in known]
     if rest:
         grouped.append(("Подборки", rest))
     return grouped
@@ -3677,6 +3673,21 @@ def merge_rolling_captions(
     return merged
 
 
+def _escape_ass_text(text: str) -> str:
+    """Экранирует текст реплики для ASS: фигурные скобки и обратные черты из текста
+    не должны становиться override-тегами libass. Замены полноширинные (｛｝＼) -
+    визуально почти те же глифы, синтаксис ASS не затрагивают. Настоящие переводы
+    строк и служебные ASS-разрывы (от _wrap_ass) сохраняются как разрывы строк."""
+    normalized = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    normalized = normalized.replace("\n", "\\N")
+    segments = normalized.split("\\N")
+    escaped = [
+        seg.replace("{", "｛").replace("}", "｝").replace("\\", "＼")
+        for seg in segments
+    ]
+    return "\\N".join(escaped)
+
+
 def build_ass(
     cues: list[tuple[float, float, str]],
     width: int = 1920,
@@ -3715,7 +3726,8 @@ def build_ass(
     body = []
     for start, end, text in cues:
         duration_cs = max(1, int((end - start) * 100))
-        shown = karaoke_text(text, duration_cs) if karaoke else text
+        safe = _escape_ass_text(text)
+        shown = karaoke_text(safe, duration_cs) if karaoke else safe
         body.append(
             f"Dialogue: 0,{ts(start)},{ts(end)},Default,,0,0,0,,"
             f"{{\\fad(150,150)}}{shown}"
@@ -12324,7 +12336,9 @@ class MusicWidget(QMainWindow):
                             act.setIcon(QIcon(pixmap))
 
                     loader = thumbnail_loader()
-                    loader.loaded.connect(apply_icon, Qt.ConnectionType.QueuedConnection)
+                    loader.loaded.connect(
+                        apply_icon, Qt.ConnectionType.QueuedConnection
+                    )
                     loader.request(thumb_url)
                 action.triggered.connect(
                     lambda _=False, pid=str(pick["id"]): self._load_home_playlist(pid)

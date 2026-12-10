@@ -120,26 +120,65 @@ def s2(ctx: Ctx) -> dict:
             stripped = allowed.sub("", text)
             if "{" in stripped or "}" in stripped:
                 problems.append(f"karaoke={karaoke}: {stripped[:60]!r}")
+    # рендер на настоящем libass: экранированный текст обязан остаться видимым
+    smoke_path = ctx.data / "s2_smoke.ass"
+    smoke_path.write_text(
+        app.build_ass(
+            [(1.0, 2.0, "a{b}c {\\pos(10,10)}WORD")], 640, 360, karaoke=False
+        ),
+        encoding="utf-8",
+    )
+    outdir, _ = ctx.mpv_vo_image(
+        ctx.d("black30.mp4"),
+        frames=1,
+        start=1.5,
+        tag="s2smoke",
+        extra=(f"--sub-file={smoke_path}",),
+    )
+    pngs = sorted(outdir.glob("*.png"))
+    bright = -1
+    if pngs:
+        proc = subprocess.run(
+            [
+                ctx.ffmpeg,
+                "-v",
+                "error",
+                "-i",
+                str(pngs[0]),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "-",
+            ],
+            capture_output=True,
+            timeout=120,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        img = np.frombuffer(proc.stdout, dtype=np.uint8)
+        if len(img) >= 640 * 360:
+            bright = int(np.sum(img[: 640 * 360].reshape(360, 640)[240:, :] > 100))
     # 1000 строк: время сборки и отсутствие падений
     big = [(float(i), float(i) + 0.5, f"строка номер {i}") for i in range(1000)]
     t0 = time.perf_counter()
     ass_big = app.build_ass(big, 1920, 1080)
     build_ms = (time.perf_counter() - t0) * 1000
     n_lines = len(_dialogues(ass_big))
-    ok = not problems and n_lines == 1000
+    ok = not problems and n_lines == 1000 and bright > 0
     return rec(
         "S2",
         "Экранирование опасных текстов",
         "PASS" if ok else "FAIL",
         measured=(
             f"внедрение override-тегов найдено: {problems or 'нет'}; "
+            f"рендер libass: ярких пикселей текста {bright}; "
             f"1000 реплик собрано за {build_ms:.0f} мс (строк {n_lines})"
         ),
-        threshold="нет внедрения тегов; нет падений; { } \\ из текста не становятся ASS-управлением",
+        threshold="нет внедрения тегов; нет падений; { } \\ из текста не становятся ASS-управлением; текст виден в рендере",
         unit="-",
-        command="main.build_ass по набору враждебных строк (karaoke вкл/выкл)",
-        notes="build_ass/karaoke_text подставляют текст песни/субтитров в ASS без экранирования "
-        "фигурных скобок и обратных черт: строка вида {\\pos(...)} создаст настоящий override-тег libass.",
+        command="main.build_ass по набору враждебных строк (karaoke вкл/выкл) + mpv --vo=image --sub-file",
+        notes="main._escape_ass_text заменяет { } \\ полноширинными глифами (｛｝＼) до сборки; "
+        "служебные \\fad/\\kf и ASS-разрывы строк не затронуты.",
         classification="DEFECT" if not ok else "",
     )
 
@@ -156,7 +195,9 @@ def s3(ctx: Ctx) -> dict:
     merged_words = " ".join(t for _s, _e, t in merged).split()
     preserved = len(set(merged_words) & set(words)) / len(words) * 100
     dupes = sum(1 for a, b in zip(merged, merged[1:], strict=False) if a[2] == b[2])
-    overlaps = sum(1 for a, b in zip(merged, merged[1:], strict=False) if a[1] > b[0] + 1e-9)
+    overlaps = sum(
+        1 for a, b in zip(merged, merged[1:], strict=False) if a[1] > b[0] + 1e-9
+    )
     # финальный ASS (путь субтитров ролика, без караоке): строки после \N
     ass = app.build_ass(merged, 1280, 720, karaoke=False)
     long_lines = 0
