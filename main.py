@@ -332,6 +332,8 @@ class Song:
             return "video"
         if self.source == "url":
             return "video"  # внешняя ссылка: обычно видео
+        if self.source == "rutube":
+            return "video"  # Rutube — видеоплатформа (поиск и волна)
         return "music"
 
     @property
@@ -372,6 +374,7 @@ def song_from_yt_item(item: dict) -> Optional[Song]:
         album=album,
         duration=item.get("duration", ""),
         thumbnail=thumb,
+        kind_hint="video" if item.get("resultType") == "video" else "",
     )
 
 
@@ -7763,6 +7766,21 @@ class MpvEngine(QObject):
                 log_video(f"mpv: {text.strip()}")
 
 
+def _is_physical_letter(event, letter: str) -> bool:
+    """Клавиша буквы по физическому положению, независимо от раскладки.
+
+    В русской раскладке Qt отдаёт для тех же клавиш кириллические коды
+    (T -> т, F -> а, K -> л, M -> ь, C -> с, A -> ф), а nativeVirtualKey
+    на Windows — виртуальный код клавиши (VK_T=0x54), одинаковый везде.
+    """
+    if event.key() == getattr(Qt.Key, f"Key_{letter.upper()}", None):
+        return True
+    try:
+        return event.nativeVirtualKey() == ord(letter.upper())
+    except Exception:
+        return False
+
+
 class LyricsScreen(QWidget):
     """Экран с обложкой/видео, текстом песни и пульсирующим под музыку фоном."""
 
@@ -9437,7 +9455,7 @@ class LyricsScreen(QWidget):
             self._exit_fullscreen()
             return
         if self._video_active and self._player is not None:
-            if key == Qt.Key.Key_A:
+            if _is_physical_letter(event, "A"):
                 self._toggle_autocrop()
                 return
             if key == Qt.Key.Key_Space:
@@ -9455,11 +9473,21 @@ class LyricsScreen(QWidget):
             if key == Qt.Key.Key_Down:
                 self.slider_vol.setValue(self.slider_vol.value() - 5)
                 return
-            if key in (Qt.Key.Key_F, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if _is_physical_letter(event, "F") or key in (
+                Qt.Key.Key_Return,
+                Qt.Key.Key_Enter,
+            ):
                 self._toggle_fullscreen()
                 return
-            if key == Qt.Key.Key_M:
+            if _is_physical_letter(event, "M"):
                 self._toggle_mute()
+                return
+            # K/C дублируют QShortcut: в русской раскладке шорткат не срабатывает
+            if _is_physical_letter(event, "K"):
+                self._toggle_video_play()
+                return
+            if _is_physical_letter(event, "C"):
+                self.btn_text.toggle()
                 return
         super().keyPressEvent(event)
 
@@ -11844,6 +11872,10 @@ class MusicWidget(QMainWindow):
         self._save_play_history()
         for _song_list in (self.list_results, self.list_similar):
             _song_list.set_playing(song.video_id)
+        # видимый фильтр и счётчики должны сразу увидеть новый тип трека
+        results_list = getattr(self, "list_results", None)
+        if isinstance(results_list, SongListWidget):
+            results_list._rebuild()
         log_video(f"kind hint {kind} for {song.video_id}")
 
     def _remember_played(self, song: Song) -> None:
@@ -12298,7 +12330,7 @@ class MusicWidget(QMainWindow):
             # T не отбираем только у текстовых полей: театр работает и с видео
             if (
                 not isinstance(focus, (QLineEdit, QTextEdit))
-                and event.key() == Qt.Key.Key_T
+                and _is_physical_letter(event, "T")
             ):
                 self._toggle_theater()
                 return True
@@ -12465,6 +12497,9 @@ class MusicWidget(QMainWindow):
         source = audio_url or video_url
         if source and self.player.play_stream(source, headers):
             self._current_file = source
+            if song.source == "url":
+                # внешняя ссылка без видео играла как музыка
+                self._mark_playing_kind("music")
             self.lbl_status.setText("Поток играет")
             return True
         self.lbl_status.setText("Не удалось включить поток")
@@ -13884,6 +13919,7 @@ class MusicWidget(QMainWindow):
             self._lyrics_screen.play_stream(
                 video_url, audio_url, headers, subtitle_path=captions
             )
+            self._mark_playing_kind("video")  # стрим-видео тоже помечаем типом
             if self._resume_position_ms:
                 self._lyrics_screen._pending_seek_ms = self._resume_position_ms
                 self._resume_position_ms = 0
@@ -14884,11 +14920,22 @@ class MusicWidget(QMainWindow):
 
     # ----- перетаскивание окна -----
     def _drag_allowed(self, obj) -> bool:
-        """Перетаскивание окна только за пустую шапку/фон, не за экран и списки."""
+        """Перетаскивание окна только за пустую шапку/фон, не за экран и списки.
+
+        В театральном режиме шапка главного окна скрыта, поэтому окном
+        там двигают за шапку/фон панели экрана (но не за кнопки/ползунки).
+        """
         widget = obj
+        theater_screen = (
+            self._lyrics_screen if getattr(self, "_theater", False) else None
+        )
         while isinstance(widget, QWidget):
             if widget is self.header_box:
                 return True  # окно можно двигать только за шапку
+            if theater_screen is not None and (
+                widget is theater_screen or theater_screen.isAncestorOf(widget)
+            ):
+                return not isinstance(widget, (QPushButton, QSlider, QComboBox))
             if widget is self:
                 return False
             widget = widget.parentWidget()

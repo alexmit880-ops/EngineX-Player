@@ -1584,6 +1584,105 @@ def test_video_enabled_by_default_and_migration():
     assert main._initial_video_enabled(off) is False
 
 
+def test_song_kind_by_source():
+    """Тип содержимого по источнику и префиксу id."""
+    assert Song("1", "t", source="rutube").kind == "video"
+    assert Song("2", "t", source="soundcloud").kind == "music"
+    assert Song("3", "t", source="radio").kind == "radio"
+    assert Song("tv:http://x", "t", source="radio").kind == "tv"
+    assert Song("localvideo:C:/v.mp4", "t", source="local").kind == "video"
+    assert Song("4", "t", source="local").kind == "music"
+    assert Song("5", "t", source="url").kind == "video"
+    assert Song("6", "t", source="youtube", kind_hint="video").kind == "video"
+
+
+def test_parse_rutube_results_are_video():
+    """Результаты поиска Rutube — видео, а не музыка."""
+    data = {
+        "results": [
+            {
+                "id": "abc",
+                "title": "Clip",
+                "duration": 100,
+                "author": {"name": "A"},
+                "thumbnail_url": "http://t",
+            }
+        ]
+    }
+    songs = main.parse_rutube_results(data)
+    assert len(songs) == 1 and songs[0].kind == "video"
+
+
+def test_song_from_yt_item_video_result_type():
+    """Элемент ytmusicapi с resultType=video помечается видео."""
+    item = {
+        "videoId": "v1",
+        "title": "Clip",
+        "resultType": "video",
+        "thumbnails": [],
+        "artists": [],
+    }
+    song = main.song_from_yt_item(item)
+    assert song is not None and song.kind == "video"
+    assert main.song_from_yt_item({**item, "resultType": "song"}).kind == "music"
+
+
+def test_song_list_kind_filter(qapp, qtbot):
+    """Фильтр списка результатов: каждый тип отдельно, пустой — все."""
+    widget = SongListWidget()
+    qtbot.addWidget(widget)
+    widget.add_song(Song("m1", "Музыка", source="youtube"))
+    widget.add_song(Song("v1", "Ролик", source="rutube"))
+    widget.add_song(Song("r1", "Станция", source="radio"))
+    widget.add_song(Song("tv:x", "Канал", source="radio"))
+
+    def visible():
+        out = []
+        for i in range(widget.count()):
+            row = widget.itemWidget(widget.item(i))
+            if isinstance(row, SongRow):
+                out.append(row.song.video_id)
+        return out
+
+    widget.set_kind_filter("music")
+    assert visible() == ["m1"]
+    widget.set_kind_filter("video")
+    assert visible() == ["v1"]
+    widget.set_kind_filter("radio")
+    assert visible() == ["r1"]
+    widget.set_kind_filter("tv")
+    assert visible() == ["tv:x"]
+    widget.set_kind_filter("")
+    assert visible() == ["m1", "v1", "r1", "tv:x"]
+
+
+def test_physical_letter_layout_independent():
+    """Буквенные горячие клавиши: физическая клавиша в любой раскладке."""
+
+    class FakeEvent:
+        def __init__(self, key_code, vk):
+            self._key = key_code
+            self._vk = vk
+
+        def key(self):
+            return self._key
+
+        def nativeVirtualKey(self):
+            return self._vk
+
+    from PyQt6.QtCore import Qt
+
+    # русская раскладка: key() не Key_T, но VK_T (0x54) на месте
+    ru_t = FakeEvent(0, ord("T"))
+    assert main._is_physical_letter(ru_t, "T")
+    assert not main._is_physical_letter(ru_t, "F")
+    # английская раскладка: Key_T как раньше
+    en_t = FakeEvent(Qt.Key.Key_T, ord("T"))
+    assert main._is_physical_letter(en_t, "T")
+    other = FakeEvent(0, ord("Z"))
+    assert not main._is_physical_letter(other, "T")
+
+
 def test_media_formats_filters_storyboards():
     """Медиаформаты без storyboard mhtml-заглушек и безпустых URL."""
     info = {
