@@ -82,6 +82,7 @@ from PyQt6.QtWidgets import (
     QScrollArea,
     QToolButton,
     QTextEdit,
+    QCheckBox,
 )
 
 try:
@@ -4355,6 +4356,132 @@ def probe_stream_url(url: str, headers=None, timeout=(3, 6)) -> bool:
                 response.close()
 
 
+def iptv_library_path() -> Path:
+    """Постоянная библиотека каналов (переживает перезапуски)."""
+    return _app_data_dir() / "iptv_library.json"
+
+
+def load_iptv_library() -> list[dict]:
+    try:
+        data = json.loads(iptv_library_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return [item for item in data if isinstance(item, dict) and item.get("url")]
+
+
+def save_iptv_library(channels: list[dict]) -> None:
+    try:
+        iptv_library_path().write_text(
+            json.dumps(channels, ensure_ascii=False), encoding="utf-8"
+        )
+    except OSError:
+        pass
+
+
+def merge_iptv_library(
+    existing: list[dict], incoming: list[dict], limit: int = 5000
+) -> tuple[list[dict], dict]:
+    """Слить каналы в библиотеку: дубли по URL объединяются, статусы сохраняются."""
+    merged: dict[str, dict] = {}
+    for item in existing or []:
+        url = str(item.get("url") or "").strip()
+        if url:
+            merged[url] = dict(item)
+    added = duplicates = 0
+    for item in incoming or []:
+        url = str(item.get("url") or "").strip()
+        if not url:
+            continue
+        base = merged.get(url)
+        if base is None:
+            merged[url] = {
+                "name": str(item.get("name") or "Канал"),
+                "group": str(item.get("group") or ""),
+                "logo": str(item.get("logo") or ""),
+                "tvg_id": str(item.get("tvg_id") or ""),
+                "url": url,
+                "headers": [str(h) for h in (item.get("headers") or [])],
+                "alive": item.get("alive"),
+                "fails": int(item.get("fails") or 0),
+                "checked_at": str(item.get("checked_at") or ""),
+                "last_played": str(item.get("last_played") or ""),
+            }
+            added += 1
+        else:
+            duplicates += 1
+            for key in ("name", "group", "logo", "tvg_id"):
+                if item.get(key):
+                    base[key] = str(item[key])
+            if item.get("headers"):
+                base["headers"] = [str(h) for h in item["headers"]]
+    channels = list(merged.values())[:limit]
+    return channels, {
+        "added": added,
+        "duplicates": duplicates,
+        "total": len(channels),
+    }
+
+
+def apply_iptv_check(
+    channels: list[dict],
+    results: dict[str, bool],
+    max_fails: int = 2,
+    stamp: str = "",
+) -> tuple[list[dict], int]:
+    """Статусы после проверки: мёртвый канал удаляется после max_fails подряд."""
+    kept: list[dict] = []
+    removed = 0
+    for item in channels or []:
+        channel = dict(item)
+        url = str(channel.get("url") or "")
+        if url in results:
+            ok = bool(results[url])
+            channel["alive"] = ok
+            channel["checked_at"] = stamp
+            channel["fails"] = 0 if ok else int(channel.get("fails") or 0) + 1
+            if not ok and channel["fails"] >= max_fails:
+                removed += 1
+                continue
+        kept.append(channel)
+    return kept, removed
+
+
+def iptv_check_stale(
+    channels: list[dict], max_age_hours: float = 12.0, now=None
+) -> bool:
+    """Пора ли перепроверить библиотеку: непроверенные или старше N часов."""
+    if not channels:
+        return False
+    import datetime
+
+    now = now or datetime.datetime.now()
+    for channel in channels:
+        if channel.get("alive") is None:
+            return True
+        stamp = str(channel.get("checked_at") or "")
+        try:
+            checked = datetime.datetime.fromisoformat(stamp)
+        except ValueError:
+            return True  # старый формат «ЧЧ:ММ» без даты - проверим заново
+        if (now - checked).total_seconds() > max_age_hours * 3600:
+            return True
+    return False
+
+
+def sort_iptv_channels(channels: list[dict]) -> list[dict]:
+    """Сначала по жанру (group), затем по имени; мёртвые - в конце группы."""
+
+    def key(item: dict):
+        group = str(item.get("group") or "").strip().casefold() or "яяя"
+        name = str(item.get("name") or "").casefold()
+        alive = item.get("alive")
+        return (group, 0 if alive is not False else 1, name)
+
+    return sorted(channels or [], key=key)
+
+
 def parse_m3u(text: str) -> list[dict]:
     """Разбирает IPTV-плейлист (M3U/M3U8 с #EXTINF) в список каналов."""
     import re
@@ -5058,6 +5185,7 @@ class IptvCheckWorker(QThread):
 
     def __init__(self, channels: list[dict]) -> None:
         super().__init__()
+        self._stop = False
         self._targets: list[tuple[str, list]] = []
         seen: set[str] = set()
         for channel in channels:
@@ -5067,6 +5195,10 @@ class IptvCheckWorker(QThread):
                 self._targets.append((url, list(channel.get("headers") or [])))
         self._targets = self._targets[:600]
 
+    def stop(self) -> None:
+        """Просит завершиться: диалог закрывается, ждать полной проверки не нужно."""
+        self._stop = True
+
     def run(self) -> None:
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -5074,12 +5206,15 @@ class IptvCheckWorker(QThread):
         total = len(self._targets)
         alive = 0
         done = 0
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        pool = ThreadPoolExecutor(max_workers=6)
+        try:
             futures = {
                 pool.submit(probe_stream_url, url, headers): url
                 for url, headers in self._targets
             }
             for future in as_completed(futures):
+                if self._stop:
+                    break
                 url = futures[future]
                 try:
                     ok = bool(future.result())
@@ -5089,6 +5224,9 @@ class IptvCheckWorker(QThread):
                 done += 1
                 alive += int(ok)
                 self.progress.emit(done, total, alive)
+        finally:
+            # не ждём зависшие пробы: они не трогают Qt-объекты
+            pool.shutdown(wait=False, cancel_futures=True)
         self.finished.emit(results)
 
 
@@ -9157,6 +9295,9 @@ class InfoDialog(QDialog):
             webbrowser.open(self._url)
 
 
+_IPTV_CHECKERS: set = set()  # бегущие проверки живут, пока не закончатся
+
+
 class IptvDialog(QDialog):
     """IPTV: M3U-плейлист из файла или ссылки, фильтр и запуск канала."""
 
@@ -9207,6 +9348,16 @@ class IptvDialog(QDialog):
         self.ed_search.setPlaceholderText("Фильтр по названию или группе…")
         self.ed_search.textChanged.connect(self._fill_list)
         lay.addWidget(self.ed_search)
+
+        filter_row = QHBoxLayout()
+        self.cmb_group = QComboBox()
+        self.cmb_group.addItem("Все жанры", "")
+        self.cmb_group.currentIndexChanged.connect(self._fill_list)
+        self.chk_dead = QCheckBox("Показывать без сигнала")
+        self.chk_dead.toggled.connect(self._fill_list)
+        filter_row.addWidget(self.cmb_group, 1)
+        filter_row.addWidget(self.chk_dead)
+        lay.addLayout(filter_row)
 
         self.list = QListWidget()
         self.list.itemDoubleClicked.connect(self._play_item)
@@ -9292,26 +9443,49 @@ class IptvDialog(QDialog):
         source = str(self.settings.value("iptv_source", "") or "")
         if source:
             self.ed_url.setText(source)
-        try:
-            raw = self._cache_path().read_text(encoding="utf-8")
-        except OSError:
-            return
-        try:
-            data = json.loads(raw)
-        except ValueError:
-            return
-        if isinstance(data, list):
-            self._channels = [c for c in data if isinstance(c, dict) and c.get("url")]
-            self._fill_list()
+        self._channels = load_iptv_library()
+        if not self._channels:
+            # переносим старый разовый кэш в постоянную библиотеку
+            try:
+                data = json.loads(self._cache_path().read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = []
+            if isinstance(data, list):
+                self._channels, _stats = merge_iptv_library(
+                    [], [c for c in data if isinstance(c, dict)]
+                )
+                if self._channels:
+                    save_iptv_library(self._channels)
+        self._refresh_group_filter()
+        self._fill_list()
+        if iptv_check_stale(self._channels):
+            # библиотека давно не проверялась - проверяем сама при открытии
+            QTimer.singleShot(0, self._check_channels)
+
+    def reject(self) -> None:
+        worker = getattr(self, "_check_worker", None)
+        if worker is not None and worker.isRunning():
+            worker.stop()
+            worker.wait(3000)
+        super().reject()
 
     def _save_cache(self, source: str) -> None:
         self.settings.setValue("iptv_source", source)
-        try:
-            self._cache_path().write_text(
-                json.dumps(self._channels, ensure_ascii=False), encoding="utf-8"
-            )
-        except OSError:
-            pass
+        save_iptv_library(self._channels)
+
+    def _refresh_group_filter(self) -> None:
+        current = self.cmb_group.currentData() or ""
+        groups = sorted(
+            {str(c.get("group") or "") for c in self._channels if c.get("group")},
+            key=str.casefold,
+        )
+        self.cmb_group.blockSignals(True)
+        self.cmb_group.clear()
+        self.cmb_group.addItem("Все жанры", "")
+        for group in groups:
+            self.cmb_group.addItem(group, group)
+        self.cmb_group.setCurrentIndex(max(0, self.cmb_group.findData(current)))
+        self.cmb_group.blockSignals(False)
 
     def _open_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -9341,44 +9515,71 @@ class IptvDialog(QDialog):
         if error or not channels:
             self.lbl_info.setText(f"Ошибка: {error or 'пусто'}")
             return
-        self._channels = channels
+        self._channels, stats = merge_iptv_library(self._channels, channels)
+        self._source = source
         self._save_cache(source)
+        self._refresh_group_filter()
         self._fill_list()
+        self.lbl_info.setText(
+            f"{self.lbl_info.text()} · +{stats['added']} новых, "
+            f"{stats['duplicates']} повторов"
+        )
 
     def _fill_list(self) -> None:
         query = self.ed_search.text().strip().lower()
-        self.list.clear()
-        shown = 0
-        for channel in self._channels:
+        group_filter = str(self.cmb_group.currentData() or "")
+        show_dead = self.chk_dead.isChecked()
+        grouped: dict[str, list[dict]] = {}
+        for channel in sort_iptv_channels(self._channels):
             name = str(channel.get("name") or "")
             group = str(channel.get("group") or "")
+            if group_filter and group != group_filter:
+                continue
+            if not show_dead and channel.get("alive") is False:
+                continue
             if query and query not in name.lower() and query not in group.lower():
                 continue
+            grouped.setdefault(
+                iptv_channel_key(name, str(channel.get("tvg_id") or "")), []
+            ).append(channel)
+        self.list.clear()
+        shown = 0
+        for items in grouped.values():
             if shown >= IPTV_SHOW_LIMIT:
                 break
+            primary = next((c for c in items if c.get("alive") is not False), items[0])
+            name = str(primary.get("name") or "")
+            group = str(primary.get("group") or "")
             text = name + (f"  ·  {group}" if group else "")
-            if "alive" in channel:
-                stamp = str(channel.get("checked_at") or "")
-                text += f"  ·  {'живой' if channel['alive'] else 'нет сигнала'}"
-                if stamp:
-                    text += f" {stamp}"
+            if len(items) > 1:
+                text += f"  ·  {len(items)} ист."
+            if primary.get("alive") is False:
+                text += "  ·  нет сигнала"
+            elif primary.get("alive") is True:
+                stamp = str(primary.get("checked_at") or "")
+                short = stamp[11:16] if len(stamp) >= 16 else stamp
+                if short:
+                    text += f"  ·  живой {short}"
             item = QListWidgetItem(text)
-            if channel.get("alive") is False:
+            if primary.get("alive") is False:
                 item.setForeground(QColor("#70707d"))
-            item.setData(Qt.ItemDataRole.UserRole, channel.get("url"))
+            item.setData(Qt.ItemDataRole.UserRole, primary.get("url"))
             item.setData(
-                Qt.ItemDataRole.UserRole + 1, list(channel.get("headers") or [])
+                Qt.ItemDataRole.UserRole + 1, list(primary.get("headers") or [])
             )
-            item.setData(Qt.ItemDataRole.UserRole + 2, str(channel.get("tvg_id") or ""))
+            item.setData(Qt.ItemDataRole.UserRole + 2, str(primary.get("tvg_id") or ""))
             self.list.addItem(item)
             shown += 1
         total = len(self._channels)
         if not total:
-            self.lbl_info.setText("Плейлист не загружен")
+            self.lbl_info.setText("Библиотека пуста: загрузите M3U")
             return
-        text = f"Каналов: {total}"
-        if query and shown < total:
-            text += f", показано {shown}"
+        alive = sum(1 for c in self._channels if c.get("alive") is True)
+        text = f"Библиотека: {total}"
+        if alive:
+            text += f" · живых {alive}"
+        if shown != total:
+            text += f" · показано {shown}"
         self.lbl_info.setText(text)
 
     def _play_item(self, item) -> None:
@@ -9387,6 +9588,14 @@ class IptvDialog(QDialog):
         url = str(item.data(Qt.ItemDataRole.UserRole) or "")
         if not url:
             return
+        import datetime
+
+        stamp = datetime.datetime.now().isoformat(timespec="seconds")
+        for channel in self._channels:
+            if str(channel.get("url") or "") == url:
+                channel["last_played"] = stamp
+                break
+        save_iptv_library(self._channels)
         headers = item.data(Qt.ItemDataRole.UserRole + 1) or []
         tvg_id = str(item.data(Qt.ItemDataRole.UserRole + 2) or "")
         self.channel_selected.emit(
@@ -9407,10 +9616,13 @@ class IptvDialog(QDialog):
         ):
             return
         self.btn_check.setEnabled(False)
-        self._check_worker = IptvCheckWorker(self._channels)
-        self._check_worker.progress.connect(self._on_check_progress)
-        self._check_worker.finished.connect(self._on_check_finished)
-        self._check_worker.start()
+        worker = IptvCheckWorker(self._channels)
+        self._check_worker = worker
+        _IPTV_CHECKERS.add(worker)
+        worker.finished.connect(lambda _r, w=worker: _IPTV_CHECKERS.discard(w))
+        worker.progress.connect(self._on_check_progress)
+        worker.finished.connect(self._on_check_finished)
+        worker.start()
 
     def _on_check_progress(self, done: int, total: int, alive: int) -> None:
         self.lbl_info.setText(f"Проверка каналов: {done}/{total} · живых {alive}…")
@@ -9418,20 +9630,16 @@ class IptvDialog(QDialog):
     def _on_check_finished(self, results: dict) -> None:
         import datetime
 
-        stamp = datetime.datetime.now().strftime("%H:%M")
-        alive_count = 0
-        for channel in self._channels:
-            url = str(channel.get("url") or "")
-            if url in results:
-                channel["alive"] = bool(results[url])
-                channel["checked_at"] = stamp
-                alive_count += int(bool(results[url]))
-        if self._source:
-            self._save_cache(self._source)
+        stamp = datetime.datetime.now().isoformat(timespec="minutes")
+        self._channels, removed = apply_iptv_check(self._channels, results, stamp=stamp)
+        self._save_cache(str(self.settings.value("iptv_source", "") or ""))
         self.btn_check.setEnabled(True)
+        self._refresh_group_filter()
         self._fill_list()
+        alive_count = sum(1 for c in self._channels if c.get("alive") is True)
         self.lbl_info.setText(
-            f"Проверка завершена: живых {alive_count} из {len(results)}"
+            f"Проверка: живых {alive_count} · удалено {removed} · "
+            f"всего {len(self._channels)}"
         )
 
 

@@ -1891,6 +1891,67 @@ def test_parse_m3u():
     assert main.parse_m3u("#EXTM3U\n# только комментарии\n") == []
 
 
+def test_merge_iptv_library_dedupes():
+    """Библиотека сливает повторы по URL и сохраняет статусы проверки."""
+    existing = [{"url": "u1", "name": "A", "group": "G", "alive": True, "fails": 0}]
+    incoming = [
+        {"url": "u1", "name": "A HD", "group": "G2", "headers": ["User-Agent: X"]},
+        {"url": "u2", "name": "B"},
+        {"url": "u2", "name": "B dup"},
+        {"url": ""},
+    ]
+    merged, stats = main.merge_iptv_library(existing, incoming)
+    by_url = {c["url"]: c for c in merged}
+    assert set(by_url) == {"u1", "u2"}
+    assert by_url["u1"]["name"] == "A HD" and by_url["u1"]["alive"] is True
+    assert by_url["u1"]["headers"] == ["User-Agent: X"]
+    assert stats["added"] == 1 and stats["duplicates"] == 2
+
+
+def test_apply_iptv_check_prunes_after_two_failures():
+    channels = [{"url": "u1"}, {"url": "u2"}, {"url": "u3"}]
+    kept, removed = main.apply_iptv_check(
+        channels, {"u1": False, "u2": True, "u3": False}, stamp="12:00"
+    )
+    by_url = {c["url"]: c for c in kept}
+    assert removed == 0
+    assert by_url["u1"]["fails"] == 1 and by_url["u1"]["alive"] is False
+    assert by_url["u2"]["alive"] is True and by_url["u2"]["fails"] == 0
+    assert by_url["u3"]["checked_at"] == "12:00"
+    kept, removed = main.apply_iptv_check(kept, {"u1": False, "u2": False})
+    assert removed == 1
+    assert {c["url"] for c in kept} == {"u2", "u3"}
+    kept2, _ = main.apply_iptv_check([{"url": "x", "fails": 1}], {"x": True})
+    assert kept2[0]["fails"] == 0
+
+
+def test_iptv_check_stale():
+    """Автопроверка: непроверенные, старые и старый формат даты - пора проверять."""
+    import datetime
+
+    now = datetime.datetime(2026, 12, 10, 12, 0)
+    assert main.iptv_check_stale([]) is False
+    assert main.iptv_check_stale([{"url": "u"}]) is True
+    fresh = [{"url": "u", "alive": True, "checked_at": "2026-12-10T11:00"}]
+    assert main.iptv_check_stale(fresh, now=now) is False
+    old = [{"url": "u", "alive": True, "checked_at": "2026-12-09T10:00"}]
+    assert main.iptv_check_stale(old, now=now) is True
+    legacy = [{"url": "u", "alive": True, "checked_at": "14:32"}]
+    assert main.iptv_check_stale(legacy, now=now) is True
+
+
+def test_sort_iptv_channels_by_genre():
+    items = [
+        {"name": "B", "group": "Rock"},
+        {"name": "A", "group": "Rock"},
+        {"name": "C", "group": ""},
+        {"name": "D", "group": "News", "alive": False},
+        {"name": "E", "group": "News"},
+    ]
+    order = [c["name"] for c in main.sort_iptv_channels(items)]
+    assert order == ["E", "D", "A", "B", "C"]
+
+
 def test_parse_m3u_http_headers():
     """EXTVLCOPT/EXTHTTP: User-Agent, Referer и произвольные заголовки."""
     text = (
