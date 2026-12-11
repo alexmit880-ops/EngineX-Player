@@ -1,0 +1,19 @@
+{
+  "results": [
+    {
+      "id": "P1",
+      "title": "Долгий прогон (длинный режим)",
+      "status": "PASS",
+      "level": "MEASURED",
+      "measured": "длительность 2.01ч, сэмплов 120, дрейф RSS по фазам: ['0.01%', '0.00%']",
+      "threshold": "RSS не растёт; дрейф ≤5% за последний час",
+      "unit": "%",
+      "command": "python -m bench p1 --hours 2",
+      "artifacts": [
+        "C:\\Users\\btc\\youtube_music_widget\\bench\\report\\p1-20261210-225339\\samples.jsonl"
+      ],
+      "notes": "Сэмплы по минутам: C:\\Users\\btc\\youtube_music_widget\\bench\\report\\p1-20261210-225339\\samples.jsonl. Видео/музыка попеременно по 10 мин, вывод null (громкость 0), система удерживалась от сна на время прогона.",
+      "classification": ""
+    }
+  ]
+}

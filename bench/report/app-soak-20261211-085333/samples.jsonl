@@ -1,0 +1,3 @@
+{"t": 0, "rss_mb": 101.9, "handles": 579, "threads": 26, "children_rss_mb": {}}
+{"t": 60, "rss_mb": 109.1, "handles": 613, "threads": 29, "children_rss_mb": {"15140": 65.3}}
+{"t": 120, "rss_mb": 106.6, "handles": 592, "threads": 22, "children_rss_mb": {"15140": 65.6}}

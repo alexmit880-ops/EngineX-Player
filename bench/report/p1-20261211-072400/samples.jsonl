@@ -1,0 +1,3 @@
+{"t": 0, "phase": "video", "rss_mb": 23.1, "handles": 591, "threads": 32}
+{"t": 61, "phase": "video", "rss_mb": 102.4, "handles": 648, "threads": 32}
+{"t": 121, "phase": "video", "rss_mb": 107.8, "handles": 650, "threads": 32}

@@ -53,11 +53,15 @@ def _proc_counts(pid: int) -> tuple[int | None, int | None]:
     try:
         proc = subprocess.run(
             [
-                "powershell.exe", "-NoProfile", "-Command",
+                "powershell.exe",
+                "-NoProfile",
+                "-Command",
                 f"$p = Get-Process -Id {pid} -ErrorAction Stop; "
                 "'{0} {1}' -f $p.HandleCount, $p.Threads.Count",
             ],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True,
+            text=True,
+            timeout=30,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         parts = (proc.stdout or "").split()
@@ -179,11 +183,22 @@ def p2(ctx: Ctx) -> dict:
     )
 
 
-def _cpu_sample(ctx: Ctx, src: str, hwdec: str = "no", seconds: int = 8) -> float | None:
+def _cpu_sample(
+    ctx: Ctx, src: str, hwdec: str = "no", seconds: int = 8
+) -> float | None:
     proc = subprocess.Popen(
-        [ctx.mpv, "--no-config", "--vo=null", "--ao=null", "--really-quiet",
-         "--loop=inf", f"--hwdec={hwdec}", ctx.d(src)],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        [
+            ctx.mpv,
+            "--no-config",
+            "--vo=null",
+            "--ao=null",
+            "--really-quiet",
+            "--loop=inf",
+            f"--hwdec={hwdec}",
+            ctx.d(src),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     try:
@@ -223,19 +238,38 @@ def _hwdec_current(ctx: Ctx, src: str) -> str:
         encoding="utf-8",
     )
     ctx.run(
-        [ctx.mpv, "--no-config", "--vo=null", "--hwdec=auto-safe",
-         f"--script={script}", ctx.d(src)],
+        [
+            ctx.mpv,
+            "--no-config",
+            "--vo=null",
+            "--hwdec=auto-safe",
+            f"--script={script}",
+            ctx.d(src),
+        ],
         timeout=120,
     )
-    return dump.read_text(encoding="utf-8", errors="replace").strip() if dump.exists() else ""
+    return (
+        dump.read_text(encoding="utf-8", errors="replace").strip()
+        if dump.exists()
+        else ""
+    )
 
 
 def _gpu_total_percent(seconds: int = 6) -> float | None:
     """Средняя суммарная утилизация GPU-движков системы через typeperf (включая рабочий стол)."""
     try:
         proc = subprocess.run(
-            ["typeperf", r"\GPU Engine(*)\Utilization Percentage", "-si", "1", "-sc", str(seconds)],
-            capture_output=True, text=True, timeout=seconds + 30,
+            [
+                "typeperf",
+                r"\GPU Engine(*)\Utilization Percentage",
+                "-si",
+                "1",
+                "-sc",
+                str(seconds),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=seconds + 30,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except Exception:
@@ -260,25 +294,47 @@ def p3(ctx: Ctx) -> dict:
     details = []
     cpu_h264 = _cpu_sample(ctx, "h264_1080.mp4", hwdec="no")
     details.append(
-        f"1080p H.264 софт-декод: CPU {cpu_h264:.0f}% ядра" if cpu_h264 is not None
+        f"1080p H.264 софт-декод: CPU {cpu_h264:.0f}% ядра"
+        if cpu_h264 is not None
         else "1080p H.264: CPU не измерен"
     )
     # 4K VP9: материал + hwdec + CPU софт-декода
     vp9 = ctx.data / "vp9_4k.webm"
     if not vp9.exists():
         proc_enc = ctx.run(
-            [ctx.ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i",
-             "testsrc2=s=3840x2160:r=30:d=3",
-             "-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "35",
-             "-deadline", "realtime", "-cpu-used", "8", "-pix_fmt", "yuv420p",
-             str(vp9)],
+            [
+                ctx.ffmpeg,
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=3840x2160:r=30:d=3",
+                "-c:v",
+                "libvpx-vp9",
+                "-b:v",
+                "0",
+                "-crf",
+                "35",
+                "-deadline",
+                "realtime",
+                "-cpu-used",
+                "8",
+                "-pix_fmt",
+                "yuv420p",
+                str(vp9),
+            ],
             timeout=900,
         )
         if proc_enc.returncode != 0:
             details.append(f"4K VP9 не сгенерирован: {(proc_enc.stderr or '')[-200:]}")
             return rec(
-                "P3", "Загрузка CPU/GPU", "INCONCLUSIVE",
-                measured="; ".join(details), threshold="отчёт; предупреждение при потерях на 4K VP9",
+                "P3",
+                "Загрузка CPU/GPU",
+                "INCONCLUSIVE",
+                measured="; ".join(details),
+                threshold="отчёт; предупреждение при потерях на 4K VP9",
                 unit="%",
                 command="mpv --vo=null loop; GetProcessTimes; typeperf GPU Engine",
                 notes="Генерация 4K VP9 не удалась в этом окружении.",
@@ -288,14 +344,24 @@ def p3(ctx: Ctx) -> dict:
     details.append(f"4K VP9 hwdec-current={hwdec_vp9!r}")
     cpu_vp9 = _cpu_sample(ctx, "vp9_4k.webm", hwdec="no")
     details.append(
-        f"4K VP9 софт-декод: CPU {cpu_vp9:.0f}% ядра" if cpu_vp9 is not None
+        f"4K VP9 софт-декод: CPU {cpu_vp9:.0f}% ядра"
+        if cpu_vp9 is not None
         else "4K VP9: CPU не измерен"
     )
     # GPU: аппаратный декод VP9 в цикле + typeperf параллельно
     proc = subprocess.Popen(
-        [ctx.mpv, "--no-config", "--vo=null", "--ao=null", "--really-quiet",
-         "--loop=inf", "--hwdec=auto-safe", str(vp9)],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        [
+            ctx.mpv,
+            "--no-config",
+            "--vo=null",
+            "--ao=null",
+            "--really-quiet",
+            "--loop=inf",
+            "--hwdec=auto-safe",
+            str(vp9),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     try:
@@ -308,17 +374,20 @@ def p3(ctx: Ctx) -> dict:
         except subprocess.TimeoutExpired:
             proc.kill()
     details.append(
-        f"GPU суммарно по системе во время hwdec 4K VP9: {gpu_pct:.0f}%" if gpu_pct is not None
+        f"GPU суммарно по системе во время hwdec 4K VP9: {gpu_pct:.0f}%"
+        if gpu_pct is not None
         else "GPU typeperf недоступен"
     )
     return rec(
-        "P3", "Загрузка CPU/GPU", "INCONCLUSIVE",
+        "P3",
+        "Загрузка CPU/GPU",
+        "INCONCLUSIVE",
         measured="; ".join(details),
         threshold="отчёт; предупреждение при потерях на 4K VP9",
         unit="%",
         command="mpv --vo=null loop (h264_1080, vp9_4k); GetProcessTimes; typeperf \GPU Engine(*)",
         notes="GPU-оценка системная (все движки + рабочий стол), не только mpv; окна нет, "
-              "потери кадров на реальном выводе не измерялись - до --hw статус INCONCLUSIVE.",
+        "потери кадров на реальном выводе не измерялись - до --hw статус INCONCLUSIVE.",
         classification="UNKNOWN",
     )
 
@@ -409,17 +478,24 @@ def p1_long(ctx: Ctx, hours: float = 2.0) -> dict:
         if first and last:
             drifts.append(abs(last - first) / first * 100)
     drift = max(drifts) if drifts else None
-    h_vals = [h for _t, _ph, _r, h, _tc in samples if h]
-    t_vals = [tc for _t, _ph, _r, _h, tc in samples if tc]
-    h_first = sum(h_vals[:10]) / len(h_vals[:10]) if h_vals else None
-    h_last = sum(h_vals[-10:]) / len(h_vals[-10:]) if h_vals else None
-    t_first = sum(t_vals[:10]) / len(t_vals[:10]) if t_vals else None
-    t_last = sum(t_vals[-10:]) / len(t_vals[-10:]) if t_vals else None
-    h_drift = (
-        abs(h_last - h_first) / h_first * 100
-        if h_first and h_last
-        else None
-    )
+
+    def _phase_drift(idx: int, phase: str) -> float | None:
+        lo = max(0.0, hours * 3600 - 3600)
+        first = [s[idx] for s in samples if s[1] == phase and s[0] < 3600 and s[idx]]
+        last = [s[idx] for s in samples if s[1] == phase and s[0] >= lo and s[idx]]
+        if not first or not last:
+            return None
+        fv = sum(first) / len(first)
+        lv = sum(last) / len(last)
+        return abs(lv - fv) / fv * 100 if fv else None
+
+    h_drifts = [
+        d for d in (_phase_drift(3, ph) for ph in ("video", "audio")) if d is not None
+    ]
+    t_drifts = [
+        d for d in (_phase_drift(4, ph) for ph in ("video", "audio")) if d is not None
+    ]
+    h_drift = max(h_drifts) if h_drifts else None
     elapsed_h = (time.time() - start) / 3600
     completed = elapsed_h >= hours - 0.05
     ok = (
@@ -429,12 +505,13 @@ def p1_long(ctx: Ctx, hours: float = 2.0) -> dict:
         and (h_drift is None or h_drift <= 10.0)
     )
     record = rec(
-        "P1", "Долгий прогон (длинный режим)",
+        "P1",
+        "Долгий прогон (длинный режим)",
         "PASS" if ok else ("FAIL" if completed else "INCONCLUSIVE"),
         measured=f"длительность {elapsed_h:.2f}ч, сэмплов {len(samples)}, "
         f"дрейф RSS по фазам: {['%.2f%%' % d for d in drifts]}; "
-        f"дескрипторы {h_first} -> {h_last} (дрейф {h_drift}), "
-        f"потоки {t_first} -> {t_last}",
+        f"дрейф дескрипторов по фазам: {['%.2f%%' % d for d in h_drifts]}; "
+        f"потоки по фазам: {['%.2f%%' % d for d in t_drifts]}",
         threshold="RSS дрейф ≤5% (первый/последний час); дескрипторы дрейф ≤10%",
         unit="%",
         command=f"python -m bench p1 --hours {hours:g}",
@@ -446,7 +523,8 @@ def p1_long(ctx: Ctx, hours: float = 2.0) -> dict:
         artifacts=[str(samples_path)],
     )
     (outdir / "results.json").write_text(
-        _json.dumps({"results": [record]}, ensure_ascii=False, indent=2), encoding="utf-8"
+        _json.dumps({"results": [record]}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
     )
     return record
 
@@ -499,11 +577,15 @@ def app_soak(ctx: Ctx, minutes: float = 60.0) -> dict:
         try:
             proc = subprocess.run(
                 [
-                    "powershell.exe", "-NoProfile", "-Command",
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-Command",
                     f"(Get-CimInstance Win32_Process -Filter "
-                    f"\"ParentProcessId={os.getpid()}\").ProcessId",
+                    f'"ParentProcessId={os.getpid()}").ProcessId',
                 ],
-                capture_output=True, text=True, timeout=30,
+                capture_output=True,
+                text=True,
+                timeout=30,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             for tok in (proc.stdout or "").split():
