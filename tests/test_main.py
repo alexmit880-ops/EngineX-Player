@@ -1217,6 +1217,56 @@ def test_strip_is_black_thresholds():
     assert not main._strip_is_black(40.0, 45.0)  # тёмный, но не чёрный контент
 
 
+def test_parse_yt_comments():
+    """Комментарии: сортировка по лайкам, пропуск пустых, обрезка текста."""
+    info = {
+        "comments": [
+            {
+                "author": "A",
+                "text": "  hello   world ",
+                "like_count": 3,
+                "time_text": "2 дня назад",
+            },
+            {"author": "B", "text": "", "like_count": 999},
+            {"author": "C", "text": "top comment", "like_count": 42},
+            "мусор",
+            {"author": "D", "text": "no likes"},
+        ]
+    }
+    out = main.parse_yt_comments(info, limit=2)
+    assert [c["author"] for c in out] == ["C", "A"]
+    assert out[1]["text"] == "hello world"
+    assert out[1]["time_text"] == "2 дня назад"
+    assert main.parse_yt_comments({}) == []
+
+
+def test_parse_invidious_comments():
+    """Invidious-комментарии: реальные поля content/likeCount/publishedText."""
+    data = {
+        "comments": [
+            {
+                "author": "X",
+                "content": "  привет   из invidious ",
+                "likeCount": 7,
+                "publishedText": "3 days ago",
+            },
+            {"author": "Y", "content": "", "likeCount": 100},
+            {
+                "author": "Z",
+                "commentText": "топ",
+                "likeCount": 50,
+                "createdText": "1 hour ago",
+            },
+        ]
+    }
+    out = main.parse_invidious_comments(data)
+    assert [c["author"] for c in out] == ["Z", "X"]
+    assert out[1]["text"] == "привет из invidious"
+    assert out[1]["time_text"] == "3 days ago"
+    assert out[0]["time_text"] == "1 hour ago"
+    assert main.parse_invidious_comments(None) == []
+
+
 def test_rutube_categories_fixture():
     """Живой образец ответа API Rutube: парсер обязан находить категории."""
     import json

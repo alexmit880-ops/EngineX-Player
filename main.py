@@ -873,6 +873,11 @@ def draw_icon(
         font.setBold(True)
         p.setFont(font)
         p.drawText(QRectF(0, 0.25 * u, u, 0.5 * u), Qt.AlignmentFlag.AlignCenter, "CC")
+    elif kind == "comment":
+        p.drawRoundedRect(QRectF(0.14 * u, 0.16 * u, 0.72 * u, 0.52 * u), 4, 4)
+        poly([(0.3, 0.68), (0.3, 0.88), (0.52, 0.68)], fill=False)
+        p.drawLine(pt(0.26, 0.34), pt(0.74, 0.34))
+        p.drawLine(pt(0.26, 0.5), pt(0.62, 0.5))
     elif kind == "gear":
         import math
 
@@ -5325,6 +5330,89 @@ def _download_via_invidious(
                 tmp.unlink(missing_ok=True)
 
 
+def parse_yt_comments(info: dict, limit: int = 60) -> list[dict]:
+    """Комментарии из yt-dlp info (getcomments): по лайкам, без пустых."""
+    out: list[dict] = []
+    for entry in (info or {}).get("comments") or []:
+        if not isinstance(entry, dict):
+            continue
+        text = " ".join(str(entry.get("text") or "").split())
+        if not text:
+            continue
+        try:
+            likes = int(entry.get("like_count") or 0)
+        except (TypeError, ValueError):
+            likes = 0
+        out.append(
+            {
+                "author": str(entry.get("author") or "?").strip() or "?",
+                "text": text,
+                "likes": likes,
+                "time_text": str(
+                    entry.get("time_text") or entry.get("_time_text") or ""
+                ).strip(),
+            }
+        )
+    out.sort(key=lambda c: -c["likes"])
+    return out[:limit]
+
+
+def parse_invidious_comments(data: dict, limit: int = 60) -> list[dict]:
+    """Комментарии из Invidious API (fallback, когда yt-dlp упирается в антибот)."""
+    out: list[dict] = []
+    for entry in (data or {}).get("comments") or []:
+        if not isinstance(entry, dict):
+            continue
+        text = " ".join(
+            str(entry.get("content") or entry.get("commentText") or "").split()
+        )
+        if not text:
+            continue
+        try:
+            likes = int(entry.get("likeCount") or 0)
+        except (TypeError, ValueError):
+            likes = 0
+        out.append(
+            {
+                "author": str(entry.get("author") or "?").strip() or "?",
+                "text": text,
+                "likes": likes,
+                "time_text": str(
+                    entry.get("publishedText")
+                    or entry.get("commentedTime")
+                    or entry.get("createdText")
+                    or ""
+                ).strip(),
+            }
+        )
+    out.sort(key=lambda c: -c["likes"])
+    return out[:limit]
+
+
+def youtube_comments(video_id: str, limit: int = 60) -> list[dict]:
+    """Топ-комментарии ролика: yt-dlp getcomments, при антиботе — Invidious."""
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "skip_download": True,
+        "getcomments": True,
+        "socket_timeout": 15,
+    }
+    try:
+        info, _variant = _extract_with_variants(
+            f"https://music.youtube.com/watch?v={video_id}", opts
+        )
+        return parse_yt_comments(info, limit)
+    except Exception as exc:
+        _host, data = _invidious_get(f"comments/{video_id}", {})
+        fallback = parse_invidious_comments(data, limit)
+        if fallback:
+            log_video(f"comments via invidious for {video_id}: {len(fallback)}")
+            return fallback
+        raise RuntimeError(str(exc)) from exc
+
+
 def resolve_stream_urls(
     video_id: str, max_height: int = 0
 ) -> tuple[str, str, list[str], str]:
@@ -6765,6 +6853,23 @@ class StreamResolveWorker(QThread):
             )
         except Exception as exc:
             self.finished.emit((self.video_id, None, None, [], str(exc), ""))
+
+
+class CommentsWorker(QThread):
+    """Комментарии YouTube через yt-dlp (getcomments) в фоне."""
+
+    finished = pyqtSignal(object)  # (video_id, comments, error)
+
+    def __init__(self, video_id: str) -> None:
+        super().__init__()
+        self.video_id = video_id
+
+    def run(self) -> None:
+        try:
+            comments = youtube_comments(self.video_id)
+            self.finished.emit((self.video_id, comments, None))
+        except Exception as exc:
+            self.finished.emit((self.video_id, [], str(exc)))
 
 
 class VideoDownloadWorker(QThread):
@@ -8636,6 +8741,7 @@ class LyricsScreen(QWidget):
     stream_retry = pyqtSignal(int)  # позиция, с которой продолжить
     quality_changed = pyqtSignal(str)
     text_toggled = pyqtSignal(bool)
+    comments_requested = pyqtSignal(str)
     autoplay_changed = pyqtSignal(bool)
 
     def __init__(self, position_provider, parent=None) -> None:
@@ -8656,6 +8762,8 @@ class LyricsScreen(QWidget):
         self._stream_source = False
         self._stream_live = False
         self._stream_subtitle_path = ""
+        self._comments_video_id = ""
+        self._comments_loaded_for = ""
         self._stream_retries = 0
         self._last_crop = None
         self._crop_active = False
@@ -8885,6 +8993,12 @@ class LyricsScreen(QWidget):
         self.btn_settings.setFixedSize(28, 24)
         self.btn_settings.setToolTip("Настройки видео: качество, скорость, субтитры")
         self.btn_settings.clicked.connect(self._show_video_menu)
+        self.btn_comments = QPushButton("")
+        self.btn_comments.setCheckable(True)
+        self.btn_comments.setFixedSize(28, 24)
+        self.btn_comments.setToolTip("Комментарии YouTube")
+        self.btn_comments.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_comments.toggled.connect(self._toggle_comments)
         for b in (
             self.btn_vplay,
             self.btn_vstop,
@@ -8892,6 +9006,7 @@ class LyricsScreen(QWidget):
             self.btn_full,
             self.btn_autoplay,
             self.btn_settings,
+            self.btn_comments,
         ):
             b.setStyleSheet(
                 """
@@ -8907,6 +9022,7 @@ class LyricsScreen(QWidget):
             (self.btn_full, "expand"),
             (self.btn_autoplay, "repeat"),
             (self.btn_settings, "sliders"),
+            (self.btn_comments, "comment"),
         ):
             _button.setText("")
             set_button_icon(_button, _kind, 15)
@@ -8920,6 +9036,7 @@ class LyricsScreen(QWidget):
         vc.addWidget(self.btn_video)
         vc.addWidget(self.btn_autoplay)
         vc.addWidget(self.btn_text)
+        vc.addWidget(self.btn_comments)
         vc.addWidget(self.btn_settings)
         vc.addWidget(self.btn_full)
         outer = QVBoxLayout(self.video_controls)
@@ -8934,6 +9051,28 @@ class LyricsScreen(QWidget):
         outer.addLayout(vc)
         self.video_controls.hide()
         self.video_controls.setParent(self)
+        self.panel_comments = QWidget(self)
+        self.panel_comments.setObjectName("commentsPanel")
+        self.panel_comments.setStyleSheet(
+            """
+            #commentsPanel { background: rgba(18,18,20,0.92); border-radius: 12px; }
+            QLabel { color:#fff; font-size:12px; font-weight:700; }
+            QListWidget { background:transparent; border:none; color:#ddd;
+                          font-size:12px; }
+            QListWidget::item { padding:6px 8px; }
+            """
+        )
+        _cpl = QVBoxLayout(self.panel_comments)
+        _cpl.setContentsMargins(10, 8, 10, 8)
+        _cpl.setSpacing(4)
+        self.lbl_comments_head = QLabel("Комментарии")
+        _cpl.addWidget(self.lbl_comments_head)
+        self.list_comments = QListWidget()
+        self.list_comments.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.list_comments.setWordWrap(True)
+        _cpl.addWidget(self.list_comments, 1)
+        self.panel_comments.hide()
+        self.panel_comments.setParent(self)
         self._esc_fullscreen = QShortcut(QKeySequence("Escape"), self)
         self._esc_fullscreen.setContext(Qt.ShortcutContext.ApplicationShortcut)
         self._esc_fullscreen.activated.connect(self._exit_fullscreen)
@@ -9614,8 +9753,61 @@ class LyricsScreen(QWidget):
             self.lbl_video_status.setText("")
             self.lbl_video_status.hide()
 
+    def set_comments_video_id(self, video_id: str) -> None:
+        if video_id == self._comments_video_id:
+            return
+        self._comments_video_id = video_id
+        self._comments_loaded_for = ""
+        self.list_comments.clear()
+        self.lbl_comments_head.setText("Комментарии")
+        self.btn_comments.setEnabled(bool(video_id))
+        if not video_id and self.panel_comments.isVisible():
+            self.panel_comments.hide()
+            self.btn_comments.blockSignals(True)
+            self.btn_comments.setChecked(False)
+            self.btn_comments.blockSignals(False)
+
+    def set_comments_loading(self) -> None:
+        self.list_comments.clear()
+        self.list_comments.addItem("Загружаю комментарии…")
+
+    def set_comments(self, comments: list) -> None:
+        self._comments_loaded_for = self._comments_video_id
+        self.list_comments.clear()
+        if not comments:
+            self.list_comments.addItem("Комментариев нет или они отключены")
+            return
+        self.lbl_comments_head.setText(f"Комментарии · {len(comments)}")
+        for entry in comments:
+            head = str(entry.get("author") or "?")
+            if entry.get("time_text"):
+                head += f" · {entry['time_text']}"
+            likes = int(entry.get("likes") or 0)
+            if likes:
+                head += f" · ♥ {likes}"
+            self.list_comments.addItem(
+                QListWidgetItem(f"{head}\n{entry.get('text', '')}")
+            )
+
+    def set_comments_error(self, message: str) -> None:
+        self.list_comments.clear()
+        self.list_comments.addItem(f"Комментарии недоступны: {message[:120]}")
+
+    def _toggle_comments(self, checked: bool) -> None:
+        self.panel_comments.setVisible(checked)
+        if checked:
+            self._layout_video_overlays()
+            self.panel_comments.raise_()
+            vid = self._comments_video_id
+            if vid and self._comments_loaded_for != vid:
+                self.comments_requested.emit(vid)
+
     def stop_video(self) -> None:
         self._video_stopping = True  # поздний file-loaded не должен «оживить» видео
+        self.panel_comments.hide()
+        self.btn_comments.blockSignals(True)
+        self.btn_comments.setChecked(False)
+        self.btn_comments.blockSignals(False)
         self._stall_timer.stop()
         self._buffering = False
         if self._mpv is not None:
@@ -10014,6 +10206,15 @@ class LyricsScreen(QWidget):
         if fullscreen:
             self.video.lower()
         if not self.video.isVisible():
+            if self.panel_comments.isVisible():
+                panel_w = max(220, min(320, self.width() - 16))
+                self.panel_comments.setGeometry(
+                    self.width() - panel_w - 8,
+                    8,
+                    panel_w,
+                    max(120, self.height() - 16),
+                )
+                self.panel_comments.raise_()
             return
         top_left = self.video.mapTo(self, QPoint(0, 0))
         video = QRect(top_left, self.video.size())
@@ -10057,6 +10258,16 @@ class LyricsScreen(QWidget):
                 height,
             )
             self.lbl_subtitle.raise_()
+        if self.panel_comments.isVisible():
+            panel_w = max(220, min(320, int(video.width() * 0.38)))
+            panel_h = max(120, video.height() - controls_h - 2 * margin - 8)
+            self.panel_comments.setGeometry(
+                video.x() + video.width() - panel_w - margin,
+                video.y() + margin,
+                panel_w,
+                panel_h,
+            )
+            self.panel_comments.raise_()
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
@@ -11337,6 +11548,8 @@ class MusicWidget(QMainWindow):
         self._stream_worker: Optional[StreamResolveWorker] = None
         self._stream_url_cache: dict[tuple[str, int], tuple] = {}
         self._prefetch_worker: Optional[StreamResolveWorker] = None
+        self._comments_cache: dict[str, list] = {}
+        self._comments_worker: Optional[CommentsWorker] = None
         self._url_worker: Optional[UrlResolveWorker] = None
         self._rutube_video_worker: Optional[UrlResolveWorker] = None
         self._archive_search_worker: Optional[ArchiveSearchWorker] = None
@@ -11633,6 +11846,7 @@ class MusicWidget(QMainWindow):
         self._lyrics_screen.video_failed.connect(self._on_video_failed)
         self._lyrics_screen.video_stopped.connect(self._on_video_stopped)
         self._lyrics_screen.local_video_requested.connect(self._prepare_local_video)
+        self._lyrics_screen.comments_requested.connect(self._on_comments_requested)
         self._lyrics_screen.stream_retry.connect(self._on_video_stream_retry)
         self._lyrics_screen.quality_changed.connect(self._on_quality_changed)
         self._lyrics_screen.text_toggled.connect(self._on_text_toggled)
@@ -12794,6 +13008,15 @@ class MusicWidget(QMainWindow):
         # invalidate today's replay mix cache so it rebuilds with new stats
         self._replay_mix = []
         self._replay_mix_date = ""
+        if self._lyrics_screen is not None:
+            plain_id = (
+                song.video_id
+                if song.source == "youtube"
+                and song.video_id
+                and ":" not in song.video_id
+                else ""
+            )
+            self._lyrics_screen.set_comments_video_id(plain_id)
 
     def _show_liked(self) -> None:
         if self._view != "search":
@@ -14920,6 +15143,36 @@ class MusicWidget(QMainWindow):
         worker = self._prefetch_worker
         max_height = worker.max_height if worker is not None else 0
         self._stream_url_cache[(video_id, max_height)] = result
+
+    def _on_comments_requested(self, video_id: str) -> None:
+        if not video_id:
+            return
+        screen = self._lyrics_screen
+        if screen is None:
+            return
+        cached = self._comments_cache.get(video_id)
+        if cached is not None:
+            screen.set_comments(cached)
+            return
+        screen.set_comments_loading()
+        if self._comments_worker is not None and self._comments_worker.isRunning():
+            return
+        self._comments_worker = CommentsWorker(video_id)
+        self._comments_worker.finished.connect(self._on_comments_resolved)
+        self._track_worker(self._comments_worker)
+        self._comments_worker.start()
+
+    def _on_comments_resolved(self, result) -> None:
+        video_id, comments, error = result
+        screen = self._lyrics_screen
+        if error:
+            log_video(f"comments failed {video_id}: {str(error)[:140]}")
+            if screen is not None and screen._comments_video_id == video_id:
+                screen.set_comments_error(str(error))
+            return
+        self._comments_cache[video_id] = comments
+        if screen is not None and screen._comments_video_id == video_id:
+            screen.set_comments(comments)
 
     def _on_stream_resolved(self, result) -> None:
         video_id, video_url, audio_url, headers, error, captions = result
