@@ -4933,9 +4933,7 @@ def _extract_with_variants(url: str, base_opts: dict):
         if _media_formats(info):
             _YT_GOOD_VARIANT = label
             _YT_DEAD_VARIANTS.discard(label)
-            QSettings("SubQ", "YouTubeMusicWidget").setValue(
-                "yt_good_variant", label
-            )
+            QSettings("SubQ", "YouTubeMusicWidget").setValue("yt_good_variant", label)
             if label != "none":
                 log_video(f"yt-dlp works with cookies: {label}")
             return info, label
@@ -5121,9 +5119,7 @@ def _invidious_data(video_id: str):
                     if isinstance(fmt, dict) and fmt.get("url"):
                         fmt["url"] = _localize_invidious_url(str(fmt["url"]), host)
             _INVIDIOUS_GOOD = host
-            QSettings("SubQ", "YouTubeMusicWidget").setValue(
-                "invidious_good", host
-            )
+            QSettings("SubQ", "YouTubeMusicWidget").setValue("invidious_good", host)
             return host, data
     return None, None
 
@@ -7373,9 +7369,24 @@ class SongListWidget(NoChainList):
     def songs(self) -> list[Song]:
         return list(self._songs)
 
+    def _delete_rows(self) -> None:
+        """Удаляет виджеты строк перед очисткой: QListWidget.clear() виджеты из
+        setItemWidget не удаляет — каждый rebuild (фильтр/сортировка) иначе
+        оставляет сирот-детей во вьюпорте (bench: +320 объектов и +2.3 МБ
+        за цикл переключения фильтра)."""
+        from PyQt6 import sip
+
+        for index in range(self.count()):
+            widget = self.itemWidget(self.item(index))
+            if widget is not None:
+                widget.hide()
+                widget.setParent(None)
+                sip.delete(widget)
+
     def clear(self) -> None:  # type: ignore[override]
         self._songs = []
         self._placeholder = None
+        self._delete_rows()
         super().clear()
         self.content_changed.emit()
 
@@ -7425,6 +7436,7 @@ class SongListWidget(NoChainList):
     def _rebuild(self) -> None:
         """Пересобирает видимые строки из полного набора (фильтр + сортировка)."""
         self._placeholder = None
+        self._delete_rows()
         super().clear()
         songs = list(self._songs)
         if self._sort_key == "title":
@@ -14025,6 +14037,12 @@ class MusicWidget(QMainWindow):
             row = self.list_similar.itemWidget(item)
             self.list_similar.takeItem(0)
             song = getattr(row, "song", None)
+            if row is not None:
+                from PyQt6 import sip
+
+                row.hide()
+                row.setParent(None)
+                sip.delete(row)
             if not isinstance(song, Song):
                 continue
             # не перезапускаем текущий трек

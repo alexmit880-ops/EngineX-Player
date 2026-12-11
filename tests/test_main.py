@@ -528,6 +528,31 @@ def test_song_row_creation(qapp):
     assert "Исполнитель" in row.sub.text()
 
 
+def test_list_rebuild_deletes_row_widgets(qapp):
+    """Rebuild по фильтру удаляет старые виджеты строк, а не копит сирот."""
+    import gc as _gc
+
+    from PyQt6.QtCore import QCoreApplication, QEvent
+
+    def flush_deferred() -> None:
+        for _i in range(5):
+            qapp.processEvents()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+    lst = SongListWidget()
+    for i in range(6):
+        lst.add_song(Song(video_id=f"v{i}", title=f"T{i}"))
+    lst.show()
+    rows0 = len(lst.findChildren(SongRow))
+    for _ in range(4):
+        lst.set_kind_filter("music")
+        lst.set_kind_filter("")
+        flush_deferred()
+    _gc.collect()
+    flush_deferred()
+    assert len(lst.findChildren(SongRow)) == rows0 == lst.count()
+
+
 def test_song_row_clicked_emits(qapp, qtbot):
     """При нажатии на SongRow испускается сигнал clicked с песней."""
     song = Song(video_id="vid", title="Название")
