@@ -1,0 +1,19 @@
+{
+  "results": [
+    {
+      "id": "P1-APP",
+      "title": "Приложение целиком (GUI-навигация, offscreen)",
+      "status": "FAIL",
+      "level": "MEASURED",
+      "measured": "длительность 45.0 мин, сэмплов 45, шагов 225, ошибок 0; дрейф RSS 60.76304469796151, handles 0.670465973851827",
+      "threshold": "RSS дрейф ≤10%, handles ≤15%, без ошибок навигации",
+      "unit": "%",
+      "command": "python -m bench soak --minutes 45 (offscreen MusicWidget)",
+      "artifacts": [
+        "C:\\Users\\btc\\youtube_music_widget\\bench\\report\\app-soak-20261211-092942\\samples.jsonl"
+      ],
+      "notes": "Сэмплы: C:\\Users\\btc\\youtube_music_widget\\bench\\report\\app-soak-20261211-092942\\samples.jsonl. Цикл 12с: аудио, пауза, видео, компакт, театр, стоп, IPTV, фильтры; дети mpv — в samples.jsonl. Ошибки: нет",
+      "classification": "DEFECT"
+    }
+  ]
+}
