@@ -185,7 +185,7 @@ def build_audio_filters(
         parts.append(profile_filter)
     if normalize:
         parts.append(AUDIO_LOUDNORM)
-    parts.append("alimiter=limit=0.95:level=0:latency=1")
+    parts.append("alimiter=limit=0.84:level=0:latency=1")
     return ",".join(parts)
 
 
@@ -1661,9 +1661,7 @@ def rutube_categories() -> list[dict]:
         except Exception:
             cached = []
         if cached:
-            log_video(
-                f"picks rutube: API недоступен ({exc}), кэш на {len(cached)}"
-            )
+            log_video(f"picks rutube: API недоступен ({exc}), кэш на {len(cached)}")
             return cached
         raise
 
@@ -3322,7 +3320,7 @@ def mpv_audio_chain(
     dist_m: Optional[list[float]] = None,
     trim_db: Optional[list[float]] = None,
     center_boost_db: float = 0.0,
-    limiter: float = 0.97,
+    limiter: float = 0.89,
     upmix_mode: str = "auto",
     compressor: str = "",
 ) -> str:
@@ -3401,13 +3399,13 @@ def _drc_compressor_filter(drc: str) -> str:
     остальные (AAC, FLAC, Opus с YouTube) без него в «ночь/фильм» ничего не делали."""
     if drc == "night":
         return (
-            "acompressor=threshold=0.05:ratio=5:attack=10:"
-            "release=300:makeup=2:detection=rms"
+            "acompressor=threshold=0.125:ratio=3:attack=20:"
+            "release=400:makeup=2:detection=rms"
         )
     if drc == "movie":
         return (
-            "acompressor=threshold=0.10:ratio=2.5:attack=10:"
-            "release=250:makeup=1:detection=rms"
+            "acompressor=threshold=0.125:ratio=2.5:attack=20:"
+            "release=300:makeup=1:detection=rms"
         )
     return ""
 
@@ -3441,7 +3439,7 @@ def mpv_music_chain(
             parts.append(profile_filter)
     if compressor:
         parts.append(compressor)
-    parts.append("alimiter=limit=0.95:level=0:latency=1")
+    parts.append("alimiter=limit=0.84:level=0:latency=1")
     return "lavfi=[" + ",".join(parts) + "]"
 
 
@@ -4139,6 +4137,76 @@ def _bright_crop_rects(
     return rects
 
 
+def _strip_is_black(ymax: float, yavg: float) -> bool:
+    """Полоса по-настоящему чёрная: limited black = 16, шум забитой полосы
+    даёт всплески YMAX до ~60 при среднем ~16; яркие детали внутри «полосы»
+    (цветы YMAX >100, лампы) означают контент кадра, а не baked bars. Именно
+    так cropdetect ошибочно «находил» поля по тёмным углам с растениями на
+    реальных записях (bench realworld-autocrop): правая полоса там YMAX=101."""
+    return ymax <= 64.0 and yavg <= 30.0
+
+
+def _strips_are_black(
+    path: str,
+    positions: list[float],
+    frame_w: int,
+    frame_h: int,
+    crop: tuple[int, int, int, int],
+) -> bool:
+    import re
+
+    exe = _ffmpeg_exe()
+    if not exe:
+        return False
+    w, h, x, y = crop
+    strips: list[tuple[int, int, int, int]] = []
+    if x >= 16:
+        strips.append((x, h, 0, 0))
+    if frame_w - (x + w) >= 16:
+        strips.append((frame_w - (x + w), h, x + w, 0))
+    if y >= 16:
+        strips.append((w, y, x, 0))
+    if frame_h - (y + h) >= 16:
+        strips.append((w, frame_h - (y + h), x, y + h))
+    for sw, sh, sx, sy in strips:
+        for position in positions[:2]:
+            try:
+                proc = subprocess.run(
+                    [
+                        exe,
+                        "-hide_banner",
+                        "-v",
+                        "info",
+                        "-ss",
+                        str(position),
+                        "-i",
+                        path,
+                        "-frames:v",
+                        "1",
+                        "-an",
+                        "-vf",
+                        f"crop={sw}:{sh}:{sx}:{sy},signalstats,metadata=mode=print",
+                        "-f",
+                        "null",
+                        "-",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    creationflags=_hidden_process_flags(),
+                )
+            except Exception:
+                continue
+            text = proc.stderr or ""
+            ymax_m = re.search(r"lavfi\.signalstats\.YMAX=([\d.]+)", text)
+            yavg_m = re.search(r"lavfi\.signalstats\.YAVG=([\d.]+)", text)
+            if not ymax_m or not yavg_m:
+                continue
+            if not _strip_is_black(float(ymax_m.group(1)), float(yavg_m.group(1))):
+                return False
+    return True
+
+
 def detect_crop(
     path: str, frame_w: int, frame_h: int
 ) -> Optional[tuple[int, int, int, int]]:
@@ -4195,7 +4263,13 @@ def detect_crop(
     if crop_divergence(rects, frame_w, frame_h) > 0.03:
         log_video("autocrop skipped: формат меняется по сценам")
         return None
-    return normalize_crop(union_crop(rects), frame_w, frame_h)
+    crop = normalize_crop(union_crop(rects), frame_w, frame_h)
+    if crop is None:
+        return None
+    if not _strips_are_black(path, positions, frame_w, frame_h, crop):
+        log_video("autocrop skipped: полосы не чёрные (тёмный контент у краёв кадра)")
+        return None
+    return crop
 
 
 class MediaSaveWorker(QThread):

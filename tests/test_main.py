@@ -1182,6 +1182,16 @@ def test_soundcloud_search_requires_ytdlp(monkeypatch):
         soundcloud_search("lofi")
 
 
+def test_strip_is_black_thresholds():
+    """Верификация полос автообрезки: настоящий чёрный против тёмного контента."""
+    assert main._strip_is_black(16.0, 16.0)  # limited black
+    assert main._strip_is_black(26.0, 20.0)  # звон энкодера у границы полос
+    assert main._strip_is_black(58.0, 16.2)  # шум забитой полосы (bench noisebars)
+    assert not main._strip_is_black(101.0, 16.1)  # цветы в «полосе» (Friday*)
+    assert not main._strip_is_black(150.0, 25.0)  # яркий контент в «полосе»
+    assert not main._strip_is_black(40.0, 45.0)  # тёмный, но не чёрный контент
+
+
 def test_rutube_categories_fixture():
     """Живой образец ответа API Rutube: парсер обязан находить категории."""
     import json
@@ -1323,7 +1333,12 @@ def test_search_channels_invidious(monkeypatch):
         main,
         "invidious_channel_search",
         lambda q, limit=6: [
-            {"id": "UCx", "name": "Канал X", "subs": 10300000, "thumbnail": "http://t/x.jpg"}
+            {
+                "id": "UCx",
+                "name": "Канал X",
+                "subs": 10300000,
+                "thumbnail": "http://t/x.jpg",
+            }
         ],
     )
     svc = YTMusicService()

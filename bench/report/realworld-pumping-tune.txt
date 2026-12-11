@@ -1,0 +1,6 @@
+1y6smkh6c-0.webm night_a(thr.10,r4,20/400): GR mean -0.29 std 2.91 p5/p95 -3.55/5.66
+1y6smkh6c-0.webm night_b(thr.125,r3,20/400): GR mean 1.54 std 2.33 p5/p95 -1.19/5.98
+2368815452.m4a night_a(thr.10,r4,20/400): GR mean -1.59 std 3.15 p5/p95 -5.97/4.52
+2368815452.m4a night_b(thr.125,r3,20/400): GR mean 0.47 std 2.63 p5/p95 -3.21/5.40
+2420784741.m4a night_a(thr.10,r4,20/400): GR mean -4.01 std 2.83 p5/p95 -6.37/3.09
+2420784741.m4a night_b(thr.125,r3,20/400): GR mean -1.61 std 2.27 p5/p95 -3.61/4.45

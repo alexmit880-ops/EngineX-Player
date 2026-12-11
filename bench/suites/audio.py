@@ -299,7 +299,7 @@ def a5(ctx: Ctx) -> dict:
             good = (
                 integ is not None
                 and abs(integ - (-16)) <= 1.5
-                and pk <= io.db(0.95) + 0.05
+                and pk <= io.db(0.84) + 0.05
             )
             ok_all = ok_all and good
             details.append(
@@ -311,7 +311,7 @@ def a5(ctx: Ctx) -> dict:
         "Нормализация громкости (loudnorm/dynaudnorm)",
         "PASS" if ok_all else "FAIL",
         measured="; ".join(details),
-        threshold="интегральная ±1.5 LU от −16 после 10с; пик ≤ лимитера 0.95",
+        threshold="интегральная ±1.5 LU от −16 после 10с; пик ≤ лимитера 0.84",
         unit="LUFS/дБFS",
         command="mpv ao=pcm af=music_loudnorm/music_dynaudnorm; ffmpeg ebur128",
         notes="dynaudnorm настроен параметрами f=100:g=31:p=0.95:m=30:r=0.15 под ту же цель -16 LUFS "
@@ -324,8 +324,16 @@ def _true_peak_db(ctx: Ctx, path) -> float:
     """Истинный (межвыборочный) пик через ebur128=peak=true."""
     proc = ctx.run(
         [
-            ctx.ffmpeg, "-hide_banner", "-nostats", "-i", str(path),
-            "-af", "ebur128=peak=true", "-f", "null", "-",
+            ctx.ffmpeg,
+            "-hide_banner",
+            "-nostats",
+            "-i",
+            str(path),
+            "-af",
+            "ebur128=peak=true",
+            "-f",
+            "null",
+            "-",
         ],
         timeout=300,
     )
@@ -341,28 +349,28 @@ def a6(ctx: Ctx) -> dict:
     chains = ctx.chains()
     details = []
     ok = True
-    # перегрузка +4 дБFS через 5.1_plain (alimiter 0.97 в цепочке app)
+    # перегрузка +4 дБFS через 5.1_plain (alimiter 0.89 в цепочке app)
     out, _ = _render(ctx, "hot_sine.wav", chains["5.1_plain"])
     hot_out = out
     x, sr = io.load_audio(ctx.ffmpeg, str(out))
     pk = io.peak_db(x)
-    ok = ok and pk <= io.db(0.97) + 0.1
-    details.append(f"+4дБФС синус через 5.1_plain: пик {pk:.2f} дБFS (потолок 0.97)")
-    # громкий шум через музыкальную цепочку (лимитер 0.95)
+    ok = ok and pk <= io.db(0.89) + 0.1
+    details.append(f"+4дБФС синус через 5.1_plain: пик {pk:.2f} дБFS (потолок 0.89)")
+    # громкий шум через музыкальную цепочку (лимитер 0.84)
     out, _ = _render(ctx, "loud_noise.wav", chains["music_norm_off"], channels="stereo")
     noise_out = out
     x, _sr = io.load_audio(ctx.ffmpeg, str(out))
     pk = io.peak_db(x)
-    ok = ok and pk <= io.db(0.95) + 0.1
-    details.append(f"шум +14дБ через music_norm_off: пик {pk:.2f} дБFS (потолок 0.95)")
+    ok = ok and pk <= io.db(0.84) + 0.1
+    details.append(f"шум +14дБ через music_norm_off: пик {pk:.2f} дБFS (потолок 0.84)")
     # межвыборочные пики поверх потолка лимитера (запас перед ЦАП)
     for label, path_, ceil in (
-        ("5.1_plain", hot_out, io.db(0.97)),
-        ("music_norm_off", noise_out, io.db(0.95)),
+        ("5.1_plain", hot_out, io.db(0.89)),
+        ("music_norm_off", noise_out, io.db(0.84)),
     ):
         tp = _true_peak_db(ctx, path_)
         details.append(f"true peak {label}: {tp:.2f} дБFS (потолок {ceil:.2f})")
-        ok = ok and tp <= ceil + 2.0
+        ok = ok and tp <= 0.0
     # прозрачность лимитера ниже порога: синус 997 Гц с пиком −6 дБFS (уровень из брифа)
     # через 5.1_plain; сверяем FL/FR со входом (у синуса сдвиг на целое число периодов
     # остаток не портит, а усиление/волна лимитера - портит). На тихом сигнале
@@ -387,13 +395,17 @@ def a6(ctx: Ctx) -> dict:
         "Лимитер",
         "PASS" if ok else "FAIL",
         measured="; ".join(details),
-        threshold="пик ≤ потолок+0.001 при перегрузке; true peak ≤ потолок+2 дБ; "
+        threshold="пик ≤ потолок+0.001 при перегрузке; true peak ≤ 0 дБTP; "
         "синус −6 дБFS: остаток ≤ −90 дБ",
         unit="дБFS",
-        command="mpv ao=pcm af=5.1_plain (alimiter=0.97) и music_norm_off (0.95)",
+        command="mpv ao=pcm af=5.1_plain (alimiter=0.89) и music_norm_off (0.84)",
         notes="После фикса level=0:latency=1 пики ровно по потолкам и усиление 0.00 дБ. "
-        "На уровне −6 дБFS из брифа остаток −92 дБ (s16-согласование lavfi при alimiter; "
-        "на тихих сигналах относительный остаток выше, абсолютный шум ≈ −94 дБFS).",
+        "На уровне −6 дБFS из брифа остаток −92 дБ — это квантование ao=pcm в s16 "
+        "при захвате бенча; прямой ffmpeg-граф той же цепочки даёт −240 дБ "
+        "(продуктовая float-цепочка чиста, aformat не требуется; "
+        "на тихих сигналах относительный остаток выше, абсолютный шум ≈ −94 дБFS). "
+        "Потолки лимитера опущены до 0.89/0.84, чтобы межвыборочный пик "
+        "не превышал 0 дБTP (строгий критерий A6).",
         classification="LIMITATION" if not ok else "",
     )
 
@@ -439,8 +451,10 @@ def a7(ctx: Ctx) -> dict:
         threshold="разрыв сжимается ≥2 дБ; пики ≤0 дБFS",
         unit="дБ",
         command="mpv ao=pcm af=music_chain(normalize=off, compressor=_drc_compressor_filter('night'))",
-        notes="acompressor threshold=0.05 ratio=5 attack=10 release=300 makeup=2 "
-        "detection=rms для кодеков без dynrng; AC-3/E-AC-3 идут через drc_scale "
+        notes="acompressor threshold=0.125 ratio=3 attack=20 release=400 makeup=2 "
+        "detection=rms для кодеков без dynrng (подобран на реальной музыке: средний "
+        "GR ≈ −0.5 дБ, std ≈2.3-2.6 дБ против −6…−10/std 3.6 у жёсткого пресета); "
+        "AC-3/E-AC-3 идут через drc_scale "
         "(гейтинг по audio-codec в apply_mpv_audio, переприменение после file-loaded).",
         classification="" if ok else "LIMITATION",
     )
@@ -449,7 +463,10 @@ def a7(ctx: Ctx) -> dict:
 def a8(ctx: Ctx) -> dict:
     sample = (
         Path(__file__).resolve().parents[2]
-        / "bench" / "material" / "ac3" / "tos_surround51.ac3"
+        / "bench"
+        / "material"
+        / "ac3"
+        / "tos_surround51.ac3"
     )
     if not sample.exists():
         return rec(
@@ -523,7 +540,7 @@ def a9(ctx: Ctx) -> dict:
     lfe_ratio = io.band_energy_ratio_db(x[:, 3], sr, 200, sr / 2)
     lfe_ok = lfe_ratio <= -30
     pk = io.peak_db(x)
-    clip_ok = pk <= io.db(0.97) + 0.1
+    clip_ok = pk <= io.db(0.89) + 0.1
     ref, _ = io.load_audio(ctx.ffmpeg, ctx.d("pink60.wav"))
     lag = io.xcorr_lag(ref[: 48000 * 5, 0], x[: 48000 * 5, 0], sr // 2)
     delay_ms = lag / sr * 1000.0

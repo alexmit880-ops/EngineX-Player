@@ -451,6 +451,186 @@ def p1_long(ctx: Ctx, hours: float = 2.0) -> dict:
     return record
 
 
+def app_soak(ctx: Ctx, minutes: float = 60.0) -> dict:
+    """Длинный прогон приложения целиком (offscreen GUI): навигация, аудио,
+    видео, компакт/театр, IPTV-переключения; RSS/handles/threads приложения
+    и его mpv-дочерних процессов каждую минуту. В отличие от P1 (движок
+    vo/ao null), здесь настоящий путь: Qt + MpvEngine + голосовые цепочки."""
+    import json as _json
+    import os
+    from datetime import datetime
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    outdir = REPORTS / f"app-soak-{stamp}"
+    outdir.mkdir(parents=True, exist_ok=True)
+    samples_path = outdir / "samples.jsonl"
+
+    from PyQt6.QtWidgets import QApplication
+
+    import main as app_main
+
+    qt_app = QApplication.instance() or QApplication([])
+    win = app_main.MusicWidget()
+    win.resize(1400, 900)
+    win.show()
+    audio_path = ctx.d("sine1k_48.wav")
+    video_path = ctx.d("h264_1080.mp4")
+    win._local_video_queue = [video_path]
+    win._iptv_queue = [
+        app_main.Song(
+            f"tv:{video_path}", "Канал 1", source="radio", source_url=video_path
+        )
+    ]
+    win._iptv_index = 0
+
+    def pump(seconds: float) -> None:
+        end = time.time() + seconds
+        while time.time() < end:
+            qt_app.processEvents()
+            time.sleep(0.03)
+
+    pump(2.0)
+    errors: list[str] = []
+    samples: list[dict] = []
+
+    def children_rss() -> dict[int, float]:
+        out: dict[int, float] = {}
+        try:
+            proc = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-Command",
+                    f"(Get-CimInstance Win32_Process -Filter "
+                    f"\"ParentProcessId={os.getpid()}\").ProcessId",
+                ],
+                capture_output=True, text=True, timeout=30,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            for tok in (proc.stdout or "").split():
+                try:
+                    pid = int(tok)
+                except ValueError:
+                    continue
+                rss = _rss_mb(pid)
+                if rss is not None:
+                    out[pid] = round(rss, 1)
+        except Exception:
+            pass
+        return out
+
+    def sample(elapsed: float) -> None:
+        handles, threads = _proc_counts(os.getpid())
+        row = {
+            "t": round(elapsed),
+            "rss_mb": round(_rss_mb(os.getpid()) or 0.0, 1),
+            "handles": handles,
+            "threads": threads,
+            "children_rss_mb": children_rss(),
+        }
+        samples.append(row)
+        with samples_path.open("a", encoding="utf-8") as fh:
+            fh.write(_json.dumps(row) + "\n")
+
+    def act(step: int) -> None:
+        phase = step % 8
+        if phase == 0:
+            win.player.play_file(audio_path)
+        elif phase == 1:
+            win.player.toggle_pause()
+        elif phase == 2:
+            win.player.toggle_pause()
+            win._play_local_video_at(0)
+        elif phase == 3:
+            win._toggle_compact()
+        elif phase == 4:
+            win._toggle_theater()
+        elif phase == 5:
+            win._toggle_theater()
+            win._lyrics_screen.stop_video()
+            win._toggle_compact()
+        elif phase == 6:
+            win._play_iptv_channel("Канал 1", video_path)
+        else:
+            win._lyrics_screen.stop_video()
+            win._set_results_filter("radio")
+            win._set_results_filter("")
+
+    start = time.time()
+    deadline = start + minutes * 60
+    step = 0
+    next_act = start + 5
+    next_sample = start
+    try:
+        while time.time() < deadline:
+            qt_app.processEvents()
+            now = time.time()
+            if now >= next_sample:
+                sample(now - start)
+                next_sample = now + 60
+            if now >= next_act:
+                try:
+                    act(step)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"step {step}: {type(exc).__name__}: {exc}")
+                step += 1
+                next_act = now + 12
+                pump(0.5)
+            time.sleep(0.05)
+    finally:
+        try:
+            win._lyrics_screen.stop_video()
+        except Exception:
+            pass
+        try:
+            win.player.stop()
+        except Exception:
+            pass
+        win._force_quit = True
+        win.close()
+        pump(0.5)
+
+    def drift(key: str) -> float | None:
+        vals = [row[key] for row in samples if row.get(key)]
+        if len(vals) < 4:
+            return None
+        first = sum(vals[:5]) / len(vals[:5])
+        last = sum(vals[-5:]) / len(vals[-5:])
+        return abs(last - first) / first * 100 if first else None
+
+    elapsed_min = (time.time() - start) / 60
+    completed = elapsed_min >= minutes - 0.2
+    rss_d = drift("rss_mb")
+    h_d = drift("handles")
+    ok = (
+        completed
+        and not errors
+        and (rss_d is None or rss_d <= 10.0)
+        and (h_d is None or h_d <= 15.0)
+    )
+    record = rec(
+        "P1-APP",
+        "Приложение целиком (GUI-навигация, offscreen)",
+        "PASS" if ok else ("FAIL" if completed else "INCONCLUSIVE"),
+        measured=(
+            f"длительность {elapsed_min:.1f} мин, сэмплов {len(samples)}, "
+            f"шагов {step}, ошибок {len(errors)}; дрейф RSS {rss_d}, handles {h_d}"
+        ),
+        threshold="RSS дрейф ≤10%, handles ≤15%, без ошибок навигации",
+        unit="%",
+        command=f"python -m bench soak --minutes {minutes:g} (offscreen MusicWidget)",
+        notes=f"Сэмплы: {samples_path}. Цикл 12с: аудио, пауза, видео, компакт, "
+        "театр, стоп, IPTV, фильтры; дети mpv — в samples.jsonl. Ошибки: "
+        + ("; ".join(errors[:5]) if errors else "нет"),
+        classification="DEFECT" if completed and not ok else "",
+        artifacts=[str(samples_path)],
+    )
+    (outdir / "results.json").write_text(
+        _json.dumps({"results": [record]}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return record
+
+
 CHECKS = [
     ("P1", "Долгий прогон 2 часа", p1),
     ("P2", "Запуск и парсинг", p2),
