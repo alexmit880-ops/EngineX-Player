@@ -14,6 +14,7 @@ uv pip install --python .venv\Scripts\python.exe numpy   # bench-only завис
 ```
 
 Результаты: `bench/report/<дата-время>/results.json` + `report.md`.
+Практика: `--quick` на каждом коммите с правками в затронутой области, полный набор — ночным прогоном.
 Реестр находок и топ-10 — `bench/report/NOTES.md` (обновляется по итогам прогона).
 
 ## Структура

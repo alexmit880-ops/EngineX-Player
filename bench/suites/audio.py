@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import numpy as np
 from pathlib import Path
 
@@ -318,22 +320,49 @@ def a5(ctx: Ctx) -> dict:
     )
 
 
+def _true_peak_db(ctx: Ctx, path) -> float:
+    """Истинный (межвыборочный) пик через ebur128=peak=true."""
+    proc = ctx.run(
+        [
+            ctx.ffmpeg, "-hide_banner", "-nostats", "-i", str(path),
+            "-af", "ebur128=peak=true", "-f", "null", "-",
+        ],
+        timeout=300,
+    )
+    match = re.search(
+        r"True peak:\s*\n\s*Peak:\s*(-?[\d.]+|-inf) dBFS", proc.stderr or ""
+    )
+    if not match:
+        return float("-inf")
+    return float("-inf") if match.group(1) == "-inf" else float(match.group(1))
+
+
 def a6(ctx: Ctx) -> dict:
     chains = ctx.chains()
     details = []
     ok = True
     # перегрузка +4 дБFS через 5.1_plain (alimiter 0.97 в цепочке app)
     out, _ = _render(ctx, "hot_sine.wav", chains["5.1_plain"])
+    hot_out = out
     x, sr = io.load_audio(ctx.ffmpeg, str(out))
     pk = io.peak_db(x)
     ok = ok and pk <= io.db(0.97) + 0.1
     details.append(f"+4дБФС синус через 5.1_plain: пик {pk:.2f} дБFS (потолок 0.97)")
     # громкий шум через музыкальную цепочку (лимитер 0.95)
     out, _ = _render(ctx, "loud_noise.wav", chains["music_norm_off"], channels="stereo")
+    noise_out = out
     x, _sr = io.load_audio(ctx.ffmpeg, str(out))
     pk = io.peak_db(x)
     ok = ok and pk <= io.db(0.95) + 0.1
     details.append(f"шум +14дБ через music_norm_off: пик {pk:.2f} дБFS (потолок 0.95)")
+    # межвыборочные пики поверх потолка лимитера (запас перед ЦАП)
+    for label, path_, ceil in (
+        ("5.1_plain", hot_out, io.db(0.97)),
+        ("music_norm_off", noise_out, io.db(0.95)),
+    ):
+        tp = _true_peak_db(ctx, path_)
+        details.append(f"true peak {label}: {tp:.2f} дБFS (потолок {ceil:.2f})")
+        ok = ok and tp <= ceil + 2.0
     # прозрачность лимитера ниже порога: синус 997 Гц с пиком −6 дБFS (уровень из брифа)
     # через 5.1_plain; сверяем FL/FR со входом (у синуса сдвиг на целое число периодов
     # остаток не портит, а усиление/волна лимитера - портит). На тихом сигнале
@@ -358,7 +387,8 @@ def a6(ctx: Ctx) -> dict:
         "Лимитер",
         "PASS" if ok else "FAIL",
         measured="; ".join(details),
-        threshold="пик ≤ потолок+0.001 при перегрузке; синус −6 дБFS: остаток ≤ −90 дБ",
+        threshold="пик ≤ потолок+0.001 при перегрузке; true peak ≤ потолок+2 дБ; "
+        "синус −6 дБFS: остаток ≤ −90 дБ",
         unit="дБFS",
         command="mpv ao=pcm af=5.1_plain (alimiter=0.97) и music_norm_off (0.95)",
         notes="После фикса level=0:latency=1 пики ровно по потолкам и усиление 0.00 дБ. "
@@ -369,27 +399,50 @@ def a6(ctx: Ctx) -> dict:
 
 
 def a7(ctx: Ctx) -> dict:
-    chains = ctx.chains()
-    joined = " ".join(chains.values())
-    implemented = "acompressor" in joined
-    if implemented:
+    app = ctx.app
+    comp = app._drc_compressor_filter("night")
+    if not comp:
         return rec(
             "A7",
-            "Программный компрессор (DRC для не-AC-3)",
-            "INCONCLUSIVE",
+            "Компрессор DRC для не-AC-3",
+            "INFO",
             level="CODE_REVIEW",
-            notes="acompressor найден в цепочках; нужна ступенчатая методика.",
+            measured="acompressor отсутствует в цепочках приложения",
+            threshold="разрыв уровней сжимается, пики ≤0 дБFS",
+            notes="Только drc_scale для AC-3/E-AC-3; для прочих кодеков DRC не действовал.",
+            classification="NOT_IMPLEMENTED",
         )
+    results = {}
+    for name, compressor in (("off", ""), ("night", comp)):
+        af = app.mpv_music_chain(
+            "stereo", False, 2, normalize="off", compressor=compressor
+        )
+        levels = {}
+        for src in ("sine_m6.wav", "hot_sine.wav"):
+            out, _ = _render(ctx, src, af, channels="stereo")
+            x, _sr = io.load_audio(ctx.ffmpeg, str(out))
+            levels[src] = (float(io.peak_db(x)), float(io.channel_rms_db(x)[0]))
+        results[name] = levels
+    gap_off = results["off"]["hot_sine.wav"][1] - results["off"]["sine_m6.wav"][1]
+    gap_night = results["night"]["hot_sine.wav"][1] - results["night"]["sine_m6.wav"][1]
+    pk = max(v[0] for v in results["night"].values())
+    shrink = gap_off - gap_night
+    ok = shrink >= 2.0 and pk <= 0.0
     return rec(
         "A7",
-        "Программный компрессор (DRC для не-AC-3)",
-        "INFO",
-        level="CODE_REVIEW",
-        measured="acompressor отсутствует во всех цепочках приложения",
-        threshold="статика ±0.5 дБ, атака 10мс/релиз 300мс ±30%",
-        notes="Приложение задаёт только drc_scale для AC-3/E-AC-3 (ad-lavc-o); отдельного "
-        "компрессора для прочих кодеков не реализовано - не провал, а отсутствие фичи.",
-        classification="NOT_IMPLEMENTED",
+        "Компрессор DRC для не-AC-3",
+        "PASS" if ok else "FAIL",
+        measured=(
+            f"разрыв RMS hot-sine/hot минус sine_m6: без компрессора {gap_off:.2f} дБ, "
+            f"night {gap_night:.2f} дБ (сжатие {shrink:.2f} дБ); пики night ≤ {pk:.2f} дБFS"
+        ),
+        threshold="разрыв сжимается ≥2 дБ; пики ≤0 дБFS",
+        unit="дБ",
+        command="mpv ao=pcm af=music_chain(normalize=off, compressor=_drc_compressor_filter('night'))",
+        notes="acompressor threshold=0.05 ratio=5 attack=10 release=300 makeup=2 "
+        "detection=rms для кодеков без dynrng; AC-3/E-AC-3 идут через drc_scale "
+        "(гейтинг по audio-codec в apply_mpv_audio, переприменение после file-loaded).",
+        classification="" if ok else "LIMITATION",
     )
 
 

@@ -48,6 +48,24 @@ def _rss_mb(pid: int) -> float | None:
         kernel32.CloseHandle(handle)
 
 
+def _proc_counts(pid: int) -> tuple[int | None, int | None]:
+    """Дескрипторы и потоки процесса (HandleCount, Threads.Count) через PowerShell."""
+    try:
+        proc = subprocess.run(
+            [
+                "powershell.exe", "-NoProfile", "-Command",
+                f"$p = Get-Process -Id {pid} -ErrorAction Stop; "
+                "'{0} {1}' -f $p.HandleCount, $p.Threads.Count",
+            ],
+            capture_output=True, text=True, timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        parts = (proc.stdout or "").split()
+        return int(parts[0]), int(parts[1])
+    except Exception:
+        return None, None
+
+
 def _filetime_to_s(ft) -> float:
     return (ft.dwLowDateTime + (ft.dwHighDateTime << 32)) / 1e7
 
@@ -324,7 +342,7 @@ def p1_long(ctx: Ctx, hours: float = 2.0) -> dict:
     start = time.time()
     deadline = start + hours * 3600
     phases = [("video", "h264_1080.mp4"), ("audio", "sine1k_48.wav")]
-    samples: list[tuple[float, str, float]] = []
+    samples: list[tuple] = []
     proc = None
 
     def spawn(name: str, src_name: str):
@@ -352,11 +370,18 @@ def p1_long(ctx: Ctx, hours: float = 2.0) -> dict:
                 rss = _rss_mb(proc.pid)
                 elapsed = time.time() - start
                 if rss is not None:
-                    samples.append((elapsed, phase_name, rss))
+                    handles, threads = _proc_counts(proc.pid)
+                    samples.append((elapsed, phase_name, rss, handles, threads))
                     with samples_path.open("a", encoding="utf-8") as fh:
                         fh.write(
                             _json.dumps(
-                                {"t": round(elapsed), "phase": phase_name, "rss_mb": round(rss, 1)}
+                                {
+                                    "t": round(elapsed),
+                                    "phase": phase_name,
+                                    "rss_mb": round(rss, 1),
+                                    "handles": handles,
+                                    "threads": threads,
+                                }
                             )
                             + "\n"
                         )
@@ -374,7 +399,7 @@ def p1_long(ctx: Ctx, hours: float = 2.0) -> dict:
             proc.terminate()
 
     def mean_rss(phase: str, t0: float, t1: float):
-        vals = [r for t, ph, r in samples if ph == phase and t0 <= t < t1]
+        vals = [r for t, ph, r, *_rest in samples if ph == phase and t0 <= t < t1]
         return sum(vals) / len(vals) if vals else None
 
     drifts = []
@@ -384,19 +409,39 @@ def p1_long(ctx: Ctx, hours: float = 2.0) -> dict:
         if first and last:
             drifts.append(abs(last - first) / first * 100)
     drift = max(drifts) if drifts else None
+    h_vals = [h for _t, _ph, _r, h, _tc in samples if h]
+    t_vals = [tc for _t, _ph, _r, _h, tc in samples if tc]
+    h_first = sum(h_vals[:10]) / len(h_vals[:10]) if h_vals else None
+    h_last = sum(h_vals[-10:]) / len(h_vals[-10:]) if h_vals else None
+    t_first = sum(t_vals[:10]) / len(t_vals[:10]) if t_vals else None
+    t_last = sum(t_vals[-10:]) / len(t_vals[-10:]) if t_vals else None
+    h_drift = (
+        abs(h_last - h_first) / h_first * 100
+        if h_first and h_last
+        else None
+    )
     elapsed_h = (time.time() - start) / 3600
     completed = elapsed_h >= hours - 0.05
-    ok = completed and drift is not None and drift <= 5.0
+    ok = (
+        completed
+        and drift is not None
+        and drift <= 5.0
+        and (h_drift is None or h_drift <= 10.0)
+    )
     record = rec(
         "P1", "Долгий прогон (длинный режим)",
         "PASS" if ok else ("FAIL" if completed else "INCONCLUSIVE"),
         measured=f"длительность {elapsed_h:.2f}ч, сэмплов {len(samples)}, "
-        f"дрейф RSS по фазам: {['%.2f%%' % d for d in drifts]}",
-        threshold="RSS не растёт; дрейф ≤5% за последний час",
+        f"дрейф RSS по фазам: {['%.2f%%' % d for d in drifts]}; "
+        f"дескрипторы {h_first} -> {h_last} (дрейф {h_drift}), "
+        f"потоки {t_first} -> {t_last}",
+        threshold="RSS дрейф ≤5% (первый/последний час); дескрипторы дрейф ≤10%",
         unit="%",
         command=f"python -m bench p1 --hours {hours:g}",
         notes=f"Сэмплы по минутам: {samples_path}. Видео/музыка попеременно по 10 мин, "
-        "вывод null (громкость 0), система удерживалась от сна на время прогона.",
+        "вывод null (громкость 0), система удерживалась от сна на время прогона. "
+        "Сэмплируются также HandleCount и число потоков процесса mpv "
+        "(утечка дескрипторов RSS не показывает).",
         classification="DEFECT" if completed and not ok else "",
         artifacts=[str(samples_path)],
     )

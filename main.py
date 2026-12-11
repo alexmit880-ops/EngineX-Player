@@ -1479,22 +1479,10 @@ def soundcloud_search(query: str, limit: int = 15) -> list["Song"]:
     return songs_from_soundcloud_entries(info.get("entries") or [], limit)
 
 
-def soundcloud_official_sets(limit: int = 40) -> list[dict]:
-    """Официальные подборки SoundCloud: сеты аккаунта soundcloud/sets (yt-dlp)."""
-    if not _HAS_YTDLP:
-        raise RuntimeError("yt-dlp не установлен")
-    opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "extract_flat": True,
-        "noprogress": True,
-    }
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(
-            "https://soundcloud.com/soundcloud/sets", download=False
-        )
+def _parse_soundcloud_sets(info: dict, limit: int = 40) -> list[dict]:
+    """Flat-выдача soundcloud/sets -> подборки (чистая функция для фикстурных тестов)."""
     picks: list[dict] = []
-    for entry in info.get("entries") or []:
+    for entry in (info or {}).get("entries") or []:
         if not isinstance(entry, dict):
             continue
         url = entry.get("webpage_url") or entry.get("url") or ""
@@ -1516,6 +1504,48 @@ def soundcloud_official_sets(limit: int = 40) -> list[dict]:
         if len(picks) >= limit:
             break
     return picks
+
+
+def soundcloud_official_sets(limit: int = 40) -> list[dict]:
+    """Официальные подборки SoundCloud: сеты аккаунта soundcloud/sets (yt-dlp).
+
+    При сбое сети/формата отдаётся кэш последнего успешного ответа."""
+    cache_path = _app_data_dir() / "picks_cache_soundcloud_sets.json"
+    try:
+        if not _HAS_YTDLP:
+            raise RuntimeError("yt-dlp не установлен")
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "extract_flat": True,
+            "noprogress": True,
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(
+                "https://soundcloud.com/soundcloud/sets", download=False
+            )
+        picks = _parse_soundcloud_sets(info, limit)
+        if not picks:
+            raise RuntimeError("пустой список сетов SoundCloud")
+        try:
+            _app_data_dir().mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(
+                json.dumps(picks, ensure_ascii=False), encoding="utf-8"
+            )
+        except Exception:
+            pass
+        return picks
+    except Exception as exc:
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            cached = []
+        if isinstance(cached, list) and cached:
+            log_video(
+                f"picks soundcloud: yt-dlp недоступен ({exc}), кэш на {len(cached)}"
+            )
+            return cached
+        raise
 
 
 def soundcloud_set_songs(url: str, limit: int = 50) -> list["Song"]:
@@ -1599,15 +1629,43 @@ def parse_rutube_categories(data) -> list[dict]:
 
 
 def rutube_categories() -> list[dict]:
-    """Все категории Rutube (открытый API, без ключей)."""
-    response = requests.get(
-        "https://rutube.ru/api/video/category/",
-        params={"format": "json", "client": "wdp"},
-        headers={"User-Agent": "Mozilla/5.0"},
-        timeout=(8, 15),
-    )
-    response.raise_for_status()
-    return parse_rutube_categories(response.json())
+    """Все категории Rutube (открытый API, без ключей).
+
+    При сбое сети/формата отдаётся кэш последнего успешного ответа."""
+    cache_path = _app_data_dir() / "picks_cache_rutube_categories.json"
+    try:
+        response = requests.get(
+            "https://rutube.ru/api/video/category/",
+            params={"format": "json", "client": "wdp"},
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=(8, 15),
+        )
+        response.raise_for_status()
+        data = response.json()
+        picks = parse_rutube_categories(data)
+        if not picks:
+            raise RuntimeError("пустой список категорий Rutube")
+        try:
+            _app_data_dir().mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(
+                json.dumps(data, ensure_ascii=False), encoding="utf-8"
+            )
+        except Exception:
+            pass
+        return picks
+    except Exception as exc:
+        try:
+            cached = parse_rutube_categories(
+                json.loads(cache_path.read_text(encoding="utf-8"))
+            )
+        except Exception:
+            cached = []
+        if cached:
+            log_video(
+                f"picks rutube: API недоступен ({exc}), кэш на {len(cached)}"
+            )
+            return cached
+        raise
 
 
 def rutube_category_songs(category_id: str, limit: int = 30) -> list["Song"]:
@@ -3266,6 +3324,7 @@ def mpv_audio_chain(
     center_boost_db: float = 0.0,
     limiter: float = 0.97,
     upmix_mode: str = "auto",
+    compressor: str = "",
 ) -> str:
     """Строка af для mpv.
 
@@ -3274,10 +3333,16 @@ def mpv_audio_chain(
     Профили stereowiden/crossfeed в 5.1 не применяются: они для стерео/наушников.
     """
     if not surround:
-        return profile_filter
+        if not compressor:
+            return profile_filter
+        parts = [profile_filter] if profile_filter else []
+        parts += [compressor, f"alimiter=limit={limiter}:level=0:latency=1"]
+        return "lavfi=[" + ",".join(parts) + "]"
     parts = _surround_parts(
         source_channels, upmix_mode, dist_m, trim_db, center_boost_db
     )
+    if compressor:
+        parts.append(compressor)
     parts.append(f"alimiter=limit={limiter}:level=0:latency=1")
     return "lavfi=[" + ",".join(parts) + "]"
 
@@ -3331,6 +3396,22 @@ def music_norm_filter(mode: str = "loudnorm") -> str:
     return ""
 
 
+def _drc_compressor_filter(drc: str) -> str:
+    """Компрессор для кодеков без dynrng: AC-3/E-AC-3 идут через drc_scale,
+    остальные (AAC, FLAC, Opus с YouTube) без него в «ночь/фильм» ничего не делали."""
+    if drc == "night":
+        return (
+            "acompressor=threshold=0.05:ratio=5:attack=10:"
+            "release=300:makeup=2:detection=rms"
+        )
+    if drc == "movie":
+        return (
+            "acompressor=threshold=0.10:ratio=2.5:attack=10:"
+            "release=250:makeup=1:detection=rms"
+        )
+    return ""
+
+
 def mpv_music_chain(
     profile: str = "stereo",
     surround: bool = False,
@@ -3339,6 +3420,7 @@ def mpv_music_chain(
     trim_db: Optional[list[float]] = None,
     center_boost_db: float = 0.0,
     normalize: str = "loudnorm",
+    compressor: str = "",
 ) -> str:
     """Цепочка для музыки из оригинала: EQ, нормализация, профиль/5.1, лимитер.
 
@@ -3357,6 +3439,8 @@ def mpv_music_chain(
         profile_filter = AUDIO_PROFILE_FILTERS.get(profile, "")
         if profile_filter:
             parts.append(profile_filter)
+    if compressor:
+        parts.append(compressor)
     parts.append("alimiter=limit=0.95:level=0:latency=1")
     return "lavfi=[" + ",".join(parts) + "]"
 
@@ -3370,13 +3454,26 @@ def apply_mpv_audio(
     drc = str(settings.value("ac3_drc", "movie") or "movie")
     drc_scale = {"off": 0.0, "movie": 0.5, "night": 1.0}.get(drc, 0.5)
     engine.set_property("ad-lavc-o", f"drc_scale={drc_scale}")
+    codec = ""
+    try:
+        codec = str(engine.audio_codec() or "").lower()
+    except Exception:
+        codec = ""
+    compressor = "" if codec in ("ac3", "eac3") else _drc_compressor_filter(drc)
     dist, trim, center = load_calibration(settings)
     if music:
         # оригинал без MP3: EQ/громкость/профиль переносим в mpv
         norm = str(settings.value("music_norm", "loudnorm") or "loudnorm")
         engine.set_audio_filter(
             mpv_music_chain(
-                profile, surround, source_channels, dist, trim, center, normalize=norm
+                profile,
+                surround,
+                source_channels,
+                dist,
+                trim,
+                center,
+                normalize=norm,
+                compressor=compressor,
             )
         )
         engine.set_audio_channels("5.1" if surround else "auto")
@@ -3385,13 +3482,29 @@ def apply_mpv_audio(
         upmix = str(settings.value("upmix_mode", "auto") or "auto")
         engine.set_audio_filter(
             mpv_audio_chain(
-                True, source_channels, profile, dist, trim, center, upmix_mode=upmix
+                True,
+                source_channels,
+                profile,
+                dist,
+                trim,
+                center,
+                upmix_mode=upmix,
+                compressor=compressor,
             )
         )
         engine.set_audio_channels("5.1")
     else:
         # stereowiden/crossfeed - только для стерео/наушников
-        engine.set_audio_filter(mpv_audio_filter(profile))
+        engine.set_audio_filter(
+            mpv_audio_chain(
+                False,
+                source_channels,
+                mpv_audio_filter(profile),
+                compressor=compressor,
+            )
+            if compressor
+            else mpv_audio_filter(profile)
+        )
         engine.set_audio_channels("auto")
 
 
@@ -6186,21 +6299,21 @@ class HomeFeedWorker(QThread):
                     if pick["id"] not in known:
                         merged.append(pick)
                         known.add(pick["id"])
-            except Exception:
-                pass
+            except Exception as exc:
+                log_video(f"picks youtube home failed: {exc}")
             picks = merged[:16]
             try:
                 picks = picks + youtube_category_picks()
-            except Exception:
-                pass
+            except Exception as exc:
+                log_video(f"picks youtube categories failed: {exc}")
             try:
                 picks = picks + rutube_categories()
-            except Exception:
-                pass
+            except Exception as exc:
+                log_video(f"picks rutube failed: {exc}")
             try:
                 picks = picks + soundcloud_official_sets()
-            except Exception:
-                pass
+            except Exception as exc:
+                log_video(f"picks soundcloud failed: {exc}")
             self.finished.emit((songs, picks))
         except Exception as exc:
             self.finished.emit(exc)
@@ -7913,6 +8026,7 @@ class MpvEngine(QObject):
         self._duration_ms = 0
         self._position_ms = 0
         self._source_channels = 0
+        self._audio_codec = ""
         self._video_w = 0
         self._video_h = 0
         self._requested_channels = ""
@@ -8130,6 +8244,7 @@ class MpvEngine(QObject):
         if not append:
             # новый файл: каналы ещё неизвестны, апмикс решаем заново
             self._source_channels = 0
+            self._audio_codec = ""
             self._paused = False
         # следим за метаданными потока (название трека в радио)
         self._send(["observe_property", 9, "metadata"])
@@ -8199,6 +8314,9 @@ class MpvEngine(QObject):
     def audio_source_channels(self) -> int:
         return self._source_channels
 
+    def audio_codec(self) -> str:
+        return getattr(self, "_audio_codec", "")
+
     def video_aspect(self) -> float:
         """Ширина/высота картинки (для вертикальных видео тоже)."""
         if self._video_w > 0 and self._video_h > 0:
@@ -8245,8 +8363,10 @@ class MpvEngine(QObject):
             log_video(f"mpv current-vo={payload.get('data')}")
         elif request == 7 and isinstance(payload.get("data"), dict):
             params = payload["data"]
+            self._audio_codec = str(params.get("codec") or "").lower()
             log_video(
                 "mpv audio-params "
+                f"codec={params.get('codec')} "
                 f"format={params.get('format')} "
                 f"channels={params.get('channel-count')} "
                 f"rate={params.get('samplerate')}"
@@ -8329,6 +8449,8 @@ class MpvEngine(QObject):
             self.buffering_changed.emit(bool(payload.get("data")))
         elif event == "property-change" and payload.get("name") == "audio-params":
             data = payload.get("data") or {}
+            if data.get("codec"):
+                self._audio_codec = str(data["codec"]).lower()
             channels = int((data or {}).get("channel-count") or 0)
             if channels and channels != self._source_channels:
                 self._source_channels = channels
@@ -9250,6 +9372,7 @@ class LyricsScreen(QWidget):
             return
         self._video_active = True
         self._video_loading = False
+        self._apply_mpv_audio()  # кодек известен: компрессор только для не-AC-3
         if self._stream_source:
             # счётчик сбрасываем только после устойчивого воспроизведения
             QTimer.singleShot(30000, self._maybe_reset_stream_retries)
@@ -10922,7 +11045,7 @@ class MpvCalibrationDialog(QDialog):
         self.center_spin.setSuffix(" дБ")
         self.center_spin.setValue(center)
         row.addWidget(self.center_spin)
-        row.addWidget(QLabel("DRC AC-3:"))
+        row.addWidget(QLabel("DRC:"))
         self.drc_combo = QComboBox()
         self.drc_combo.addItems(["off", "movie", "night"])
         current = str(settings.value("ac3_drc", "movie") or "movie")

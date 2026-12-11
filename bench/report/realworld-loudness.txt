@@ -1,0 +1,8 @@
+Реальные треки из кэша приложения: 6
+
+1y6smkh6c-0.webm (5250 КиБ): исходник -11.1 LUFS | dynaudnorm: -15.4 LUFS | loudnorm: -14.7 LUFS
+2368815452.m4a (2070 КиБ): исходник -10.8 LUFS | dynaudnorm: -18.5 LUFS | loudnorm: -15.5 LUFS
+2420784741.m4a (1848 КиБ): исходник -5.5 LUFS | dynaudnorm: -16.5 LUFS | loudnorm: -14.9 LUFS
+2422452411.m4a (4173 КиБ): исходник -13.4 LUFS | dynaudnorm: -19.5 LUFS | loudnorm: -15.2 LUFS
+828681235.m4a (3991 КиБ): исходник -13.5 LUFS | dynaudnorm: -21.5 LUFS | loudnorm: -15.8 LUFS
+lcOxhH8N3Bo.webm (5373 КиБ): исходник -13.8 LUFS | dynaudnorm: -16.5 LUFS | loudnorm: -14.5 LUFS

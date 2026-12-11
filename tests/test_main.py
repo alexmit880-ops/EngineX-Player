@@ -1182,6 +1182,38 @@ def test_soundcloud_search_requires_ytdlp(monkeypatch):
         soundcloud_search("lofi")
 
 
+def test_rutube_categories_fixture():
+    """Живой образец ответа API Rutube: парсер обязан находить категории."""
+    import json
+
+    from pathlib import Path
+
+    data = json.loads(
+        (Path(__file__).parent / "fixtures" / "rutube_categories.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    picks = main.parse_rutube_categories(data)
+    assert len(picks) >= 40
+    assert all(p["id"].startswith("rutube-cat:") and p["title"] for p in picks)
+
+
+def test_parse_soundcloud_sets_fixture():
+    """Живой образец flat-выдачи soundcloud/sets: сеты разбираются с URL."""
+    import json
+
+    from pathlib import Path
+
+    data = json.loads(
+        (Path(__file__).parent / "fixtures" / "soundcloud_sets.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    picks = main._parse_soundcloud_sets(data, limit=10)
+    assert picks
+    assert all(p["source"] == "soundcloud" and p["load_id"] for p in picks)
+
+
 def test_parse_rutube_categories():
     """Категории Rutube -> подборки с load_id; мусор пропускается."""
     data = [
@@ -3191,6 +3223,7 @@ def test_apply_mpv_audio_surround_chain():
             self.props = {}
             self.af = None
             self.channels = None
+            self.codec = ""
 
         def set_property(self, name, value):
             self.props[name] = value
@@ -3200,6 +3233,9 @@ def test_apply_mpv_audio_surround_chain():
 
         def set_audio_channels(self, channels):
             self.channels = channels
+
+        def audio_codec(self):
+            return self.codec
 
     class FakeSettings:
         def __init__(self, data):
@@ -3216,12 +3252,22 @@ def test_apply_mpv_audio_surround_chain():
     assert "surround" in engine.af
     assert "stereowiden" not in engine.af
     assert engine.props["ad-lavc-o"] == "drc_scale=0.5"
+    # кодек неизвестен (движок ещё без файла) - компрессор для не-AC-3 включён
+    assert "acompressor" in engine.af
 
     engine = FakeEngine()
     main.apply_mpv_audio(
         engine, FakeSettings({"mpv_51": "false", "audio_profile": "cinema"}), 2
     )
     assert engine.channels == "auto"
+    assert "stereowiden" in engine.af and "acompressor" in engine.af
+
+    # AC-3: работает drc_scale, компрессор не добавляется
+    engine = FakeEngine()
+    engine.codec = "ac3"
+    main.apply_mpv_audio(
+        engine, FakeSettings({"mpv_51": "false", "audio_profile": "cinema"}), 2
+    )
     assert engine.af == "stereowiden"
 
 
