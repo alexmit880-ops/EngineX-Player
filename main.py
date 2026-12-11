@@ -4806,10 +4806,14 @@ def _prepare_captions(info: dict, video_id: str) -> str:
 # запоминаем на сессию, мёртвые не повторяем. Если не помогло ничто, берём
 # потоки через публичный Invidious-инстанс (local=true проксирует медиа
 # через инстанс, поэтому ссылки работают с любого IP).
-_YT_GOOD_VARIANT: Optional[str] = None
+_YT_GOOD_VARIANT: Optional[str] = (
+    QSettings("SubQ", "YouTubeMusicWidget").value("yt_good_variant") or None
+)
 _YT_DEAD_VARIANTS: set[str] = set()
 _YT_COOKIE_BROWSERS = ("firefox", "chrome", "edge")
-_INVIDIOUS_GOOD: Optional[str] = None
+_INVIDIOUS_GOOD: Optional[str] = (
+    QSettings("SubQ", "YouTubeMusicWidget").value("invidious_good") or None
+)
 _INVIDIOUS_HOSTS_CACHE: Optional[list[str]] = None
 _YT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -4929,6 +4933,9 @@ def _extract_with_variants(url: str, base_opts: dict):
         if _media_formats(info):
             _YT_GOOD_VARIANT = label
             _YT_DEAD_VARIANTS.discard(label)
+            QSettings("SubQ", "YouTubeMusicWidget").setValue(
+                "yt_good_variant", label
+            )
             if label != "none":
                 log_video(f"yt-dlp works with cookies: {label}")
             return info, label
@@ -5114,6 +5121,9 @@ def _invidious_data(video_id: str):
                     if isinstance(fmt, dict) and fmt.get("url"):
                         fmt["url"] = _localize_invidious_url(str(fmt["url"]), host)
             _INVIDIOUS_GOOD = host
+            QSettings("SubQ", "YouTubeMusicWidget").setValue(
+                "invidious_good", host
+            )
             return host, data
     return None, None
 
@@ -5322,30 +5332,67 @@ def _download_via_invidious(
 def resolve_stream_urls(
     video_id: str, max_height: int = 0
 ) -> tuple[str, str, list[str], str]:
-    """Прямые URL видео и звука для мгновенного старта в mpv."""
+    """Прямые URL видео и звука для мгновенного старта в mpv.
+
+    yt-dlp (с куками браузера) и Invidious гонятся параллельно — побеждает
+    первый успешный. На холодном старте это режет ожидание с суммы попыток
+    (~18 с при мёртвых куках и подборе инстанса) до минимума из двух путей,
+    а рабочий вариант/хост кэшируются между сессиями в QSettings."""
     if not _HAS_YTDLP:
         raise RuntimeError("yt-dlp не установлен")
-    opts = {"quiet": True, "no_warnings": True, "noplaylist": True}
-    try:
+    errors: list[str] = []
+
+    def via_ytdlp() -> tuple[str, str, list[str], str]:
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "socket_timeout": 10,
+        }
         info, _variant = _extract_with_variants(
             f"https://music.youtube.com/watch?v={video_id}", opts
         )
-    except Exception as exc:
+        picked = pick_stream_formats(
+            list((info or {}).get("formats") or []), max_height
+        )
+        if picked is None:
+            raise RuntimeError("нет отдельных видео/аудио потоков")
+        headers = [
+            f"{key}: {value}"
+            for key, value in ((info or {}).get("http_headers") or {}).items()
+        ]
+        captions = _prepare_captions(info or {}, video_id)
+        return picked[0], picked[1], headers, captions
+
+    def via_invidious() -> tuple[str, str, list[str], str]:
         fallback = resolve_via_invidious(video_id, max_height)
-        if fallback and fallback[0]:
-            return fallback[0], fallback[1], fallback[2], ""
-        raise RuntimeError(str(exc)) from exc
-    picked = pick_stream_formats(list((info or {}).get("formats") or []), max_height)
-    if picked is None:
-        fallback = resolve_via_invidious(video_id, max_height)
-        if fallback and fallback[0]:
-            return fallback[0], fallback[1], fallback[2], ""
-        raise RuntimeError("нет отдельных видео/аудио потоков")
-    headers = [
-        f"{key}: {value}"
-        for key, value in ((info or {}).get("http_headers") or {}).items()
-    ]
-    return picked[0], picked[1], headers, _prepare_captions(info or {}, video_id)
+        if not fallback or not fallback[0]:
+            raise RuntimeError("Invidious не отдал потоки")
+        return fallback[0], fallback[1], fallback[2], ""
+
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+
+    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="resolve")
+    try:
+        futures = {
+            pool.submit(via_ytdlp): "via_ytdlp",
+            pool.submit(via_invidious): "via_invidious",
+        }
+        pending = set(futures)
+        while pending:
+            done_futures, pending = wait(
+                pending, timeout=30, return_when=FIRST_COMPLETED
+            )
+            for fut in done_futures:
+                try:
+                    return fut.result()
+                except Exception as exc:
+                    errors.append(f"{futures[fut]}: {exc}")
+            if not pending:
+                break
+        raise RuntimeError("; ".join(errors) or "не удалось получить потоки")
+    finally:
+        pool.shutdown(wait=False)
 
 
 def pick_url_media(info: dict) -> Optional[dict]:
@@ -11276,6 +11323,8 @@ class MusicWidget(QMainWindow):
         self._video_active = False
         self._video_worker: Optional[VideoDownloadWorker] = None
         self._stream_worker: Optional[StreamResolveWorker] = None
+        self._stream_url_cache: dict[tuple[str, int], tuple] = {}
+        self._prefetch_worker: Optional[StreamResolveWorker] = None
         self._url_worker: Optional[UrlResolveWorker] = None
         self._rutube_video_worker: Optional[UrlResolveWorker] = None
         self._archive_search_worker: Optional[ArchiveSearchWorker] = None
@@ -14587,6 +14636,11 @@ class MusicWidget(QMainWindow):
             if self._lyrics_screen is not None:
                 self._lyrics_screen.begin_video_load()
             max_height, _auto = self._video_quality_params()
+            cached = self._stream_url_cache.pop((song.video_id, max_height), None)
+            if cached is not None:
+                # префетч следующего трека уже готов - старт мгновенно
+                QTimer.singleShot(0, lambda: self._on_stream_resolved(cached))
+                return
             self._stream_worker = StreamResolveWorker(song.video_id, max_height)
             self._stream_worker.finished.connect(self._on_stream_resolved)
             self._stream_worker.start()
@@ -14809,6 +14863,46 @@ class MusicWidget(QMainWindow):
             live=True,
         )
 
+    def _schedule_stream_prefetch(self) -> None:
+        """Следующий ролик из списка результатов резолвится в фоне, пока играет
+        текущий: переход «далее» тогда стартует без ожидания сети."""
+        if not self.current_song or not self._stream_video:
+            return
+        try:
+            songs = self.list_results.songs()
+        except Exception:
+            return
+        ids = [song.video_id for song in songs]
+        if self.current_song.video_id not in ids:
+            return
+        index = ids.index(self.current_song.video_id)
+        nxt = None
+        for cand in songs[index + 1 :]:
+            if cand.source == "youtube" and not cand.video_id.startswith(
+                ("channel:", "localvideo:", "tv:", "radio:")
+            ):
+                nxt = cand
+                break
+        if nxt is None:
+            return
+        max_height, _auto = self._video_quality_params()
+        if (nxt.video_id, max_height) in self._stream_url_cache:
+            return
+        if self._prefetch_worker is not None and self._prefetch_worker.isRunning():
+            return
+        self._stream_url_cache.clear()
+        self._prefetch_worker = StreamResolveWorker(nxt.video_id, max_height)
+        self._prefetch_worker.finished.connect(self._on_prefetch_resolved)
+        self._prefetch_worker.start()
+
+    def _on_prefetch_resolved(self, result) -> None:
+        video_id, video_url, _audio, _headers, error, _captions = result
+        if error or not video_url:
+            return
+        worker = self._prefetch_worker
+        max_height = worker.max_height if worker is not None else 0
+        self._stream_url_cache[(video_id, max_height)] = result
+
     def _on_stream_resolved(self, result) -> None:
         video_id, video_url, audio_url, headers, error, captions = result
         if not self.current_song or self.current_song.video_id != video_id:
@@ -14830,6 +14924,7 @@ class MusicWidget(QMainWindow):
                 self._lyrics_screen._pending_seek_ms = self._resume_position_ms
                 self._resume_position_ms = 0
         self.lbl_status.setText("")
+        self._schedule_stream_prefetch()
 
     def _on_video_downloaded(self, result) -> None:
         video_id, path, error, height, clip_id = result
