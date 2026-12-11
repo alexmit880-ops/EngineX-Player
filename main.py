@@ -11116,10 +11116,8 @@ class IptvDialog(QDialog):
                     save_iptv_library(self._channels)
         self._refresh_group_filter()
         self._fill_list()
-        pending = iptv_channels_to_check(self._channels)
-        if pending:
-            # проверяем только новое/устаревшее, а не всю библиотеку заново
-            QTimer.singleShot(0, lambda: self._check_channels(pending))
+        # автосканирование убрано: проверка каналов — только по кнопке,
+        # иначе диалог при открытии сразу уходит в долгое сканирование
 
     def reject(self) -> None:
         worker = getattr(self, "_check_worker", None)
@@ -11186,8 +11184,10 @@ class IptvDialog(QDialog):
         )
         pending = iptv_channels_to_check(self._channels)
         if pending:
-            # после загрузки плейлиста проверяем только новые/устаревшие
-            self._check_channels(pending)
+            self.lbl_info.setText(
+                f"{self.lbl_info.text()} · к проверке новых: {len(pending)} "
+                "(кнопка «Проверить каналы»)"
+            )
 
     def _fill_list(self) -> None:
         query = self.ed_search.text().strip().lower()

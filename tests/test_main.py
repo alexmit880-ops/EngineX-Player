@@ -1267,6 +1267,20 @@ def test_parse_invidious_comments():
     assert main.parse_invidious_comments(None) == []
 
 
+def test_iptv_dialog_does_not_autocheck(qapp, monkeypatch):
+    """Автосканирование IPTV убрано: проверка не стартует при открытии диалога."""
+    calls = []
+    monkeypatch.setattr(
+        main.IptvDialog,
+        "_check_channels",
+        lambda self, channels=None: calls.append(channels),
+    )
+    dialog = main.IptvDialog(main.QSettings("SubQ", "YouTubeMusicWidget"))
+    qapp.processEvents()
+    assert calls == []
+    dialog.close()
+
+
 def test_rutube_categories_fixture():
     """Живой образец ответа API Rutube: парсер обязан находить категории."""
     import json
