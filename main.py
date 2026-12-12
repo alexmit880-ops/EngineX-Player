@@ -3569,6 +3569,96 @@ def audio_track_score(track: dict, memory=None) -> int:
     return score
 
 
+def audio_tracks_from_ffprobe(streams) -> list[dict]:
+    """Аудиодорожки из ffprobe streams -> формат audio_track_score."""
+    tracks: list[dict] = []
+    for st in streams or []:
+        if not isinstance(st, dict) or st.get("codec_type") != "audio":
+            continue
+        tags = st.get("tags") or {}
+        channels = int(st.get("channels") or 0)
+        tracks.append(
+            {
+                "lang": str(tags.get("language") or ""),
+                "title": str(tags.get("title") or ""),
+                "codec": str(st.get("codec_name") or ""),
+                "channels": channels,
+                "demux-channel-count": channels,
+                "default": bool((st.get("disposition") or {}).get("default")),
+            }
+        )
+    return tracks
+
+
+def best_ru_audio_track(tracks) -> Optional[dict]:
+    """Лучшая русская дорожка по audio_track_score или None."""
+    candidates = [
+        t
+        for t in (tracks or [])
+        if normalize_lang(t.get("lang")) == "ru"
+        or "русск" in str(t.get("title") or "").lower()
+        or "russian" in str(t.get("title") or "").lower()
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=audio_track_score)
+
+
+def dub_badge(tracks) -> str:
+    """Бейдж русской озвучки: 'RU · Дубляж · 5.1' (или '' если RU нет)."""
+    best = best_ru_audio_track(tracks)
+    if best is None:
+        return ""
+    title = str(best.get("title") or "").lower()
+    if "дубляж" in title or "dub" in title or "лицензи" in title:
+        kind = "Дубляж"
+    elif "многоголос" in title:
+        kind = "многоголосый"
+    elif "одноголос" in title:
+        kind = "одноголосый"
+    else:
+        kind = ""
+    channels = int(best.get("demux-channel-count") or best.get("channels") or 0)
+    ch_label = {6: "5.1", 8: "7.1"}.get(channels, "")
+    if not ch_label and channels > 2:
+        ch_label = f"{channels} кан."
+    parts = ["RU"] + ([kind] if kind else []) + ([ch_label] if ch_label else [])
+    return " · ".join(parts)
+
+
+def probe_audio_tracks(path: str) -> list[dict]:
+    """Аудиодорожки файла через ffprobe (пустой список при ошибке)."""
+    ffprobe = _ffprobe_bin()
+    if not ffprobe:
+        return []
+    try:
+        proc = subprocess.run(
+            [ffprobe, "-v", "error", "-show_streams", "-of", "json", str(path)],
+            capture_output=True,
+            timeout=30,
+        )
+        data = json.loads(proc.stdout.decode("utf-8", "replace") or "{}")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+    return audio_tracks_from_ffprobe(data.get("streams"))
+
+
+def _local_dub_index_path() -> Path:
+    return _app_data_dir() / "local_dub_index.json"
+
+
+def load_local_dub_index() -> dict:
+    try:
+        data = json.loads(_local_dub_index_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_local_dub_index(index: dict) -> None:
+    _write_json_file(_local_dub_index_path(), index)
+
+
 def dub_series_key(source: str) -> str:
     """Ключ памяти выбора дорожки: папка сериала или хост+первый сегмент URL."""
     s = str(source or "")
@@ -4405,6 +4495,41 @@ class CropDetectWorker(QThread):
             crop = None
         log_video(f"autocrop {self.path}: {crop}")
         self.finished.emit((self.path, crop))
+
+
+class LocalDubWorker(QThread):
+    """Фоновая проба аудиодорожек локальных видео -> {path: badge}."""
+
+    done = pyqtSignal(dict)
+
+    def __init__(self, paths) -> None:
+        super().__init__()
+        self.paths = list(paths or [])
+
+    def run(self) -> None:
+        result: dict[str, str] = {}
+        index = load_local_dub_index()
+        dirty = False
+        for path in self.paths:
+            try:
+                st = Path(path).stat()
+            except OSError:
+                continue
+            cached = index.get(path)
+            if (
+                isinstance(cached, dict)
+                and cached.get("mtime") == st.st_mtime
+                and cached.get("size") == st.st_size
+            ):
+                result[path] = str(cached.get("badge") or "")
+                continue
+            badge = dub_badge(probe_audio_tracks(path))
+            index[path] = {"mtime": st.st_mtime, "size": st.st_size, "badge": badge}
+            dirty = True
+            result[path] = badge
+        if dirty:
+            save_local_dub_index(index)
+        self.done.emit(result)
 
 
 def has_video_stream(path: str) -> bool:
@@ -12318,6 +12443,21 @@ class MusicWidget(QMainWindow):
             )
             self._filter_buttons[kind] = chip
             filter_row.addWidget(chip)
+        self.btn_dub_only = QPushButton("Только с русской озвучкой")
+        self.btn_dub_only.setCheckable(True)
+        self.btn_dub_only.setFixedHeight(22)
+        self.btn_dub_only.setStyleSheet(
+            "QPushButton { color:#a6a6b3; background:rgba(255,255,255,0.06);"
+            " border:1px solid rgba(255,255,255,0.10); border-radius:11px;"
+            " font-size:11px; padding: 0 10px; }"
+            "QPushButton:checked { color:#fff; background:rgba(244,63,94,0.25);"
+            " border-color:#f43f5e; }"
+        )
+        self.btn_dub_only.clicked.connect(
+            lambda _checked=False: self._render_local_video_list()
+        )
+        self.btn_dub_only.setVisible(False)
+        filter_row.addWidget(self.btn_dub_only)
         filter_row.addStretch()
         self.cmb_sort = QComboBox()
         for label, key in (
@@ -13630,6 +13770,10 @@ class MusicWidget(QMainWindow):
     def _set_results_filter(self, kind: str) -> None:
         """Фильтр списка результатов: все, музыка, видео, радио или ТВ."""
         self._results_filter = kind
+        self._showing_local_videos = False
+        if getattr(self, "btn_dub_only", None) is not None:
+            self.btn_dub_only.setVisible(False)
+            self.btn_dub_only.setChecked(False)
         for key, button in self._filter_buttons.items():
             button.blockSignals(True)
             button.setChecked(key == kind)
@@ -15414,6 +15558,34 @@ class MusicWidget(QMainWindow):
         else:
             self.lbl_status.setText(f"Видео {quality}")
 
+    def _render_local_video_list(self) -> None:
+        """Список открытой локальной видеопапки (бейджи RU, опц. только с RU)."""
+        if not getattr(self, "_showing_local_videos", False):
+            return
+        queue = getattr(self, "_local_video_queue", []) or []
+        folder_name = Path(queue[0]).parent.name if queue else ""
+        only_ru = self.btn_dub_only.isChecked()
+        badges = getattr(self, "_local_dub_badges", {}) or {}
+        self.list_results.clear()
+        for video_path in queue:
+            badge = badges.get(video_path, "")
+            if only_ru and not badge:
+                continue
+            artists = folder_name + (f" · {badge}" if badge else "")
+            self.list_results.add_song(
+                Song(
+                    video_id=f"localvideo:{video_path}",
+                    title=Path(video_path).stem,
+                    artists=artists,
+                    source="local",
+                    source_url=video_path,
+                )
+            )
+
+    def _on_local_dub_ready(self, badges) -> None:
+        self._local_dub_badges = dict(badges or {})
+        self._render_local_video_list()
+
     def _open_local_video_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self,
@@ -15451,19 +15623,17 @@ class MusicWidget(QMainWindow):
             ),
             0,
         )
-        # список видео этой папки - в результатах, чтобы было видно, что есть
-        self.list_results.clear()
-        for video_path in self._local_video_queue:
-            self.list_results.add_song(
-                Song(
-                    video_id=f"localvideo:{video_path}",
-                    title=Path(video_path).stem,
-                    artists=folder.name,
-                    source="local",
-                    source_url=video_path,
-                )
-            )
+        # список видео этой папки - в результатах, чтобы было видно, что есть;
+        # фоновая проба дорожек добавит бейджи RU и включит чип-фильтр
         self._set_results_filter("")
+        self._showing_local_videos = True
+        self._local_dub_badges = {}
+        self.btn_dub_only.setVisible(True)
+        self._render_local_video_list()
+        self._local_dub_worker = LocalDubWorker(self._local_video_queue)
+        self._local_dub_worker.done.connect(self._on_local_dub_ready)
+        self._track_worker(self._local_dub_worker)
+        self._local_dub_worker.start()
         self._play_local_video_at(self._local_video_index)
 
     def _crop_cache_key(self, path: str) -> str:

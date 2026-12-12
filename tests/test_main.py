@@ -3822,3 +3822,53 @@ def test_get_watch_playlist_radio_uses_radio_flag():
     service.yt.get_watch_playlist.assert_called_once_with(
         videoId="same", limit=10, radio=True
     )
+
+
+def test_dub_badge_from_ffprobe_streams() -> None:
+    streams = [
+        {"codec_type": "video", "codec_name": "h264", "tags": {}},
+        {
+            "codec_type": "audio",
+            "codec_name": "aac",
+            "channels": 2,
+            "disposition": {"default": 1},
+            "tags": {"language": "en", "title": "English"},
+        },
+        {
+            "codec_type": "audio",
+            "codec_name": "ac3",
+            "channels": 6,
+            "disposition": {"default": 0},
+            "tags": {"language": "rus", "title": "Русский (дубляж)"},
+        },
+        {
+            "codec_type": "audio",
+            "codec_name": "aac",
+            "channels": 2,
+            "disposition": {"default": 0},
+            "tags": {"language": "ru", "title": "Russian commentary"},
+        },
+    ]
+    tracks = main.audio_tracks_from_ffprobe(streams)
+    assert len(tracks) == 3
+    assert main.dub_badge(tracks) == "RU · Дубляж · 5.1"
+    best = main.best_ru_audio_track(tracks)
+    assert best is not None and best["title"] == "Русский (дубляж)"
+
+
+def test_dub_badge_no_ru_and_plain_ru() -> None:
+    en_only = [
+        {"codec_type": "audio", "codec_name": "aac", "channels": 2,
+         "disposition": {}, "tags": {"language": "en", "title": "English"}}
+    ]
+    assert main.dub_badge(main.audio_tracks_from_ffprobe(en_only)) == ""
+    plain_ru = [
+        {"codec_type": "audio", "codec_name": "aac", "channels": 2,
+         "disposition": {}, "tags": {"language": "ru-RU", "title": "Russian"}}
+    ]
+    assert main.dub_badge(main.audio_tracks_from_ffprobe(plain_ru)) == "RU"
+    multi = [
+        {"codec_type": "audio", "codec_name": "aac", "channels": 2,
+         "disposition": {}, "tags": {"language": "und", "title": "Русский многоголосый"}}
+    ]
+    assert main.dub_badge(main.audio_tracks_from_ffprobe(multi)) == "RU · многоголосый"
