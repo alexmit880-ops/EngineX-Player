@@ -3611,6 +3611,7 @@ def mpv_launch_args(
         f"--audio-channels={audio_channels}",
         "--alang=ru,orig,en",
         "--slang=ru,orig,en",
+        "--subs-with-matching-audio=forced",
         "--hwdec=auto-safe",
         "--cache=yes",
         "--demuxer-max-bytes=64MiB",

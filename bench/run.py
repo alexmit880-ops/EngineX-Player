@@ -52,10 +52,11 @@ def _env_header(ctx: Ctx) -> dict:
 
 
 def _load_checks(suite: str):
-    from bench.suites import audio, perf, reliability, subs, video
+    from bench.suites import audio, dub, perf, reliability, subs, video
 
     modules = {
         "audio": audio,
+        "dub": dub,
         "video": video,
         "subs": subs,
         "reliability": reliability,
@@ -76,7 +77,7 @@ def main(argv: list[str] | None = None) -> int:
     runp.add_argument(
         "--suite",
         default="all",
-        choices=["audio", "video", "subs", "reliability", "perf", "all"],
+        choices=["audio", "video", "subs", "reliability", "perf", "dub", "all"],
     )
     runp.add_argument("--quick", action="store_true")
     runp.add_argument("--only", default="")
