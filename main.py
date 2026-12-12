@@ -3528,6 +3528,8 @@ def _norm_title(t) -> str:
 
 
 def _dub_keywords_score(title) -> int:
+    import re
+
     t = str(title or "").lower()
     score = 0
     if "дубляж" in t or "dub" in t or "лицензи" in t:
