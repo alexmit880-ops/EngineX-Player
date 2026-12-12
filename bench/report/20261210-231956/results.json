@@ -1,0 +1,25 @@
+{
+  "environment": {
+    "commit": "999265dc7cfa346499be507890debe29d70658ee",
+    "python": "3.11.9",
+    "mpv": "mpv v0.42.0-3-g902818753 Copyright В© 2000-2026 mpv/MPlayer/mplayer2 projects",
+    "ffmpeg": "ffmpeg version 9.1-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+    "ffprobe": "ffprobe version 9.1-essentials_build-www.gyan.dev Copyright (c) 2007-2026 the FFmpeg developers",
+    "generated_at": "2026-12-10T23:19:56"
+  },
+  "results": [
+    {
+      "id": "A8",
+      "title": "DRC AC-3",
+      "status": "FAIL",
+      "level": "MEASURED",
+      "measured": "каналы FL,FR,FC,LFE,BL,BR; RMS drc0 [np.float64(-16.4), np.float64(-16.4), np.float64(-30.7), np.float64(-20.3), np.float64(-19.1), np.float64(-19.1)]; diff drc1-drc0 дБ [np.float64(-11.18), np.float64(-11.49), np.float64(-2.19), np.float64(-13.14), np.float64(-13.11), np.float64(-13.12)]; средний модуль 10.71 дБ; пики 0.46/-7.76 дБFS",
+      "threshold": "средний модуль разницы RMS ≥1 дБ; без клиппинга (пики ≤0 дБFS)",
+      "unit": "дБ",
+      "command": "mpv ao=pcm, --ad-lavc-o=drc_scale=0.0/1.0, --end=35, сегмент 2-32с",
+      "artifacts": [],
+      "notes": "Настоящий AC-3 с dynrng: tos_surround51.ac3 (официальная дорожка Tears of Steel, Dolby Digital 5.1 448 кбит/с). Проводка опции в коде: main.py apply_mpv_audio (ad-lavc-o drc_scale 0.0/0.5/1.0).",
+      "classification": "LIMITATION"
+    }
+  ]
+}

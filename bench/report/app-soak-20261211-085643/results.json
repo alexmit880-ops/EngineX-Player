@@ -3,17 +3,17 @@
     {
       "id": "P1-APP",
       "title": "Приложение целиком (GUI-навигация, offscreen)",
-      "status": "INCONCLUSIVE",
+      "status": "FAIL",
       "level": "MEASURED",
-      "measured": "прогон оборвался на 32 мин из 60 (крэш mpv 0xC0000409 на видео-шаге, video.log 09:28:33); RSS приложения 101.9 -> 154.3 МБ, тренд +1.62 МБ/мин (линейный, без плато); handles 599 -> 596; mpv-ребёнок RSS стабилен ~65-68 МБ",
-      "threshold": "RSS дрейф ≤10%, handles ≤15%, без ошибок навигации (полный час)",
+      "measured": "длительность 60.0 мин, сэмплов 60, шагов 299, ошибок 0; дрейф RSS 81.30142109199699, handles 0.46744574290483387",
+      "threshold": "RSS дрейф ≤10%, handles ≤15%, без ошибок навигации",
       "unit": "%",
-      "command": "python -m bench soak --minutes 60 (offscreen MusicWidget), пост-хок запись",
-      "notes": "Прогон прерван нативным крэшем mpv-ребёнка (0xC0000409) во время видео-шага; приложение успело уйти в аудио-fallback (video.log), но процесс soak завершился с кодом 1 без results.json — запись составлена пост-хок по samples.jsonl. Линейный рост RSS приложения ~+1.6 МБ/мин при стабильных handles/threads и стабильном RSS ребёнка — отдельная находка для разбора (кэши обложек/миниатюр?), нужен повтор с диагностикой.",
-      "classification": "UNKNOWN",
+      "command": "python -m bench soak --minutes 60 (offscreen MusicWidget)",
       "artifacts": [
-        "bench\\report\\app-soak-20261211-085643\\samples.jsonl"
-      ]
+        "C:\\Users\\btc\\youtube_music_widget\\bench\\report\\app-soak-20261211-085643\\samples.jsonl"
+      ],
+      "notes": "Сэмплы: C:\\Users\\btc\\youtube_music_widget\\bench\\report\\app-soak-20261211-085643\\samples.jsonl. Цикл 12с: аудио, пауза, видео, компакт, театр, стоп, IPTV, фильтры; дети mpv — в samples.jsonl. Ошибки: нет",
+      "classification": "DEFECT"
     }
   ]
 }

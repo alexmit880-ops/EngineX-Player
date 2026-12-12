@@ -3511,6 +3511,78 @@ def apply_mpv_audio(
         engine.set_audio_channels("auto")
 
 
+def normalize_lang(raw) -> str:
+    """Язык дорожки -> канонический короткий код (ru/en/...), und -> ""."""
+    s = str(raw or "").strip().lower()
+    if not s or s in ("und", "unknown", "zxx"):
+        return ""
+    if s.startswith("ru") or s in ("rus",) or "russian" in s or "русск" in s:
+        return "ru"
+    if s.startswith("en") or "english" in s:
+        return "en"
+    return s[:2] if len(s) >= 2 and s[:2].isalpha() else s
+
+
+def _norm_title(t) -> str:
+    return " ".join(str(t or "").lower().split())
+
+
+def _dub_keywords_score(title) -> int:
+    t = str(title or "").lower()
+    score = 0
+    if "дубляж" in t or "dub" in t or "лицензи" in t:
+        score += 300
+    if "многоголос" in t:
+        score += 200
+    if "одноголос" in t:
+        score += 100
+    if "описательн" in t or "audio descri" in t or re.search(r"\bad\b", t):
+        score -= 500
+    if "comment" in t or "коммент" in t:
+        score -= 500
+    return score
+
+
+def audio_track_score(track: dict, memory=None) -> int:
+    """Рейтинг аудиодорожки: русская озвучка прежде всего."""
+    lang = normalize_lang(track.get("lang"))
+    title = str(track.get("title") or "")
+    score = _dub_keywords_score(title)
+    if lang == "ru":
+        score += 1000
+    elif "русск" in title.lower() or "russian" in title.lower():
+        score += 800
+    if memory and lang == memory[0] and _norm_title(title) == memory[1] and memory[1]:
+        score += 10000
+    channels = int(track.get("demux-channel-count") or track.get("channels") or 0)
+    if channels > 2:
+        score += (channels - 2) * 10
+    codec = str(track.get("codec") or "").lower()
+    if codec in ("ac3", "eac3"):
+        score += 30
+    elif codec == "aac":
+        score += 10
+    if track.get("default"):
+        score += 5
+    return score
+
+
+def dub_series_key(source: str) -> str:
+    """Ключ памяти выбора дорожки: папка сериала или хост+первый сегмент URL."""
+    s = str(source or "")
+    if s.startswith(("http://", "https://")):
+        try:
+            from urllib.parse import urlparse
+
+            parsed = urlparse(s)
+            first = parsed.path.split("/")[1] if len(parsed.path.split("/")) > 1 else ""
+            return f"{parsed.netloc}/{first}"[:90]
+        except Exception:
+            return s[:60]
+    norm = s.replace("\\", "/")
+    return norm.rsplit("/", 2)[0] if "/" in norm else norm
+
+
 def mpv_launch_args(
     exe: str,
     hwnd: Optional[int],
@@ -3535,6 +3607,8 @@ def mpv_launch_args(
         f"--input-ipc-server={pipe}",
         f"--volume={int(volume)}",
         f"--audio-channels={audio_channels}",
+        "--alang=ru,orig,en",
+        "--slang=ru,orig,en",
         "--hwdec=auto-safe",
         "--cache=yes",
         "--demuxer-max-bytes=64MiB",
@@ -4774,7 +4848,20 @@ def pick_stream_formats(
             int(f.get("height") or 0),
         ),
     )
-    audio = max(audios, key=lambda f: float(f.get("abr") or 0))
+
+    def _audio_pick_key(f: dict) -> tuple:
+        mapped = {
+            "lang": f.get("language") or "",
+            "title": f.get("title") or f.get("format_note") or "",
+            "codec": f.get("acodec") or "",
+            "channels": f.get("audio_channels") or f.get("channels") or 0,
+        }
+        score = audio_track_score(mapped)
+        if str(f.get("format_id") or "").endswith("-drc"):
+            score -= 50
+        return (score, float(f.get("abr") or 0))
+
+    audio = max(audios, key=_audio_pick_key)
     return str(video["url"]), str(audio["url"])
 
 
@@ -5526,7 +5613,18 @@ def pick_url_media(info: dict) -> Optional[dict]:
         if videos
         else None
     )
-    audio = max(audios, key=lambda f: float(f.get("abr") or 0)) if audios else None
+    audio = (
+        max(
+            audios,
+            key=lambda f: (
+                1 if normalize_lang(f.get("language")) == "ru" else 0,
+                0 if str(f.get("format_id") or "").endswith("-drc") else 1,
+                float(f.get("abr") or 0),
+            ),
+        )
+        if audios
+        else None
+    )
     if video is None and audio is None:
         # прогрессивный формат «видео+звук одним потоком»
         best = max(formats, key=lambda f: int(f.get("height") or 0))
@@ -8492,7 +8590,9 @@ class MpvEngine(QObject):
         self._send(["observe_property", 15, "audio-params"])
         # буферизация видна пользователю и не считается «зависанием»
         self._send(["observe_property", 16, "paused-for-cache"])
+        self._send(["observe_property", 17, "aid"])
         self._pending_audio = audio_source or ""
+        self._current_source = source
         command = ["loadfile", source, "append" if append else "replace"]
         self._send(command)
 
@@ -8565,6 +8665,73 @@ class MpvEngine(QObject):
         return self._duration_ms
 
     # ----- статус и события -----
+    def _dub_memory_get(self):
+        try:
+            key = dub_series_key(getattr(self, "_current_source", ""))
+            raw = QSettings("SubQ", "YouTubeMusicWidget").value(f"dub_mem::{key}", "")
+            if raw:
+                vals = json.loads(raw)
+                if isinstance(vals, list) and len(vals) == 2:
+                    return (str(vals[0]), str(vals[1]))
+        except Exception:
+            pass
+        return None
+
+    def _dub_memory_put(self, track, key=None) -> None:
+        try:
+            if key is None:
+                key = dub_series_key(getattr(self, "_current_source", ""))
+            val = json.dumps(
+                [
+                    normalize_lang(track.get("lang")),
+                    _norm_title(track.get("title") or ""),
+                ],
+                ensure_ascii=False,
+            )
+            QSettings("SubQ", "YouTubeMusicWidget").setValue(f"dub_mem::{key}", val)
+        except Exception:
+            pass
+
+    def _apply_dub_preference(self, tracks) -> None:
+        try:
+            self._last_tracks = tracks
+            audios = [t for t in tracks if t.get("type") == "audio"]
+            if not audios:
+                return
+            key = dub_series_key(getattr(self, "_current_source", ""))
+            mem = self._dub_memory_get()
+            best = max(audios, key=lambda t: audio_track_score(t, mem))
+            best_id = best.get("id")
+            current = next((t for t in audios if t.get("selected")), None)
+            self._dub_pick_id = best_id
+            if best_id is not None and (
+                current is None or current.get("id") != best_id
+            ):
+                log_video(
+                    f"mpv dub pick aid={best_id} lang={best.get('lang')} "
+                    f"title={best.get('title')}"
+                )
+                self._send(["set_property", "aid", best_id])
+                self._dub_memory_put(best, key)
+            subs = [t for t in tracks if t.get("type") == "sub"]
+            if not subs:
+                return
+            if any(
+                str(t.get("external-filename") or "").lower().endswith((".ass", ".srt"))
+                for t in subs
+            ):
+                return
+            ru_subs = [t for t in subs if normalize_lang(t.get("lang")) == "ru"]
+            if normalize_lang(best.get("lang")) == "ru":
+                forced = [t for t in ru_subs if t.get("forced")]
+                self._send(
+                    ["set_property", "sid", forced[0].get("id") if forced else "no"]
+                )
+            elif ru_subs:
+                self._send(["set_property", "sid", ru_subs[0].get("id")])
+        except Exception as exc:
+            log_video(f"dub preference failed: {exc}")
+
     def _request_status(self) -> None:
         self._send(["get_property", "time-pos"], request_id=1)
         self._send(["get_property", "duration"], request_id=2)
@@ -8646,6 +8813,7 @@ class MpvEngine(QObject):
                         track.get("demux-channel-count") or track.get("channels") or 0
                     )
             self._source_channels = channels
+            self._apply_dub_preference(payload["data"])
             log_video(f"mpv source audio channels={channels}")
             self.audio_params_changed.emit(channels)
         elif request == 6 and isinstance(payload.get("data"), dict):
@@ -8698,6 +8866,13 @@ class MpvEngine(QObject):
             value = payload.get("data")
             if value is not None:
                 self.playlist_pos_changed.emit(int(value))
+        elif event == "property-change" and payload.get("name") == "aid":
+            aid_val = payload.get("data")
+            if aid_val is not None and aid_val != getattr(self, "_dub_pick_id", None):
+                for tr in getattr(self, "_last_tracks", []) or []:
+                    if tr.get("id") == aid_val and tr.get("type") == "audio":
+                        self._dub_memory_put(tr)
+                        break
         elif event == "property-change" and payload.get("name") == "metadata":
             data = payload.get("data") or {}
             title = str(data.get("icy-title") or data.get("StreamTitle") or "").strip()

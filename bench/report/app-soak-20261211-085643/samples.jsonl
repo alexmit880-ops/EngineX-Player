@@ -31,3 +31,30 @@
 {"t": 1801, "rss_mb": 151.3, "handles": 600, "threads": 25, "children_rss_mb": {"30572": 67.1}}
 {"t": 1861, "rss_mb": 152.8, "handles": 588, "threads": 21, "children_rss_mb": {"30572": 67.7}}
 {"t": 1921, "rss_mb": 154.3, "handles": 603, "threads": 26, "children_rss_mb": {"30572": 67.2}}
+{"t": 1981, "rss_mb": 160.4, "handles": 603, "threads": 26, "children_rss_mb": {"30572": 67.3}}
+{"t": 2041, "rss_mb": 156.7, "handles": 588, "threads": 21, "children_rss_mb": {"30572": 67.7}}
+{"t": 2101, "rss_mb": 159.5, "handles": 606, "threads": 27, "children_rss_mb": {"30572": 67.5}}
+{"t": 2161, "rss_mb": 165.8, "handles": 600, "threads": 25, "children_rss_mb": {"30572": 67.5}}
+{"t": 2221, "rss_mb": 161.5, "handles": 588, "threads": 21, "children_rss_mb": {"30572": 68.1}}
+{"t": 2281, "rss_mb": 163.2, "handles": 603, "threads": 26, "children_rss_mb": {"30572": 67.4}}
+{"t": 2341, "rss_mb": 164.9, "handles": 588, "threads": 21, "children_rss_mb": {"30572": 67.7}}
+{"t": 2401, "rss_mb": 166.5, "handles": 603, "threads": 26, "children_rss_mb": {"30572": 67.3}}
+{"t": 2461, "rss_mb": 173.4, "handles": 600, "threads": 25, "children_rss_mb": {"30572": 67.4}}
+{"t": 2521, "rss_mb": 168.9, "handles": 588, "threads": 21, "children_rss_mb": {"30572": 68.0}}
+{"t": 2581, "rss_mb": 171.4, "handles": 612, "threads": 26, "children_rss_mb": {"30572": 67.4}}
+{"t": 2641, "rss_mb": 178.1, "handles": 603, "threads": 26, "children_rss_mb": {"30572": 67.5}}
+{"t": 2701, "rss_mb": 174.3, "handles": 588, "threads": 21, "children_rss_mb": {"30572": 74.8}}
+{"t": 2761, "rss_mb": 175.7, "handles": 600, "threads": 25, "children_rss_mb": {"30572": 67.7}}
+{"t": 2821, "rss_mb": 178.2, "handles": 597, "threads": 21, "children_rss_mb": {"30572": 68.1}}
+{"t": 2881, "rss_mb": 179.0, "handles": 600, "threads": 25, "children_rss_mb": {"30572": 67.9}}
+{"t": 2941, "rss_mb": 185.3, "handles": 603, "threads": 26, "children_rss_mb": {"30572": 67.7}}
+{"t": 3001, "rss_mb": 181.0, "handles": 588, "threads": 21, "children_rss_mb": {"30572": 68.3}}
+{"t": 3061, "rss_mb": 182.8, "handles": 612, "threads": 26, "children_rss_mb": {"30572": 67.8}}
+{"t": 3121, "rss_mb": 190.6, "handles": 600, "threads": 25, "children_rss_mb": {"30572": 67.9}}
+{"t": 3181, "rss_mb": 186.3, "handles": 588, "threads": 21, "children_rss_mb": {"30572": 166.3}}
+{"t": 3241, "rss_mb": 189.3, "handles": 603, "threads": 26, "children_rss_mb": {"30572": 67.8}}
+{"t": 3301, "rss_mb": 190.6, "handles": 597, "threads": 21, "children_rss_mb": {"30572": 68.5, "23476": 0.0}}
+{"t": 3361, "rss_mb": 191.1, "handles": 603, "threads": 26, "children_rss_mb": {"30572": 68.0}}
+{"t": 3421, "rss_mb": 197.6, "handles": 606, "threads": 27, "children_rss_mb": {"30572": 67.8}}
+{"t": 3481, "rss_mb": 193.9, "handles": 588, "threads": 21, "children_rss_mb": {"30572": 68.5}}
+{"t": 3542, "rss_mb": 196.4, "handles": 615, "threads": 27, "children_rss_mb": {"30572": 67.8, "420": 99.2}}

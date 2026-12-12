@@ -1,0 +1,48 @@
+=== фаза idle (120с) ===
+RSS 103.2 -> 103.1 МБ, наклон -0.05 МБ/мин
+  рост типов объектов (>20): tuple+469
+  tracemalloc top:
+    32 КиБ  C:\Users\btc\youtube_music_widget\main.py:2765
+    -16 КиБ  C:\Users\btc\youtube_music_widget\_leak_hunt.py:31
+    15 КиБ  C:\Users\btc\youtube_music_widget\main.py:2768
+    14 КиБ  C:\Users\btc\AppData\Local\Programs\Python\Python311\Lib\collections\__init__.py:690
+    9 КиБ  C:\Users\btc\youtube_music_widget\main.py:2786
+    4 КиБ  C:\Users\btc\youtube_music_widget\main.py:2773
+    3 КиБ  <frozen abc>:123
+    3 КиБ  C:\Users\btc\youtube_music_widget\_leak_hunt.py:37
+=== фаза audio-loop (120с) ===
+RSS 103.3 -> 103.8 МБ, наклон +0.12 МБ/мин
+  рост типов объектов (>20): methoddescriptor+96
+  tracemalloc top:
+    -29 КиБ  C:\Users\btc\youtube_music_widget\_leak_hunt.py:90
+    14 КиБ  C:\Users\btc\youtube_music_widget\main.py:8213
+    13 КиБ  C:\Users\btc\AppData\Local\Programs\Python\Python311\Lib\collections\__init__.py:690
+    8 КиБ  C:\Users\btc\AppData\Local\Programs\Python\Python311\Lib\enum.py:562
+    8 КиБ  C:\Users\btc\AppData\Local\Programs\Python\Python311\Lib\enum.py:257
+    3 КиБ  C:\Users\btc\youtube_music_widget\_leak_hunt.py:37
+    3 КиБ  C:\Users\btc\AppData\Local\Programs\Python\Python311\Lib\enum.py:839
+    -3 КиБ  C:\Users\btc\AppData\Local\Programs\Python\Python311\Lib\tracemalloc.py:115
+=== фаза video-loop (150с) ===
+RSS 105.0 -> 112.2 МБ, наклон +1.46 МБ/мин
+  рост типов объектов (>20): methoddescriptor+137, dict+52, ReferenceType+51, builtin_function_or_method+42, list+29
+  tracemalloc top:
+    103 КиБ  C:\Users\btc\youtube_music_widget\main.py:1751
+    33 КиБ  C:\Users\btc\youtube_music_widget\main.py:10006
+    -32 КиБ  C:\Users\btc\youtube_music_widget\main.py:2765
+    -29 КиБ  C:\Users\btc\youtube_music_widget\_leak_hunt.py:90
+    22 КиБ  C:\Users\btc\AppData\Local\Programs\Python\Python311\Lib\enum.py:562
+    14 КиБ  <frozen abc>:123
+    13 КиБ  C:\Users\btc\AppData\Local\Programs\Python\Python311\Lib\collections\__init__.py:690
+    9 КиБ  C:\Users\btc\youtube_music_widget\main.py:9618
+=== фаза toggles (120с) ===
+RSS 111.6 -> 111.2 МБ, наклон +1.08 МБ/мин
+  рост типов объектов (>20): Preset+169, Type+52, methoddescriptor+48, tuple+23
+  tracemalloc top:
+    32 КиБ  C:\Users\btc\youtube_music_widget\_leak_hunt.py:65
+    -32 КиБ  C:\Users\btc\youtube_music_widget\main.py:10006
+    31 КиБ  C:\Users\btc\AppData\Local\Programs\Python\Python311\Lib\enum.py:257
+    -30 КиБ  C:\Users\btc\youtube_music_widget\_leak_hunt.py:90
+    18 КиБ  C:\Users\btc\AppData\Local\Programs\Python\Python311\Lib\enum.py:839
+    13 КиБ  C:\Users\btc\youtube_music_widget\main.py:9026
+    -13 КиБ  C:\Users\btc\AppData\Local\Programs\Python\Python311\Lib\tracemalloc.py:115
+    13 КиБ  C:\Users\btc\AppData\Local\Programs\Python\Python311\Lib\collections\__init__.py:690
