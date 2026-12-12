@@ -3872,3 +3872,38 @@ def test_dub_badge_no_ru_and_plain_ru() -> None:
          "disposition": {}, "tags": {"language": "und", "title": "Русский многоголосый"}}
     ]
     assert main.dub_badge(main.audio_tracks_from_ffprobe(multi)) == "RU · многоголосый"
+
+
+def test_alive_stations_limit_stops_early():
+    """С limit пробы останавливаются, как только живых достаточно."""
+    stations = [{"url": f"http://x/{i}", "name": f"S{i}"} for i in range(20)]
+    probed = []
+
+    def fake_probe(url):
+        probed.append(url)
+        return int(url.rsplit("/", 1)[1]) % 2 == 0
+
+    out = main.alive_stations(stations, probe=fake_probe, workers=2, limit=3)
+    assert [s["name"] for s in out] == ["S0", "S2", "S4"]
+    assert len(probed) < 20
+
+
+def test_fetch_station_catalog_oversamples_and_caps_ru(monkeypatch):
+    """Каталог: запрос с запасом 3x, в каждой группе ровно limit живых."""
+    limits = []
+
+    def fake_fetch(limit, country=""):
+        limits.append((limit, country))
+        tag = "ru" if country else "w"
+        return [
+            {"url": f"http://x/{tag}/{i}", "name": f"{tag}{i}"} for i in range(limit)
+        ]
+
+    monkeypatch.setattr(main, "fetch_radio_stations", fake_fetch)
+    monkeypatch.setattr(
+        main, "probe_station", lambda url: int(url.rsplit("/", 1)[1]) % 3 != 0
+    )
+    out = main.fetch_station_catalog(limit_world=10, limit_ru=40)
+    assert limits == [(30, ""), (120, "Russia")]
+    assert sum(1 for s in out if s["url"].startswith("http://x/ru/")) == 40
+    assert sum(1 for s in out if s["url"].startswith("http://x/w/")) == 10

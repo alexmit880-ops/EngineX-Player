@@ -1328,6 +1328,12 @@ def parse_radio_stations(raw) -> list[dict]:
         name = (item.get("name") or "").strip()
         if not url or not name:
             continue
+        try:
+            bitrate = int(item.get("bitrate") or 0)
+        except (TypeError, ValueError):
+            bitrate = 0
+        if 0 < bitrate < 64:
+            continue
         lowered = url.lower()
         # HLS-плейлисты отсекаем; остальное проверит живая проверка потока
         if ".m3u8" in lowered or "hls" in lowered:
@@ -1405,28 +1411,52 @@ def probe_station(url: str, timeout: float = 5) -> bool:
         return False
 
 
-def alive_stations(stations: list[dict], probe=None, workers: int = 12) -> list[dict]:
-    """Оставляет только станции, которые отвечают аудио-потоком."""
+def alive_stations(
+    stations: list[dict], probe=None, workers: int = 12, limit: int = 0
+) -> list[dict]:
+    """Оставляет только станции, которые отвечают аудио-потоком.
+
+    limit > 0: останавливается, как только наберется limit живых
+    (пробы идут пачками по workers*2, список может быть с запасом).
+    """
     if not stations:
         return []
     check = probe or probe_station
     from concurrent.futures import ThreadPoolExecutor
 
+    if limit and limit > 0:
+        alive: list[dict] = []
+        idx = 0
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            while len(alive) < limit and idx < len(stations):
+                chunk = stations[idx : idx + max(1, workers) * 2]
+                idx += len(chunk)
+                results = list(
+                    pool.map(lambda st: check(st.get("url", "")), chunk)
+                )
+                alive.extend(
+                    st for st, ok in zip(chunk, results, strict=False) if ok
+                )
+        return alive[:limit]
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         results = list(pool.map(lambda st: check(st.get("url", "")), stations))
     return [st for st, ok in zip(stations, results, strict=False) if ok]
 
 
 def fetch_station_catalog(limit_world: int = 40, limit_ru: int = 40) -> list[dict]:
-    """Лучшие мировые + российские станции, только живые."""
+    """Лучшие мировые + российские станции, только живые.
+
+    Запрашиваем с запасом 3x и добираем до limit живых в каждой группе,
+    иначе мёртвые/низкобитрейтные выедали список (русских оставалось мало).
+    """
     groups: list[list[dict]] = []
     for country, limit in (("", limit_world), ("Russia", limit_ru)):
         try:
-            groups.append(fetch_radio_stations(limit, country))
+            fetched = fetch_radio_stations(limit * 3, country)
         except Exception:
-            continue
-    merged = merge_stations(*groups)
-    return alive_stations(merged)
+            fetched = []
+        groups.append(alive_stations(fetched, limit=limit))
+    return merge_stations(*groups)
 
 
 def scan_audio_files(folder: str) -> list[Path]:
