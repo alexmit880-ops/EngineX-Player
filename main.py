@@ -3355,6 +3355,8 @@ def mpv_audio_chain(
     upmix_mode: str = "auto",
     compressor: str = "",
     pre_gain_db: Optional[float] = None,
+    dialogue_boost_db: float = 0.0,
+    dialogue_presence_db: float = 0.0,
 ) -> str:
     """Строка af для mpv.
 
@@ -3363,14 +3365,17 @@ def mpv_audio_chain(
     Профили stereowiden/crossfeed в 5.1 не применяются: они для стерео/наушников.
     """
     gain_filter = f"volume={pre_gain_db:.2f}dB" if pre_gain_db is not None else ""
-    # порядок: DRC -> усиление по измерению -> апмикс -> калибровка -> лимитер
+    dlg = dialogue_graph(source_channels, dialogue_boost_db, dialogue_presence_db)
+    dlg_parts = [gg for gg in (dlg, DIALOGUE_COMPRESSOR if dlg else "") if gg]
+    # порядок: DRC -> усиление по измерению -> диалоги -> апмикс -> калибровка -> лимитер
     if not surround:
-        if not compressor and not gain_filter:
+        if not compressor and not gain_filter and not dlg:
             return profile_filter
-        parts = [pp for pp in (compressor, gain_filter, profile_filter) if pp]
+        parts = [compressor, gain_filter, *dlg_parts, profile_filter]
+        parts = [pp for pp in parts if pp]
         parts.append(f"alimiter=limit={limiter}:level=0:latency=1")
         return "lavfi=[" + ",".join(parts) + "]"
-    parts = [pp for pp in (compressor, gain_filter) if pp]
+    parts = [pp for pp in (compressor, gain_filter, *dlg_parts) if pp]
     parts += _surround_parts(
         source_channels, upmix_mode, dist_m, trim_db, center_boost_db
     )
@@ -3438,6 +3443,49 @@ def governor_decide(
     return step, healthy_streak
 
 
+DIALOGUE_COMPRESSOR = (
+    "acompressor=threshold=0.25:ratio=2:attack=10:release=250:makeup=1:detection=rms"
+)
+
+
+def dialogue_boost_for(rec, mode: str) -> tuple[float, float]:
+    """(буст центра дБ, presence дБ) режима «Диалоги» по анализу дорожки.
+
+    auto: только когда анализ помечает «тихие диалоги»; буст 3-6 dB по
+    разнице фронт/центр. on: всегда (по разнице, если есть). off: ничего.
+    """
+    if mode == "off":
+        return 0.0, 0.0
+    gap = dialogue_gap(rec)
+    if mode == "auto" and (rec is None or not quiet_dialogue_flag(rec)):
+        return 0.0, 0.0
+    boost = 4.0 if gap is None else min(6.0, max(3.0, gap))
+    return round(float(boost), 2), 2.5
+
+
+def dialogue_graph(channels: int, boost_db: float, presence_db: float) -> str:
+    """Граф усиления центра: 5.1 - split/join с presence-EQ; стерео - подъём середины."""
+    if boost_db <= 0 and presence_db <= 0:
+        return ""
+    if channels >= 3:
+        cen = "pan=mono|c0=c2"
+        if presence_db > 0:
+            cen += f",equalizer=f=2500:t=q:w=1:g={presence_db:g}"
+        cen += f",volume={boost_db:.2f}dB"
+        rest = "pan=5.1|FL=FL|FR=FR|FC=0*FC|LFE=LFE|BL=BL|BR=BR"
+        join = (
+            "join=inputs=2:channel_layout=5.1"
+            ":map=1.0-FL|1.1-FR|0.0-FC|1.3-LFE|1.4-BL|1.5-BR"
+        )
+        return (
+            f"asplit=2[dg_main][dg_cen0];[dg_cen0]{cen}[dg_cen];"
+            f"[dg_main]{rest}[dg_rest];[dg_cen][dg_rest]{join}"
+        )
+    gain = 10 ** (boost_db / 20.0)
+    a = (gain - 1.0) / 2.0
+    return f"pan=stereo|c0={1.0 + a:.4f}*c0+{a:.4f}*c1|c1={a:.4f}*c0+{1.0 + a:.4f}*c1"
+
+
 def music_norm_filter(mode: str = "loudnorm", gain_db: Optional[float] = None) -> str:
     """Нормализация громкости музыки: '' | loudnorm | dynaudnorm | twopass.
 
@@ -3485,6 +3533,8 @@ def mpv_music_chain(
     normalize: str = "loudnorm",
     compressor: str = "",
     loudness_gain_db: Optional[float] = None,
+    dialogue_boost_db: float = 0.0,
+    dialogue_presence_db: float = 0.0,
 ) -> str:
     """Цепочка для музыки из оригинала: EQ, нормализация, профиль/5.1, лимитер.
 
@@ -3497,6 +3547,14 @@ def mpv_music_chain(
     norm = music_norm_filter(normalize, loudness_gain_db)
     if norm:
         parts.append(norm)
+    dlg = dialogue_graph(
+        source_channels if source_channels > 0 else 2,
+        dialogue_boost_db,
+        dialogue_presence_db,
+    )
+    if dlg:
+        parts.append(dlg)
+        parts.append(DIALOGUE_COMPRESSOR)
     if surround:
         parts += _surround_parts(
             source_channels, "auto", dist_m, trim_db, center_boost_db
@@ -3510,7 +3568,12 @@ def mpv_music_chain(
 
 
 def apply_mpv_audio(
-    engine, settings, source_channels: int, music: bool = False, local_path: str = "", track_ordinal: Optional[int] = None
+    engine,
+    settings,
+    source_channels: int,
+    music: bool = False,
+    local_path: str = "",
+    track_ordinal: Optional[int] = None,
 ) -> None:
     """Применяет профиль/5.1/калибровку/DRC к mpv-движку (видео или музыке)."""
     profile = str(settings.value("audio_profile", "stereo") or "stereo")
@@ -3526,6 +3589,7 @@ def apply_mpv_audio(
     compressor = "" if codec in ("ac3", "eac3") else _drc_compressor_filter(drc)
     dist, trim, center = load_calibration(settings)
     loud_gain: Optional[float] = None
+    rec = None
     if (
         local_path
         and not str(local_path).startswith(("http://", "https://"))
@@ -3543,6 +3607,14 @@ def apply_mpv_audio(
             loud_gain = linear_gain_db(rec["integrated"], rec["true_peak"], target)
         else:
             loud_gain = loudness_gain_for(str(local_path), target)
+    dlg_boost, dlg_presence = 0.0, 0.0
+    if local_path and not str(local_path).startswith(("http://", "https://")):
+        dlg_rec = rec
+        if dlg_rec is None:
+            dlg_rec = best_track_analysis(str(local_path))
+        dlg_boost, dlg_presence = dialogue_boost_for(
+            dlg_rec, str(settings.value("dialogue_mode", "auto") or "auto")
+        )
     if music:
         # оригинал без MP3: EQ/громкость/профиль переносим в mpv
         norm = str(settings.value("music_norm", "loudnorm") or "loudnorm")
@@ -3557,6 +3629,8 @@ def apply_mpv_audio(
                 normalize=norm,
                 compressor=compressor,
                 loudness_gain_db=loud_gain,
+                dialogue_boost_db=dlg_boost,
+                dialogue_presence_db=dlg_presence,
             )
         )
         engine.set_audio_channels("5.1" if surround else "auto")
@@ -3574,6 +3648,8 @@ def apply_mpv_audio(
                 upmix_mode=upmix,
                 compressor=compressor,
                 pre_gain_db=loud_gain,
+                dialogue_boost_db=dlg_boost,
+                dialogue_presence_db=dlg_presence,
             )
         )
         engine.set_audio_channels("5.1")
@@ -3586,8 +3662,10 @@ def apply_mpv_audio(
                 mpv_audio_filter(profile),
                 compressor=compressor,
                 pre_gain_db=loud_gain,
+                dialogue_boost_db=dlg_boost,
+                dialogue_presence_db=dlg_presence,
             )
-            if compressor or loud_gain is not None
+            if compressor or loud_gain is not None or dlg_boost > 0
             else mpv_audio_filter(profile)
         )
         engine.set_audio_channels("auto")
@@ -4017,11 +4095,24 @@ def analyze_track(path, meta, has_video: bool = False) -> Optional[dict]:
             " title, has_video, analyzer_version)"
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
-                rec["path"], rec["stream_index"], rec["ordinal"], rec["size"],
-                rec["mtime"], rec["integrated"], rec["true_peak"], rec["lra"],
-                rec["thresh"], rec["offset"], rec["center_i"], rec["fronts_i"],
-                rec["codec"], rec["channels"], rec["lang"], rec["title"],
-                rec["has_video"], rec["analyzer_version"],
+                rec["path"],
+                rec["stream_index"],
+                rec["ordinal"],
+                rec["size"],
+                rec["mtime"],
+                rec["integrated"],
+                rec["true_peak"],
+                rec["lra"],
+                rec["thresh"],
+                rec["offset"],
+                rec["center_i"],
+                rec["fronts_i"],
+                rec["codec"],
+                rec["channels"],
+                rec["lang"],
+                rec["title"],
+                rec["has_video"],
+                rec["analyzer_version"],
             ),
         )
     return rec
@@ -4073,7 +4164,9 @@ def dialogue_gap(rec) -> Optional[float]:
 def quiet_dialogue_flag(rec) -> bool:
     """Пометка «тихие диалоги»: центр заметно тише фронта или огромный диапазон."""
     gap = dialogue_gap(rec)
-    return bool((gap is not None and gap >= 3.0) or float(rec.get("lra") or 0.0) >= 18.0)
+    return bool(
+        (gap is not None and gap >= 3.0) or float(rec.get("lra") or 0.0) >= 18.0
+    )
 
 
 def track_badge_for_path(path: str) -> str:
@@ -9324,7 +9417,10 @@ class MpvEngine(QObject):
 
     def frame_stats(self) -> tuple[int, int]:
         """(потерянные кадры VO, всего кадров по оценке mpv) для регулятора нагрузки."""
-        return (int(getattr(self, "_frame_drops", 0) or 0), int(getattr(self, "_est_frames", 0) or 0))
+        return (
+            int(getattr(self, "_frame_drops", 0) or 0),
+            int(getattr(self, "_est_frames", 0) or 0),
+        )
 
     def audio_ordinal(self) -> Optional[int]:
         """Порядковый номер выбранной аудиодорожки среди аудиодорожек файла."""
@@ -9581,7 +9677,10 @@ class MpvEngine(QObject):
                 self.metadata_changed.emit(title)
         elif event == "property-change" and payload.get("name") == "frame-drop-count":
             self._frame_drops = int(payload.get("data") or 0)
-        elif event == "property-change" and payload.get("name") == "estimated-frame-count":
+        elif (
+            event == "property-change"
+            and payload.get("name") == "estimated-frame-count"
+        ):
             self._est_frames = int(payload.get("data") or 0)
         elif event == "idle" and self._duration_ms and not self._ended:
             # end-file уже сообщил о конце: не дублируем событие
@@ -9877,6 +9976,12 @@ class LyricsScreen(QWidget):
         self.btn_comments.setToolTip("Комментарии YouTube")
         self.btn_comments.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_comments.toggled.connect(self._toggle_comments)
+        self.btn_dialogue = QPushButton("Диалоги")
+        self.btn_dialogue.setCheckable(True)
+        self.btn_dialogue.setFixedSize(72, 24)
+        self.btn_dialogue.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_dialogue.clicked.connect(self._toggle_dialogue)
+        self._sync_dialogue_button()
         for b in (
             self.btn_vplay,
             self.btn_vstop,
@@ -9885,6 +9990,7 @@ class LyricsScreen(QWidget):
             self.btn_autoplay,
             self.btn_settings,
             self.btn_comments,
+            self.btn_dialogue,
         ):
             b.setStyleSheet(
                 """
@@ -9915,6 +10021,7 @@ class LyricsScreen(QWidget):
         vc.addWidget(self.btn_autoplay)
         vc.addWidget(self.btn_text)
         vc.addWidget(self.btn_comments)
+        vc.addWidget(self.btn_dialogue)
         vc.addWidget(self.btn_settings)
         vc.addWidget(self.btn_full)
         outer = QVBoxLayout(self.video_controls)
@@ -10544,6 +10651,31 @@ class LyricsScreen(QWidget):
         for key, value in scales.items():
             self._mpv.set_property(key, value)
 
+    def _toggle_dialogue(self) -> None:
+        """Быстрый переключатель режима «Диалоги»: auto -> on -> off -> auto."""
+        settings = QSettings("SubQ", "YouTubeMusicWidget")
+        current = str(settings.value("dialogue_mode", "auto") or "auto")
+        settings.setValue(
+            "dialogue_mode", {"auto": "on", "on": "off"}.get(current, "auto")
+        )
+        self._sync_dialogue_button()
+        self._apply_mpv_audio()
+
+    def _sync_dialogue_button(self) -> None:
+        if not hasattr(self, "btn_dialogue"):
+            return
+        mode = (
+            str(QSettings("SubQ", "YouTubeMusicWidget").value("dialogue_mode", "auto"))
+            or "auto"
+        )
+        self.btn_dialogue.blockSignals(True)
+        self.btn_dialogue.setChecked(mode != "off")
+        self.btn_dialogue.setText("Диалоги авто" if mode == "auto" else "Диалоги")
+        self.btn_dialogue.setToolTip(
+            f"Режим «Диалоги» (центр громче, мягкая компрессия): {mode}; клик - переключить"
+        )
+        self.btn_dialogue.blockSignals(False)
+
     def _apply_mpv_audio(self) -> None:
         if self._mpv is None:
             return
@@ -10594,6 +10726,7 @@ class LyricsScreen(QWidget):
             return
         self._video_active = True
         self._video_loading = False
+        self._sync_dialogue_button()
         self._apply_mpv_audio()  # кодек известен: компрессор только для не-AC-3
         if self._stream_source:
             # счётчик сбрасываем только после устойчивого воспроизведения
@@ -16227,7 +16360,11 @@ class MusicWidget(QMainWindow):
             if only_ru and not badge:
                 continue
             loud = track_badge_for_path(video_path)
-            artists = folder_name + (f" · {badge}" if badge else "") + (f" · {loud}" if loud else "")
+            artists = (
+                folder_name
+                + (f" · {badge}" if badge else "")
+                + (f" · {loud}" if loud else "")
+            )
             self.list_results.add_song(
                 Song(
                     video_id=f"localvideo:{video_path}",
@@ -16792,6 +16929,19 @@ class MusicWidget(QMainWindow):
             action.triggered.connect(
                 lambda _checked=False, k=key: self._set_music_norm(k)
             )
+        dlg_menu = audio.addMenu("Диалоги в кино")
+        current_dlg = str(self.settings.value("dialogue_mode", "auto") or "auto")
+        for key, label in (
+            ("auto", "авто (по анализу дорожки)"),
+            ("on", "вкл всегда"),
+            ("off", "выкл"),
+        ):
+            action = dlg_menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(current_dlg == key)
+            action.triggered.connect(
+                lambda _checked=False, k=key: self._set_dialogue_mode(k)
+            )
         mpv_audio = audio.addAction("Музыка через mpv (без pygame) — после перезапуска")
         mpv_audio.setCheckable(True)
         mpv_audio.setChecked(
@@ -16897,6 +17047,12 @@ class MusicWidget(QMainWindow):
             dialog.save()
             self._refresh_mpv_audio()
             self.lbl_status.setText("Звук: калибровка 5.1 применена")
+
+    def _set_dialogue_mode(self, mode: str) -> None:
+        self.settings.setValue("dialogue_mode", mode)
+        self._refresh_mpv_audio()
+        labels = {"auto": "авто", "on": "включён", "off": "выключен"}
+        self.lbl_status.setText(f"Режим «Диалоги»: {labels.get(mode, mode)}")
 
     def _set_music_norm(self, mode: str) -> None:
         self.settings.setValue("music_norm", mode)

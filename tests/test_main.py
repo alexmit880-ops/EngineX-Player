@@ -4096,3 +4096,40 @@ def test_music_chain_drc_before_gain() -> None:
         < chain.index("volume=3.00dB")
         < chain.index("alimiter")
     )
+
+
+# ----- режим «Диалоги» -----
+
+
+def test_dialogue_boost_for_modes() -> None:
+    rec = {"center_i": -29.4, "fronts_i": -26.0, "lra": 23.2}  # gap 3.4
+    assert main.dialogue_boost_for(rec, "off") == (0.0, 0.0)
+    boost, presence = main.dialogue_boost_for(rec, "auto")
+    assert boost == pytest.approx(3.4) and presence == 2.5
+    rec2 = {"center_i": -35.0, "fronts_i": -20.0, "lra": 10.0}
+    assert main.dialogue_boost_for(rec2, "on")[0] == 6.0  # потолок 6 dB
+    rec3 = {"center_i": -20.0, "fronts_i": -20.5, "lra": 5.0}
+    assert main.dialogue_boost_for(rec3, "auto") == (0.0, 0.0)
+    assert main.dialogue_boost_for(rec3, "on") == (
+        3.0,
+        2.5,
+    )  # gap<3: пол формулы, не дефолт 4
+    assert main.dialogue_boost_for(None, "on") == (4.0, 2.5)
+    assert main.dialogue_boost_for(None, "auto") == (0.0, 0.0)
+
+
+def test_dialogue_graph_shapes() -> None:
+    g51 = main.dialogue_graph(6, 5.0, 2.5)
+    assert "asplit=2" in g51 and "pan=mono|c0=c2" in g51 and "equalizer=f=2500" in g51
+    assert "join=inputs=2:channel_layout=5.1" in g51 and "1.3-LFE" in g51
+    gst = main.dialogue_graph(2, 6.0, 2.5)
+    assert gst == "pan=stereo|c0=1.4976*c0+0.4976*c1|c1=0.4976*c0+1.4976*c1"
+    assert main.dialogue_graph(6, 0.0, 0.0) == ""
+
+
+def test_audio_chain_dialogue_insertion() -> None:
+    chain = main.mpv_audio_chain(
+        True, 6, "", dialogue_boost_db=5.0, dialogue_presence_db=2.5
+    )
+    assert "asplit=2" in chain and "acompressor=threshold=0.25" in chain
+    assert chain.index("asplit=2") < chain.index("aformat=channel_layouts=5.1")

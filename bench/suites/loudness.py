@@ -213,8 +213,117 @@ def l3_peak_ceiling(ctx: Ctx) -> dict:
     )
 
 
+def _dlg_file(ctx: Ctx) -> str:
+    """5.1 синтетика: фронт −12 dB, центр «речь» −30 dB (AM), тыл −18 dB."""
+    out = str(ctx.data / "dlg51_bench.mkv")
+    specs = [
+        ("anoisesrc=color=pink:duration=20:sample_rate=48000:seed=21", "volume=-12dB"),
+        ("anoisesrc=color=pink:duration=20:sample_rate=48000:seed=22", "volume=-12dB"),
+        (
+            "anoisesrc=color=pink:duration=20:sample_rate=48000:seed=23",
+            r"volume='if(lt(mod(t\,0.5)\,0.35)\,0.0316\,0.0025)':eval=frame",
+        ),
+        ("anoisesrc=color=pink:duration=20:sample_rate=48000:seed=24", "volume=-40dB"),
+        ("anoisesrc=color=pink:duration=20:sample_rate=48000:seed=25", "volume=-18dB"),
+        ("anoisesrc=color=pink:duration=20:sample_rate=48000:seed=26", "volume=-18dB"),
+    ]
+    cmd = [str(ctx.ffmpeg), "-y", "-v", "error"]
+    for src_spec, _vol in specs:
+        cmd += ["-f", "lavfi", "-i", src_spec]
+    fc = "".join(f"[{i}:a]{specs[i][1]}[a{i}];" for i in range(6))
+    fc += (
+        "[a0][a1][a2][a3][a4][a5]join=inputs=6:channel_layout=5.1"
+        ":map=0.0-FL|1.0-FR|2.0-FC|3.0-LFE|4.0-BL|5.0-BR"
+    )
+    cmd += ["-filter_complex", fc, "-c:a", "pcm_s16le", out]
+    ctx.run(cmd, timeout=300)
+    return out
+
+
+def _chan_rms_db(ctx: Ctx, wav: str, ch: int) -> float:
+    raw = subprocess.run(
+        [
+            str(ctx.ffmpeg),
+            "-v",
+            "error",
+            "-i",
+            wav,
+            "-af",
+            f"pan=mono|c0=c{ch}",
+            "-f",
+            "s16le",
+            "-ac",
+            "1",
+            "-ar",
+            "48000",
+            "-",
+        ],
+        capture_output=True,
+        timeout=180,
+        check=True,
+    ).stdout
+    data = np.frombuffer(raw, dtype=np.int16).astype(np.float64) / 32768.0
+    return _rms_db(data)
+
+
+def l4_dialogue_mode(ctx: Ctx) -> dict:
+    src = _dlg_file(ctx)
+    meta = {
+        "index": 0,
+        "ordinal": 0,
+        "codec": "pcm_s16le",
+        "channels": 6,
+        "lang": "ru",
+        "title": "test",
+    }
+    rec_a = ctx.app.analyze_track(src, meta, has_video=True)
+    assert rec_a is not None, "track analysis failed"
+    gap = ctx.app.dialogue_gap(rec_a)
+    flag = ctx.app.quiet_dialogue_flag(rec_a)
+    boost, presence = ctx.app.dialogue_boost_for(rec_a, "auto")
+
+    plain_chain = ctx.app.mpv_audio_chain(True, 6, "")
+    dlg_chain = ctx.app.mpv_audio_chain(
+        True, 6, "", dialogue_boost_db=boost, dialogue_presence_db=presence
+    )
+    wav_plain, _ = ctx.mpv_ao_pcm(
+        src, af=plain_chain, channels="5.1", out_name="dlg_plain.wav"
+    )
+    wav_dlg, _ = ctx.mpv_ao_pcm(
+        src, af=dlg_chain, channels="5.1", out_name="dlg_on.wav"
+    )
+    d_center = _chan_rms_db(ctx, str(wav_dlg), 2) - _chan_rms_db(ctx, str(wav_plain), 2)
+    d_front = _chan_rms_db(ctx, str(wav_dlg), 0) - _chan_rms_db(ctx, str(wav_plain), 0)
+    meas_after = ctx.app.measure_loudnorm(str(wav_dlg))
+    tp_ok = meas_after is not None and meas_after["tp"] <= -0.5
+    ok = (
+        bool(flag)
+        and boost >= 3.0
+        and d_center >= 3.0
+        and abs(d_front) <= 0.6
+        and tp_ok
+    )
+    return rec(
+        "L4",
+        "Режим «Диалоги»: синтетика помечена, центр поднят, фронт и пик целы",
+        "ok" if ok else "fail",
+        measured=(
+            f"gap={gap:.1f} dB flag={flag} boost={boost:.1f} dB; "
+            f"центр {d_center:+.2f} dB, фронт {d_front:+.2f} dB; "
+            f"TP после={meas_after['tp']:.2f}"
+            if meas_after
+            else "TP n/a"
+        ),
+        threshold="gap≥3 и флаг; центр +≥3 dB; фронт ±0,6 dB; TP ≤ −0,5 dBTP",
+        unit="dB",
+        command="app.analyze_track + mpv_audio_chain(dialogue) через mpv ao=pcm",
+        notes="Синтетика §6: тихий AM-центр против громкого фронта; слепое сравнение на реальном кино - отдельно.",
+    )
+
+
 CHECKS = [
     ("L1", "Точность двухпроходной нормализации (±0,5 LU)", l1_accuracy),
     ("L2", "Без «дыхания» на тихих фрагментах (контроль dynaudnorm)", l2_no_breathing),
     ("L3", "Потолок true-peak при обрезанном усилении", l3_peak_ceiling),
+    ("L4", "Режим «Диалоги» на синтетике центра против фронта", l4_dialogue_mode),
 ]
