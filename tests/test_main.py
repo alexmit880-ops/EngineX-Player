@@ -3947,12 +3947,12 @@ def test_parse_loudnorm_json_rejects_garbage() -> None:
 
 
 def test_linear_gain_db_target_and_caps() -> None:
-    assert main.linear_gain_db(-30.0, -20.0, -16.0) == 14.0
+    assert main.linear_gain_db(-30.0, -20.0, -16.0) == 12.0  # упирается в кап ±12 dB
     assert main.linear_gain_db(-10.0, -20.0, -16.0) == -6.0
     # усиление упирается в потолок true-peak (-1.5 dBTP)
     assert main.linear_gain_db(-30.0, -0.5, -16.0) == -1.0
     # абсолютный предел ±24 dB
-    assert main.linear_gain_db(-70.0, -80.0, -16.0) == 24.0
+    assert main.linear_gain_db(-70.0, -80.0, -16.0) == 12.0
 
 
 def test_loudness_sqlite_roundtrip_and_invalidation(tmp_path, monkeypatch) -> None:
@@ -3986,7 +3986,7 @@ def test_mpv_audio_chain_pre_gain_placement() -> None:
     surround = main.mpv_audio_chain(True, 2, "", pre_gain_db=-2.5)
     assert surround.startswith("lavfi=[volume=-2.50dB,surround,")
     stereo = main.mpv_audio_chain(False, 2, "crossfeed=strength=0.35", pre_gain_db=4.0)
-    assert "crossfeed=strength=0.35,volume=4.00dB,alimiter=" in stereo
+    assert "volume=4.00dB,crossfeed=strength=0.35,alimiter=" in stereo
     assert (
         main.mpv_audio_chain(False, 2, "crossfeed=strength=0.35")
         == "crossfeed=strength=0.35"
@@ -4011,3 +4011,88 @@ def test_governor_decide_steps_up_fast_down_slow() -> None:
     assert dec(3, 200, 1, 1) == (1, 1)
     # step за пределами диапазона приводится к допустимому
     assert dec(0, 200, 9, 2) == (2, 0)
+
+
+# ----- анализ дорожек (центр/фронт, бейдж, диалог против эффектов) -----
+
+
+def test_analyze_track_branches_and_storage(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(main, "_loudness_db_path", lambda: tmp_path / "loud.sqlite3")
+    media = tmp_path / "movie.mkv"
+    media.write_bytes(b"fake")
+    calls = []
+
+    def fake_measure(path, af, stream_index=None, timeout=900):
+        calls.append((af, stream_index))
+        if af.startswith("pan=mono"):
+            return {"i": -29.4, "tp": -7.0, "lra": 20.3, "thresh": -39.0, "offset": 0.0}
+        if af.startswith("pan=stereo"):
+            return {"i": -26.0, "tp": -4.3, "lra": 20.1, "thresh": -36.0, "offset": 0.0}
+        return {"i": -29.2, "tp": -8.2, "lra": 23.2, "thresh": -39.2, "offset": 0.0}
+
+    monkeypatch.setattr(main, "_measure_loudnorm_af", fake_measure)
+    meta = {
+        "index": 1,
+        "ordinal": 0,
+        "codec": "eac3",
+        "channels": 6,
+        "lang": "rus",
+        "title": "Дубляж (Пифагор)",
+    }
+    rec = main.analyze_track(str(media), meta, has_video=True)
+    assert rec is not None
+    assert [c[1] for c in calls] == [1, 1, 1]  # все три прохода по потоку 1
+    assert main.load_track_analysis(str(media), 0)["center_i"] == -29.4
+    assert main.best_track_analysis(str(media))["fronts_i"] == -26.0
+    assert main.dialogue_gap(rec) == pytest.approx(3.4)
+    assert main.quiet_dialogue_flag(rec) is True
+    assert (
+        main.track_badge_for_path(str(media))
+        == "-29 LUFS · диапазон 23 LU · тихие диалоги"
+    )
+    # файл изменился - запись недействительна
+    media.write_bytes(b"fake-changed-content")
+    assert main.load_track_analysis(str(media), 0) is None
+
+
+def test_analyze_track_stereo_has_no_branches(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(main, "_loudness_db_path", lambda: tmp_path / "loud.sqlite3")
+    media = tmp_path / "song.mp3"
+    media.write_bytes(b"fake")
+    calls = []
+    monkeypatch.setattr(
+        main,
+        "_measure_loudnorm_af",
+        lambda path, af, stream_index=None, timeout=900: (
+            calls.append(af)
+            or {"i": -18.0, "tp": -3.0, "lra": 5.0, "thresh": -28.0, "offset": 0.0}
+        ),
+    )
+    meta = {
+        "index": 1,
+        "ordinal": 0,
+        "codec": "mp3",
+        "channels": 2,
+        "lang": "",
+        "title": "",
+    }
+    rec = main.analyze_track(str(media), meta, has_video=False)
+    assert rec is not None and len(calls) == 1
+    assert rec["center_i"] is None and main.dialogue_gap(rec) is None
+    assert main.quiet_dialogue_flag(rec) is False
+
+
+def test_music_chain_drc_before_gain() -> None:
+    chain = main.mpv_music_chain(
+        "stereo",
+        False,
+        2,
+        normalize="twopass",
+        compressor="acompressor=threshold=0.125",
+        loudness_gain_db=3.0,
+    )
+    assert (
+        chain.index("acompressor")
+        < chain.index("volume=3.00dB")
+        < chain.index("alimiter")
+    )

@@ -3363,19 +3363,17 @@ def mpv_audio_chain(
     Профили stereowiden/crossfeed в 5.1 не применяются: они для стерео/наушников.
     """
     gain_filter = f"volume={pre_gain_db:.2f}dB" if pre_gain_db is not None else ""
+    # порядок: DRC -> усиление по измерению -> апмикс -> калибровка -> лимитер
     if not surround:
         if not compressor and not gain_filter:
             return profile_filter
-        parts = [pp for pp in (profile_filter, gain_filter, compressor) if pp]
+        parts = [pp for pp in (compressor, gain_filter, profile_filter) if pp]
         parts.append(f"alimiter=limit={limiter}:level=0:latency=1")
         return "lavfi=[" + ",".join(parts) + "]"
-    parts = _surround_parts(
+    parts = [pp for pp in (compressor, gain_filter) if pp]
+    parts += _surround_parts(
         source_channels, upmix_mode, dist_m, trim_db, center_boost_db
     )
-    if gain_filter:
-        parts.insert(0, gain_filter)  # усиление по измерению источника - до апмикса
-    if compressor:
-        parts.append(compressor)
     parts.append(f"alimiter=limit={limiter}:level=0:latency=1")
     return "lavfi=[" + ",".join(parts) + "]"
 
@@ -3494,6 +3492,8 @@ def mpv_music_chain(
     а не на синтезированных каналах 5.1.
     """
     parts: list[str] = [AUDIO_EQ]
+    if compressor:
+        parts.append(compressor)  # DRC до усиления: динамика -> уровень -> сцена
     norm = music_norm_filter(normalize, loudness_gain_db)
     if norm:
         parts.append(norm)
@@ -3505,14 +3505,12 @@ def mpv_music_chain(
         profile_filter = AUDIO_PROFILE_FILTERS.get(profile, "")
         if profile_filter:
             parts.append(profile_filter)
-    if compressor:
-        parts.append(compressor)
     parts.append("alimiter=limit=0.84:level=0:latency=1")
     return "lavfi=[" + ",".join(parts) + "]"
 
 
 def apply_mpv_audio(
-    engine, settings, source_channels: int, music: bool = False, local_path: str = ""
+    engine, settings, source_channels: int, music: bool = False, local_path: str = "", track_ordinal: Optional[int] = None
 ) -> None:
     """Применяет профиль/5.1/калибровку/DRC к mpv-движку (видео или музыке)."""
     profile = str(settings.value("audio_profile", "stereo") or "stereo")
@@ -3535,7 +3533,16 @@ def apply_mpv_audio(
     ):
         # двухпроходная нормализация локальных файлов: музыка -16 LUFS,
         # кино -23 LUFS (только выравнивание между файлами, динамика цела)
-        loud_gain = loudness_gain_for(str(local_path), -16.0 if music else -23.0)
+        target = -16.0 if music else -23.0
+        rec = (
+            load_track_analysis(str(local_path), track_ordinal)
+            if track_ordinal is not None
+            else None
+        )
+        if rec is not None:
+            loud_gain = linear_gain_db(rec["integrated"], rec["true_peak"], target)
+        else:
+            loud_gain = loudness_gain_for(str(local_path), target)
     if music:
         # оригинал без MP3: EQ/громкость/профиль переносим в mpv
         norm = str(settings.value("music_norm", "loudnorm") or "loudnorm")
@@ -3660,6 +3667,8 @@ def audio_tracks_from_ffprobe(streams) -> list[dict]:
                 "channels": channels,
                 "demux-channel-count": channels,
                 "default": bool((st.get("disposition") or {}).get("default")),
+                "index": int(st.get("index") or -1),
+                "ordinal": len(tracks),
             }
         )
     return tracks
@@ -3781,7 +3790,7 @@ def linear_gain_db(
     measured_tp: float,
     target_i: float,
     ceiling_db: float = -1.5,
-    max_gain_db: float = 24.0,
+    max_gain_db: float = 12.0,
 ) -> float:
     """Фиксированное усиление до целевой громкости, обрезанное по пику.
 
@@ -3899,6 +3908,185 @@ def measure_loudnorm(path: str, timeout: int = 900) -> Optional[dict]:
     except (OSError, subprocess.SubprocessError):
         return None
     return parse_loudnorm_json(proc.stderr.decode("utf-8", "replace"))
+
+
+ANALYZER_VERSION = 2
+_LOUDNESS_HOLD = threading.Event()
+_LOUDNORM_AF = "loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json"
+
+
+def _track_connect():
+    import sqlite3
+
+    db_path = _loudness_db_path()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS local_track_analysis (
+            path TEXT NOT NULL,
+            stream_index INTEGER NOT NULL,
+            ordinal INTEGER NOT NULL,
+            size INTEGER NOT NULL,
+            mtime REAL NOT NULL,
+            integrated REAL NOT NULL,
+            true_peak REAL NOT NULL,
+            lra REAL,
+            thresh REAL,
+            offset REAL,
+            center_i REAL,
+            fronts_i REAL,
+            codec TEXT NOT NULL DEFAULT '',
+            channels INTEGER NOT NULL DEFAULT 0,
+            lang TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL DEFAULT '',
+            has_video INTEGER NOT NULL DEFAULT 0,
+            analyzer_version INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY (path, stream_index)
+        )
+        """
+    )
+    return conn
+
+
+def _measure_loudnorm_af(path, af, stream_index=None, timeout=900):
+    """Один проход loudnorm по конкретной дорожке с заданным фильтром."""
+    exe = _ffmpeg_exe()
+    if not exe:
+        return None
+    cmd = [exe, "-nostdin", "-v", "info", "-i", str(path)]
+    if stream_index is not None and int(stream_index) >= 0:
+        cmd += ["-map", f"0:{int(stream_index)}"]
+    cmd += ["-vn", "-sn", "-dn", "-af", af, "-f", "null", "-"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_loudnorm_json(proc.stderr.decode("utf-8", "replace"))
+
+
+def analyze_track(path, meta, has_video: bool = False) -> Optional[dict]:
+    """Измерение дорожки: полный микс + (при >=3 каналах) центр и фронт.
+
+    Ветки меряются отдельными проходами: в одном процессе блоки loudnorm
+    печатаются не в порядке выходов (проверено на тестовом 5.1 файле -
+    порядок обратный), надёжно разделить их нельзя.
+    """
+    channels = int(meta.get("channels") or meta.get("demux-channel-count") or 0)
+    sidx_raw = int(meta.get("index") or -1)
+    sidx = sidx_raw if sidx_raw >= 0 else None
+    full = _measure_loudnorm_af(path, _LOUDNORM_AF, sidx)
+    if full is None:
+        return None
+    center_i = fronts_i = None
+    if channels >= 3:
+        cen = _measure_loudnorm_af(path, "pan=mono|c0=c2," + _LOUDNORM_AF, sidx)
+        fr = _measure_loudnorm_af(path, "pan=stereo|c0=c0|c1=c1," + _LOUDNORM_AF, sidx)
+        center_i = cen["i"] if cen else None
+        fronts_i = fr["i"] if fr else None
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return None
+    rec = {
+        "path": str(path),
+        "stream_index": sidx if sidx is not None else -1,
+        "ordinal": int(meta.get("ordinal") or 0),
+        "size": st.st_size,
+        "mtime": st.st_mtime,
+        "integrated": full["i"],
+        "true_peak": full["tp"],
+        "lra": full.get("lra"),
+        "thresh": full.get("thresh"),
+        "offset": full.get("offset"),
+        "center_i": center_i,
+        "fronts_i": fronts_i,
+        "codec": str(meta.get("codec") or ""),
+        "channels": channels,
+        "lang": str(meta.get("lang") or ""),
+        "title": str(meta.get("title") or ""),
+        "has_video": 1 if has_video else 0,
+        "analyzer_version": ANALYZER_VERSION,
+    }
+    with _track_connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO local_track_analysis"
+            " (path, stream_index, ordinal, size, mtime, integrated, true_peak,"
+            " lra, thresh, offset, center_i, fronts_i, codec, channels, lang,"
+            " title, has_video, analyzer_version)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                rec["path"], rec["stream_index"], rec["ordinal"], rec["size"],
+                rec["mtime"], rec["integrated"], rec["true_peak"], rec["lra"],
+                rec["thresh"], rec["offset"], rec["center_i"], rec["fronts_i"],
+                rec["codec"], rec["channels"], rec["lang"], rec["title"],
+                rec["has_video"], rec["analyzer_version"],
+            ),
+        )
+    return rec
+
+
+def _track_rec_valid(row, path) -> Optional[dict]:
+    if row is None:
+        return None
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return None
+    if row["size"] != st.st_size or abs(row["mtime"] - st.st_mtime) > 0.001:
+        return None
+    return dict(row)
+
+
+def load_track_analysis(path: str, ordinal) -> Optional[dict]:
+    """Анализ дорожки по её порядковому номеру среди аудиодорожек файла."""
+    if ordinal is None:
+        return None
+    with _track_connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM local_track_analysis WHERE path = ? AND ordinal = ?"
+            " AND analyzer_version = ?",
+            (str(path), int(ordinal), ANALYZER_VERSION),
+        ).fetchone()
+    return _track_rec_valid(row, path)
+
+
+def best_track_analysis(path: str) -> Optional[dict]:
+    """Анализ «главной» дорожки файла (русская в приоритете) для бейджа."""
+    with _track_connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM local_track_analysis WHERE path = ? AND analyzer_version = ?"
+            " ORDER BY (lang = 'ru') DESC, ordinal ASC LIMIT 1",
+            (str(path), ANALYZER_VERSION),
+        ).fetchone()
+    return _track_rec_valid(row, path)
+
+
+def dialogue_gap(rec) -> Optional[float]:
+    """Фронт минус центр, дБ: >0 - центр тише фронта (диалоги тонут)."""
+    if not rec or rec.get("center_i") is None or rec.get("fronts_i") is None:
+        return None
+    return float(rec["fronts_i"]) - float(rec["center_i"])
+
+
+def quiet_dialogue_flag(rec) -> bool:
+    """Пометка «тихие диалоги»: центр заметно тише фронта или огромный диапазон."""
+    gap = dialogue_gap(rec)
+    return bool((gap is not None and gap >= 3.0) or float(rec.get("lra") or 0.0) >= 18.0)
+
+
+def track_badge_for_path(path: str) -> str:
+    """Хвост бейджа списка: '-29 LUFS · диапазон 23 LU · тихие диалоги'."""
+    rec = best_track_analysis(path)
+    if rec is None:
+        return ""
+    parts = [f"{float(rec['integrated']):.0f} LUFS"]
+    if rec.get("lra") is not None:
+        parts.append(f"диапазон {float(rec['lra']):.0f} LU")
+    if quiet_dialogue_flag(rec):
+        parts.append("тихие диалоги")
+    return " · ".join(parts)
 
 
 def dub_series_key(source: str) -> str:
@@ -4819,6 +5007,54 @@ def _queue_loudness_measure(owner, path: str, has_video: bool) -> None:
     worker.done.connect(lambda _r, p=path: pending.discard(p))
     owner._loud_worker = worker
     worker.start()
+
+
+class LocalTrackAnalysisWorker(QThread):
+    """Фоновая очередь анализа дорожек: выбранная (русская) первой, пауза во время видео."""
+
+    done = pyqtSignal(dict)
+
+    def __init__(self, jobs) -> None:
+        super().__init__()
+        self.jobs = list(jobs or [])
+
+    def run(self) -> None:
+        result: dict[str, dict] = {}
+        for job in self.jobs:
+            if self.isInterruptionRequested():
+                break
+            while _LOUDNESS_HOLD.is_set() and not self.isInterruptionRequested():
+                _LOUDNESS_HOLD.wait(1.0)
+            path = str(job.get("path") or "")
+            try:
+                Path(path).stat()
+            except OSError:
+                continue
+            ordinal = job.get("ordinal")
+            meta = job.get("meta")
+            probed = probe_audio_tracks(path)
+            if not probed:
+                continue
+            if ordinal is None:
+                best = best_ru_audio_track(probed) or max(probed, key=audio_track_score)
+                ordinal = int(best.get("ordinal") or 0)
+                meta = best
+            elif meta is None or int(meta.get("index") or -1) < 0:
+                if 0 <= int(ordinal) < len(probed):
+                    meta = probed[int(ordinal)]
+            if meta is None:
+                continue
+            if load_track_analysis(path, int(ordinal)) is not None:
+                continue
+            rec = analyze_track(path, meta, bool(job.get("has_video")))
+            if rec is not None:
+                result[path] = rec
+                log_video(
+                    f"track analysis {path} ord={ordinal}: I={rec['integrated']:.1f} "
+                    f"LRA={float(rec.get('lra') or 0):.1f} center={rec.get('center_i')} "
+                    f"fronts={rec.get('fronts_i')}"
+                )
+        self.done.emit(result)
 
 
 def has_video_stream(path: str) -> bool:
@@ -7848,6 +8084,7 @@ class MpvAudioPlayer(QObject):
             self._engine.audio_source_channels(),
             music=True,
             local_path=local_path,
+            track_ordinal=0,
         )
 
     # ----- API как у AudioPlayer -----
@@ -9089,6 +9326,11 @@ class MpvEngine(QObject):
         """(потерянные кадры VO, всего кадров по оценке mpv) для регулятора нагрузки."""
         return (int(getattr(self, "_frame_drops", 0) or 0), int(getattr(self, "_est_frames", 0) or 0))
 
+    def audio_ordinal(self) -> Optional[int]:
+        """Порядковый номер выбранной аудиодорожки среди аудиодорожек файла."""
+        val = getattr(self, "_dub_pick_ordinal", None)
+        return int(val) if val is not None else None
+
     def video_aspect(self) -> float:
         """Ширина/высота картинки (для вертикальных видео тоже)."""
         if self._video_w > 0 and self._video_h > 0:
@@ -9126,6 +9368,27 @@ class MpvEngine(QObject):
         except Exception:
             pass
 
+    def _queue_chosen_track_analysis(self, track, ordinal: int) -> None:
+        """Анализ выбранной дорожки локального файла по требованию (если ещё нет)."""
+        src = str(getattr(self, "_current_source", "") or "")
+        if not src or src.startswith(("http://", "https://")) or not Path(src).exists():
+            return
+        if load_track_analysis(src, int(ordinal)) is not None:
+            return
+        meta = {
+            "index": -1,
+            "ordinal": int(ordinal),
+            "lang": str(track.get("lang") or ""),
+            "title": str(track.get("title") or ""),
+            "codec": str(track.get("codec") or ""),
+            "channels": int(track.get("demux-channel-count") or 0),
+        }
+        worker = LocalTrackAnalysisWorker(
+            [{"path": src, "ordinal": int(ordinal), "has_video": True, "meta": meta}]
+        )
+        self._track_analysis_worker = worker
+        worker.start()
+
     def _apply_dub_preference(self, tracks) -> None:
         try:
             self._last_tracks = tracks
@@ -9138,6 +9401,7 @@ class MpvEngine(QObject):
             best_id = best.get("id")
             current = next((t for t in audios if t.get("selected")), None)
             self._dub_pick_id = best_id
+            self._dub_pick_ordinal = audios.index(best)
             if best_id is not None and (
                 current is None or current.get("id") != best_id
             ):
@@ -9147,6 +9411,7 @@ class MpvEngine(QObject):
                 )
                 self._send(["set_property", "aid", best_id])
                 self._dub_memory_put(best, key)
+                self._queue_chosen_track_analysis(best, audios.index(best))
             subs = [t for t in tracks if t.get("type") == "sub"]
             if not subs:
                 return
@@ -10194,6 +10459,7 @@ class LyricsScreen(QWidget):
             else:
                 self._mpv.set_property("video-sync", "display-resample")
                 self._mpv.set_property("interpolation", "yes")
+        _LOUDNESS_HOLD.set()  # не мешаем рендеру фоновым анализом
         self._gov_reset()
         self._apply_mpv_audio()
         self._mpv.set_property("pause", False)
@@ -10295,6 +10561,7 @@ class LyricsScreen(QWidget):
             QSettings("SubQ", "YouTubeMusicWidget"),
             self._mpv.audio_source_channels(),
             local_path=local_path,
+            track_ordinal=self._mpv.audio_ordinal(),
         )
 
     def apply_autocrop(self, crop) -> None:
@@ -10487,6 +10754,7 @@ class LyricsScreen(QWidget):
 
     def stop_video(self) -> None:
         self._video_stopping = True  # поздний file-loaded не должен «оживить» видео
+        _LOUDNESS_HOLD.clear()
         self.panel_comments.hide()
         self.btn_comments.blockSignals(True)
         self.btn_comments.setChecked(False)
@@ -15958,7 +16226,8 @@ class MusicWidget(QMainWindow):
             badge = badges.get(video_path, "")
             if only_ru and not badge:
                 continue
-            artists = folder_name + (f" · {badge}" if badge else "")
+            loud = track_badge_for_path(video_path)
+            artists = folder_name + (f" · {badge}" if badge else "") + (f" · {loud}" if loud else "")
             self.list_results.add_song(
                 Song(
                     video_id=f"localvideo:{video_path}",
@@ -16021,12 +16290,18 @@ class MusicWidget(QMainWindow):
         self._local_dub_worker.done.connect(self._on_local_dub_ready)
         self._track_worker(self._local_dub_worker)
         self._local_dub_worker.start()
-        self._local_loud_worker = LocalLoudnessWorker(
-            self._local_video_queue, has_video=True
+        _first = self._local_video_queue[self._local_video_index]
+        _jobs = [{"path": _first, "has_video": True}] + [
+            {"path": pth, "has_video": True}
+            for pth in self._local_video_queue
+            if pth != _first
+        ]
+        self._local_track_worker = LocalTrackAnalysisWorker(_jobs)
+        self._local_track_worker.done.connect(
+            lambda _r: (self._render_local_video_list(), self._refresh_mpv_audio())
         )
-        self._local_loud_worker.done.connect(lambda _r: self._refresh_mpv_audio())
-        self._track_worker(self._local_loud_worker)
-        self._local_loud_worker.start()
+        self._track_worker(self._local_track_worker)
+        self._local_track_worker.start()
         self._play_local_video_at(self._local_video_index)
 
     def _crop_cache_key(self, path: str) -> str:

@@ -89,7 +89,7 @@ def _twopass_out(
 def l1_accuracy(ctx: Ctx) -> dict:
     errs = []
     details = []
-    for name, vol, seed in (("loud_quiet.wav", -21.0, 42), ("loud_mid.wav", -12.0, 7)):
+    for name, vol, seed in (("loud_quiet.wav", -12.0, 42), ("loud_mid.wav", -6.0, 7)):
         src = _pink(ctx, name, vol, seed)
         out, gain, meas = _twopass_out(
             ctx, src, name.replace(".wav", "_out.wav"), TARGET_MUSIC
