@@ -3414,6 +3414,32 @@ def _surround_parts(
     return parts
 
 
+GOVERNOR_MAX_STEP = 3
+
+
+def governor_decide(
+    dropped_delta: int, frames_delta: int, step: int, healthy_streak: int
+) -> tuple[int, int]:
+    """Ступень упрощения рендера по доле потерянных кадров за окно.
+
+    Шаг вверх - сразу при доле > 3% (окно от 100 кадров), шаг вниз -
+    после трёх подряд здоровых окон (доля < 0,5%): без дёрганий туда-сюда.
+    Ступени: 1 - без интерполяции, 2 - без шейдеров, 3 - лёгкое масштабирование.
+    """
+    step = max(0, min(GOVERNOR_MAX_STEP, int(step)))
+    if frames_delta < 100:
+        return step, healthy_streak
+    ratio = dropped_delta / frames_delta
+    if ratio > 0.03:
+        return min(GOVERNOR_MAX_STEP, step + 1), 0
+    if ratio < 0.005:
+        streak = healthy_streak + 1
+        if streak >= 3 and step > 0:
+            return step - 1, 0
+        return step, streak
+    return step, healthy_streak
+
+
 def music_norm_filter(mode: str = "loudnorm", gain_db: Optional[float] = None) -> str:
     """Нормализация громкости музыки: '' | loudnorm | dynaudnorm | twopass.
 
@@ -8982,6 +9008,8 @@ class MpvEngine(QObject):
             self._source_channels = 0
             self._audio_codec = ""
             self._paused = False
+            self._frame_drops = 0
+            self._est_frames = 0
         # следим за метаданными потока (название трека в радио)
         self._send(["observe_property", 9, "metadata"])
         # источник истины о текущем треке - плейлист mpv
@@ -8991,6 +9019,8 @@ class MpvEngine(QObject):
         # буферизация видна пользователю и не считается «зависанием»
         self._send(["observe_property", 16, "paused-for-cache"])
         self._send(["observe_property", 17, "aid"])
+        self._send(["observe_property", 18, "frame-drop-count"])
+        self._send(["observe_property", 19, "estimated-frame-count"])
         self._pending_audio = audio_source or ""
         self._current_source = source
         command = ["loadfile", source, "append" if append else "replace"]
@@ -9054,6 +9084,10 @@ class MpvEngine(QObject):
 
     def audio_codec(self) -> str:
         return getattr(self, "_audio_codec", "")
+
+    def frame_stats(self) -> tuple[int, int]:
+        """(потерянные кадры VO, всего кадров по оценке mpv) для регулятора нагрузки."""
+        return (int(getattr(self, "_frame_drops", 0) or 0), int(getattr(self, "_est_frames", 0) or 0))
 
     def video_aspect(self) -> float:
         """Ширина/высота картинки (для вертикальных видео тоже)."""
@@ -9280,6 +9314,10 @@ class MpvEngine(QObject):
                 self._last_metadata = title
                 log_video(f"mpv radio metadata={title}")
                 self.metadata_changed.emit(title)
+        elif event == "property-change" and payload.get("name") == "frame-drop-count":
+            self._frame_drops = int(payload.get("data") or 0)
+        elif event == "property-change" and payload.get("name") == "estimated-frame-count":
+            self._est_frames = int(payload.get("data") or 0)
         elif event == "idle" and self._duration_ms and not self._ended:
             # end-file уже сообщил о конце: не дублируем событие
             self.finished.emit()
@@ -10156,6 +10194,7 @@ class LyricsScreen(QWidget):
             else:
                 self._mpv.set_property("video-sync", "display-resample")
                 self._mpv.set_property("interpolation", "yes")
+        self._gov_reset()
         self._apply_mpv_audio()
         self._mpv.set_property("pause", False)
         self._mpv.set_property("video-crop", "")  # новая загрузка - без старой обрезки
@@ -10180,6 +10219,64 @@ class LyricsScreen(QWidget):
         if not getattr(self.window(), "_compact", False):
             self.video_controls.show()
         return True
+
+    def _gov_reset(self) -> None:
+        """Сброс регулятора нагрузки на новый файл: базовая конфигурация рендера."""
+        self._gov_step = 0
+        self._gov_healthy = 0
+        self._gov_last = None
+        self._gov_base = {
+            "interpolation": "no" if getattr(self, "_stream_live", False) else "yes",
+            "glsl-shaders": getattr(self, "_enhance_shaders", ""),
+            "scale": getattr(self, "_enhance_scale", "bilinear"),
+            "cscale": getattr(self, "_enhance_cscale", "bilinear"),
+            "dscale": getattr(self, "_enhance_dscale", "bilinear"),
+        }
+        timer = getattr(self, "_gov_timer", None)
+        if timer is None:
+            timer = self._gov_timer = QTimer(self)
+            timer.timeout.connect(self._governor_tick)
+        timer.start(2000)
+
+    def _governor_tick(self) -> None:
+        if self._mpv is None or getattr(self, "_video_stopping", False):
+            timer = getattr(self, "_gov_timer", None)
+            if timer is not None:
+                timer.stop()
+            return
+        drops, frames = self._mpv.frame_stats()
+        last = getattr(self, "_gov_last", None)
+        self._gov_last = (drops, frames)
+        if last is None:
+            return
+        dd, df = drops - last[0], frames - last[1]
+        if dd < 0 or df < 0:
+            return  # seek/перезагрузка: окно недействительно
+        new_step, self._gov_healthy = governor_decide(
+            dd, df, getattr(self, "_gov_step", 0), getattr(self, "_gov_healthy", 0)
+        )
+        if new_step != getattr(self, "_gov_step", 0):
+            self._gov_step = new_step
+            self._apply_governor_step()
+            log_video(f"governor: step={new_step} (dropped {dd}/{df})")
+
+    def _apply_governor_step(self) -> None:
+        """Ступени: 1 - без интерполяции, 2 - без шейдеров, 3 - bilinear-масштаб."""
+        step = getattr(self, "_gov_step", 0)
+        base = getattr(self, "_gov_base", {}) or {}
+        interp = base.get("interpolation", "yes")
+        shaders = base.get("glsl-shaders", "")
+        scales = {k: base.get(k, "bilinear") for k in ("scale", "cscale", "dscale")}
+        if step >= 1:
+            interp = "no"
+        if step >= 2:
+            shaders = ""
+        if step >= 3:
+            scales = {k: "bilinear" for k in scales}
+        self._mpv.set_property("interpolation", interp)
+        self._mpv.set_property("glsl-shaders", shaders)
+        for key, value in scales.items():
+            self._mpv.set_property(key, value)
 
     def _apply_mpv_audio(self) -> None:
         if self._mpv is None:

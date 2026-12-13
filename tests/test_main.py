@@ -3991,3 +3991,23 @@ def test_mpv_audio_chain_pre_gain_placement() -> None:
         main.mpv_audio_chain(False, 2, "crossfeed=strength=0.35")
         == "crossfeed=strength=0.35"
     )
+
+
+# ----- регулятор нагрузки -----
+
+
+def test_governor_decide_steps_up_fast_down_slow() -> None:
+    dec = main.governor_decide
+    # мало кадров в окне - решения нет
+    assert dec(50, 99, 0, 0) == (0, 0)
+    # >3% потерь - шаг вверх сразу, streak сброшен
+    assert dec(10, 200, 0, 2) == (1, 0)
+    assert dec(10, 200, 3, 0) == (3, 0)  # потолок ступени
+    # здоровое окно копит streak, шаг вниз только после трёх
+    assert dec(0, 200, 2, 0) == (2, 1)
+    assert dec(0, 200, 2, 1) == (2, 2)
+    assert dec(0, 200, 2, 2) == (1, 0)
+    # пограничная зона - без изменений
+    assert dec(3, 200, 1, 1) == (1, 1)
+    # step за пределами диапазона приводится к допустимому
+    assert dec(0, 200, 9, 2) == (2, 0)
