@@ -1431,12 +1431,8 @@ def alive_stations(
             while len(alive) < limit and idx < len(stations):
                 chunk = stations[idx : idx + max(1, workers) * 2]
                 idx += len(chunk)
-                results = list(
-                    pool.map(lambda st: check(st.get("url", "")), chunk)
-                )
-                alive.extend(
-                    st for st, ok in zip(chunk, results, strict=False) if ok
-                )
+                results = list(pool.map(lambda st: check(st.get("url", "")), chunk))
+                alive.extend(st for st, ok in zip(chunk, results, strict=False) if ok)
         return alive[:limit]
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         results = list(pool.map(lambda st: check(st.get("url", "")), stations))
@@ -3358,6 +3354,7 @@ def mpv_audio_chain(
     limiter: float = 0.89,
     upmix_mode: str = "auto",
     compressor: str = "",
+    pre_gain_db: Optional[float] = None,
 ) -> str:
     """Строка af для mpv.
 
@@ -3365,15 +3362,18 @@ def mpv_audio_chain(
     только приведение layout. Затем уровни (pan), задержки (adelay) и лимитер.
     Профили stereowiden/crossfeed в 5.1 не применяются: они для стерео/наушников.
     """
+    gain_filter = f"volume={pre_gain_db:.2f}dB" if pre_gain_db is not None else ""
     if not surround:
-        if not compressor:
+        if not compressor and not gain_filter:
             return profile_filter
-        parts = [profile_filter] if profile_filter else []
-        parts += [compressor, f"alimiter=limit={limiter}:level=0:latency=1"]
+        parts = [pp for pp in (profile_filter, gain_filter, compressor) if pp]
+        parts.append(f"alimiter=limit={limiter}:level=0:latency=1")
         return "lavfi=[" + ",".join(parts) + "]"
     parts = _surround_parts(
         source_channels, upmix_mode, dist_m, trim_db, center_boost_db
     )
+    if gain_filter:
+        parts.insert(0, gain_filter)  # усиление по измерению источника - до апмикса
     if compressor:
         parts.append(compressor)
     parts.append(f"alimiter=limit={limiter}:level=0:latency=1")
@@ -3414,16 +3414,22 @@ def _surround_parts(
     return parts
 
 
-def music_norm_filter(mode: str = "loudnorm") -> str:
-    """Нормализация громкости музыки: '' | loudnorm | dynaudnorm.
+def music_norm_filter(mode: str = "loudnorm", gain_db: Optional[float] = None) -> str:
+    """Нормализация громкости музыки: '' | loudnorm | dynaudnorm | twopass.
 
     loudnorm отдаёт 192 кГц - сразу возвращаем 48 кГц через aresample.
     dynaudnorm мягче держит громкость в потоке.
+    twopass: фиксированное усиление по измерению локального файла (без компрессии,
+    без «дыхания»); без измерения (потоки) - обычный однопроходный loudnorm.
     """
     if mode == "dynaudnorm":
         # параметры подобраны bench A5: целевой RMS даёт интегральную -16 LUFS
         # на входах -30/-20/-10, короткий кадр f=100 - быстрый прогрев без "плавания" в первые секунды
         return "dynaudnorm=f=100:g=31:p=0.95:m=30:r=0.15"
+    if mode == "twopass":
+        if gain_db is not None:
+            return f"volume={gain_db:.2f}dB"
+        return AUDIO_LOUDNORM + ",aresample=48000"
     if mode == "loudnorm":
         return AUDIO_LOUDNORM + ",aresample=48000"
     return ""
@@ -3454,6 +3460,7 @@ def mpv_music_chain(
     center_boost_db: float = 0.0,
     normalize: str = "loudnorm",
     compressor: str = "",
+    loudness_gain_db: Optional[float] = None,
 ) -> str:
     """Цепочка для музыки из оригинала: EQ, нормализация, профиль/5.1, лимитер.
 
@@ -3461,7 +3468,7 @@ def mpv_music_chain(
     а не на синтезированных каналах 5.1.
     """
     parts: list[str] = [AUDIO_EQ]
-    norm = music_norm_filter(normalize)
+    norm = music_norm_filter(normalize, loudness_gain_db)
     if norm:
         parts.append(norm)
     if surround:
@@ -3479,7 +3486,7 @@ def mpv_music_chain(
 
 
 def apply_mpv_audio(
-    engine, settings, source_channels: int, music: bool = False
+    engine, settings, source_channels: int, music: bool = False, local_path: str = ""
 ) -> None:
     """Применяет профиль/5.1/калибровку/DRC к mpv-движку (видео или музыке)."""
     profile = str(settings.value("audio_profile", "stereo") or "stereo")
@@ -3494,6 +3501,15 @@ def apply_mpv_audio(
         codec = ""
     compressor = "" if codec in ("ac3", "eac3") else _drc_compressor_filter(drc)
     dist, trim, center = load_calibration(settings)
+    loud_gain: Optional[float] = None
+    if (
+        local_path
+        and not str(local_path).startswith(("http://", "https://"))
+        and str(settings.value("loudness_local", "true")).lower() == "true"
+    ):
+        # двухпроходная нормализация локальных файлов: музыка -16 LUFS,
+        # кино -23 LUFS (только выравнивание между файлами, динамика цела)
+        loud_gain = loudness_gain_for(str(local_path), -16.0 if music else -23.0)
     if music:
         # оригинал без MP3: EQ/громкость/профиль переносим в mpv
         norm = str(settings.value("music_norm", "loudnorm") or "loudnorm")
@@ -3507,6 +3523,7 @@ def apply_mpv_audio(
                 center,
                 normalize=norm,
                 compressor=compressor,
+                loudness_gain_db=loud_gain,
             )
         )
         engine.set_audio_channels("5.1" if surround else "auto")
@@ -3523,6 +3540,7 @@ def apply_mpv_audio(
                 center,
                 upmix_mode=upmix,
                 compressor=compressor,
+                pre_gain_db=loud_gain,
             )
         )
         engine.set_audio_channels("5.1")
@@ -3534,8 +3552,9 @@ def apply_mpv_audio(
                 source_channels,
                 mpv_audio_filter(profile),
                 compressor=compressor,
+                pre_gain_db=loud_gain,
             )
-            if compressor
+            if compressor or loud_gain is not None
             else mpv_audio_filter(profile)
         )
         engine.set_audio_channels("auto")
@@ -3687,6 +3706,173 @@ def load_local_dub_index() -> dict:
 
 def save_local_dub_index(index: dict) -> None:
     _write_json_file(_local_dub_index_path(), index)
+
+
+def _ffmpeg_exe() -> Optional[str]:
+    """Путь к ffmpeg (системный или из типичных мест, как _find_ffmpeg)."""
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    folder = _find_ffmpeg()
+    if folder:
+        candidate = Path(folder) / (
+            "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
+        )
+        if candidate.exists():
+            return str(candidate)
+    return None
+
+
+def parse_loudnorm_json(text: str) -> Optional[dict]:
+    """JSON-блок анализа loudnorm из stderr ffmpeg -> {i,tp,lra,thresh,offset}."""
+    raw = str(text or "")
+    start, end = raw.rfind("{"), raw.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        data = json.loads(raw[start : end + 1])
+    except ValueError:
+        return None
+    out: dict[str, float] = {}
+    for src, dst in (
+        ("input_i", "i"),
+        ("input_tp", "tp"),
+        ("input_lra", "lra"),
+        ("input_thresh", "thresh"),
+        ("target_offset", "offset"),
+    ):
+        try:
+            out[dst] = float(data[src])
+        except (KeyError, TypeError, ValueError):
+            return None
+    if out["i"] <= -60:  # тишина: измерять нечего
+        return None
+    return out
+
+
+def linear_gain_db(
+    measured_i: float,
+    measured_tp: float,
+    target_i: float,
+    ceiling_db: float = -1.5,
+    max_gain_db: float = 24.0,
+) -> float:
+    """Фиксированное усиление до целевой громкости, обрезанное по пику.
+
+    Эквивалент loudnorm linear=true: если усиление упёрлось бы в потолок
+    true-peak, применяем обрезанное значение - динамика при этом цела,
+    интегральная громкость лишь немного не дотягивает до цели.
+    """
+    gain = float(target_i) - float(measured_i)
+    gain = min(gain, float(ceiling_db) - float(measured_tp))
+    return round(max(-max_gain_db, min(max_gain_db, gain)), 2)
+
+
+def _loudness_db_path() -> Path:
+    return _app_data_dir() / "local_loudness.sqlite3"
+
+
+def _loudness_connect():
+    import sqlite3
+
+    db_path = _loudness_db_path()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS local_loudness (
+            path TEXT PRIMARY KEY,
+            size INTEGER NOT NULL,
+            mtime REAL NOT NULL,
+            integrated REAL NOT NULL,
+            true_peak REAL NOT NULL,
+            lra REAL,
+            thresh REAL,
+            offset REAL,
+            has_video INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    return conn
+
+
+def save_loudness(
+    path: str, size: int, mtime: float, meas: dict, has_video: bool
+) -> None:
+    """Сохраняет измерение в SQLite. Теги в пользовательские файлы не пишем."""
+    with _loudness_connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO local_loudness"
+            " (path, size, mtime, integrated, true_peak, lra, thresh, offset, has_video)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                str(path),
+                int(size),
+                float(mtime),
+                float(meas["i"]),
+                float(meas["tp"]),
+                float(meas.get("lra") or 0.0),
+                float(meas.get("thresh") or 0.0),
+                float(meas.get("offset") or 0.0),
+                1 if has_video else 0,
+            ),
+        )
+
+
+def load_loudness(path: str) -> Optional[dict]:
+    """Измерение из SQLite; None, если нет записи или файл изменился."""
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return None
+    with _loudness_connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM local_loudness WHERE path = ?", (str(path),)
+        ).fetchone()
+    if (
+        row is None
+        or row["size"] != st.st_size
+        or abs(row["mtime"] - st.st_mtime) > 0.001
+    ):
+        return None
+    return dict(row)
+
+
+def loudness_gain_for(path: str, target_i: float) -> Optional[float]:
+    """Фиксированное усиление (дБ) для файла под целевую громкость LUFS."""
+    rec = load_loudness(path)
+    if rec is None:
+        return None
+    return linear_gain_db(rec["integrated"], rec["true_peak"], target_i)
+
+
+def measure_loudnorm(path: str, timeout: int = 900) -> Optional[dict]:
+    """Первый проход loudnorm по файлу: интегральная громкость и пик (вся дорожка)."""
+    exe = _ffmpeg_exe()
+    if not exe:
+        return None
+    cmd = [
+        exe,
+        "-nostdin",
+        "-v",
+        "info",
+        "-i",
+        str(path),
+        "-vn",
+        "-sn",
+        "-dn",
+        "-af",
+        "loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json",
+        "-f",
+        "null",
+        "-",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_loudnorm_json(proc.stderr.decode("utf-8", "replace"))
 
 
 def dub_series_key(source: str) -> str:
@@ -4560,6 +4746,53 @@ class LocalDubWorker(QThread):
         if dirty:
             save_local_dub_index(index)
         self.done.emit(result)
+
+
+class LocalLoudnessWorker(QThread):
+    """Фоновая проба громкости локальных файлов -> SQLite (файлы не правим)."""
+
+    done = pyqtSignal(dict)
+
+    def __init__(self, paths, has_video: bool = False) -> None:
+        super().__init__()
+        self.paths = list(paths or [])
+        self.has_video = bool(has_video)
+
+    def run(self) -> None:
+        result: dict[str, float] = {}
+        target = -23.0 if self.has_video else -16.0
+        for path in self.paths:
+            try:
+                st = Path(path).stat()
+            except OSError:
+                continue
+            if load_loudness(path) is not None:
+                continue
+            meas = measure_loudnorm(path)
+            if meas is None:
+                log_video(f"loudness measure failed: {path}")
+                continue
+            save_loudness(path, st.st_size, st.st_mtime, meas, self.has_video)
+            result[path] = linear_gain_db(meas["i"], meas["tp"], target)
+            log_video(
+                f"loudness {path}: I={meas['i']:.1f} TP={meas['tp']:.1f} "
+                f"gain={result[path]:.2f} dB (цель {target:.0f} LUFS)"
+            )
+        self.done.emit(result)
+
+
+def _queue_loudness_measure(owner, path: str, has_video: bool) -> None:
+    """Ленивое измерение громкости при первом проигрывании (один поток на путь)."""
+    pending = getattr(owner, "_loud_pending", None)
+    if pending is None:
+        pending = owner._loud_pending = set()
+    if path in pending:
+        return
+    pending.add(path)
+    worker = LocalLoudnessWorker([path], has_video=has_video)
+    worker.done.connect(lambda _r, p=path: pending.discard(p))
+    owner._loud_worker = worker
+    worker.start()
 
 
 def has_video_stream(path: str) -> bool:
@@ -7575,11 +7808,20 @@ class MpvAudioPlayer(QObject):
     def apply_audio_settings(self) -> None:
         if self._engine is None or not self._engine.is_running():
             return
+        local_path = self._current_file or ""
+        if (
+            str(local_path).startswith(("http://", "https://"))
+            or not Path(local_path).exists()
+        ):
+            local_path = ""
+        if local_path and loudness_gain_for(local_path, -16.0) is None:
+            _queue_loudness_measure(self, local_path, has_video=False)
         apply_mpv_audio(
             self._engine,
             QSettings("SubQ", "YouTubeMusicWidget"),
             self._engine.audio_source_channels(),
             music=True,
+            local_path=local_path,
         )
 
     # ----- API как у AudioPlayer -----
@@ -9877,6 +10119,7 @@ class LyricsScreen(QWidget):
         self._video_stopping = False  # новый запуск отменяет предыдущий stop
         self._stream_live = live
         self._stream_subtitle_path = captions
+        self._current_path = path
         self._stream_source = bool(audio_source) or path.startswith(
             ("http://", "https://")
         )
@@ -9941,10 +10184,20 @@ class LyricsScreen(QWidget):
     def _apply_mpv_audio(self) -> None:
         if self._mpv is None:
             return
+        local_path = getattr(self, "_current_path", "") or ""
+        if self._stream_source or str(local_path).startswith(("http://", "https://")):
+            local_path = ""
+        if (
+            local_path
+            and Path(local_path).exists()
+            and loudness_gain_for(local_path, -23.0) is None
+        ):
+            _queue_loudness_measure(self, local_path, has_video=True)
         apply_mpv_audio(
             self._mpv,
             QSettings("SubQ", "YouTubeMusicWidget"),
             self._mpv.audio_source_channels(),
+            local_path=local_path,
         )
 
     def apply_autocrop(self, crop) -> None:
@@ -15171,6 +15424,13 @@ class MusicWidget(QMainWindow):
         self._local_index = 0
         for song in songs:
             self.list_results.add_song(song)
+        # фоновая проба громкости для двухпроходной нормализации
+        self._local_loud_worker = LocalLoudnessWorker(
+            [str(p) for p in files], has_video=False
+        )
+        self._local_loud_worker.done.connect(lambda _r: self._refresh_mpv_audio())
+        self._track_worker(self._local_loud_worker)
+        self._local_loud_worker.start()
 
     def _open_radio_stations(self) -> None:
         dlg = RadioStationsDialog(self)
@@ -15664,6 +15924,12 @@ class MusicWidget(QMainWindow):
         self._local_dub_worker.done.connect(self._on_local_dub_ready)
         self._track_worker(self._local_dub_worker)
         self._local_dub_worker.start()
+        self._local_loud_worker = LocalLoudnessWorker(
+            self._local_video_queue, has_video=True
+        )
+        self._local_loud_worker.done.connect(lambda _r: self._refresh_mpv_audio())
+        self._track_worker(self._local_loud_worker)
+        self._local_loud_worker.start()
         self._play_local_video_at(self._local_video_index)
 
     def _crop_cache_key(self, path: str) -> str:
@@ -16145,6 +16411,7 @@ class MusicWidget(QMainWindow):
         for key, label in (
             ("loudnorm", "loudnorm (как было)"),
             ("dynaudnorm", "dynaudnorm (мягче, без точной цели)"),
+            ("twopass", "двухпроходная -16 LUFS (только локальные файлы)"),
             ("off", "выкл"),
         ):
             action = norm_menu.addAction(label)
@@ -16265,6 +16532,7 @@ class MusicWidget(QMainWindow):
         labels = {
             "loudnorm": "loudnorm",
             "dynaudnorm": "dynaudnorm",
+            "twopass": "двухпроходная",
             "off": "выключена",
         }
         self.lbl_status.setText(f"Нормализация музыки: {labels.get(mode, mode)}")

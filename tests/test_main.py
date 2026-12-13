@@ -3858,18 +3858,33 @@ def test_dub_badge_from_ffprobe_streams() -> None:
 
 def test_dub_badge_no_ru_and_plain_ru() -> None:
     en_only = [
-        {"codec_type": "audio", "codec_name": "aac", "channels": 2,
-         "disposition": {}, "tags": {"language": "en", "title": "English"}}
+        {
+            "codec_type": "audio",
+            "codec_name": "aac",
+            "channels": 2,
+            "disposition": {},
+            "tags": {"language": "en", "title": "English"},
+        }
     ]
     assert main.dub_badge(main.audio_tracks_from_ffprobe(en_only)) == ""
     plain_ru = [
-        {"codec_type": "audio", "codec_name": "aac", "channels": 2,
-         "disposition": {}, "tags": {"language": "ru-RU", "title": "Russian"}}
+        {
+            "codec_type": "audio",
+            "codec_name": "aac",
+            "channels": 2,
+            "disposition": {},
+            "tags": {"language": "ru-RU", "title": "Russian"},
+        }
     ]
     assert main.dub_badge(main.audio_tracks_from_ffprobe(plain_ru)) == "RU"
     multi = [
-        {"codec_type": "audio", "codec_name": "aac", "channels": 2,
-         "disposition": {}, "tags": {"language": "und", "title": "Русский многоголосый"}}
+        {
+            "codec_type": "audio",
+            "codec_name": "aac",
+            "channels": 2,
+            "disposition": {},
+            "tags": {"language": "und", "title": "Русский многоголосый"},
+        }
     ]
     assert main.dub_badge(main.audio_tracks_from_ffprobe(multi)) == "RU · многоголосый"
 
@@ -3907,3 +3922,72 @@ def test_fetch_station_catalog_oversamples_and_caps_ru(monkeypatch):
     assert limits == [(30, ""), (120, "Russia")]
     assert sum(1 for s in out if s["url"].startswith("http://x/ru/")) == 40
     assert sum(1 for s in out if s["url"].startswith("http://x/w/")) == 10
+
+
+# ----- двухпроходная нормализация локальных файлов -----
+
+
+def test_parse_loudnorm_json_ok() -> None:
+    text = (
+        "[loudnorm] Parsed_loudnorm_0 -> ...\n{\n"
+        '\t"input_i" : "-23.50",\n\t"input_tp" : "-3.10",\n'
+        '\t"input_lra" : "7.20",\n\t"input_thresh" : "-33.50",\n'
+        '\t"output_i" : "-16.00",\n\t"target_offset" : "7.50"\n}\n'
+    )
+    out = main.parse_loudnorm_json(text)
+    assert out == {"i": -23.5, "tp": -3.1, "lra": 7.2, "thresh": -33.5, "offset": 7.5}
+
+
+def test_parse_loudnorm_json_rejects_garbage() -> None:
+    assert main.parse_loudnorm_json("") is None
+    assert main.parse_loudnorm_json("no json here") is None
+    assert (
+        main.parse_loudnorm_json('{"input_i": "-70.0"}') is None
+    )  # тишина/неполный блок
+
+
+def test_linear_gain_db_target_and_caps() -> None:
+    assert main.linear_gain_db(-30.0, -20.0, -16.0) == 14.0
+    assert main.linear_gain_db(-10.0, -20.0, -16.0) == -6.0
+    # усиление упирается в потолок true-peak (-1.5 dBTP)
+    assert main.linear_gain_db(-30.0, -0.5, -16.0) == -1.0
+    # абсолютный предел ±24 dB
+    assert main.linear_gain_db(-70.0, -80.0, -16.0) == 24.0
+
+
+def test_loudness_sqlite_roundtrip_and_invalidation(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(main, "_loudness_db_path", lambda: tmp_path / "loud.sqlite3")
+    media = tmp_path / "tone.wav"
+    media.write_bytes(b"fake")
+    meas = {"i": -23.5, "tp": -3.1, "lra": 7.2, "thresh": -33.5, "offset": 7.5}
+    st = media.stat()
+    main.save_loudness(str(media), st.st_size, st.st_mtime, meas, has_video=False)
+    rec = main.load_loudness(str(media))
+    assert rec is not None and rec["integrated"] == -23.5 and rec["has_video"] == 0
+    # усиление до -16 нужно +7.5 dB, но потолок по TP (-1.5 - (-3.1)) режет до +1.6
+    assert main.loudness_gain_for(str(media), -16.0) == 1.6
+    # файл изменился - запись недействительна
+    media.write_bytes(b"fake-changed")
+    assert main.load_loudness(str(media)) is None
+    assert main.load_loudness(str(tmp_path / "absent.wav")) is None
+
+
+def test_music_norm_twopass_filter() -> None:
+    assert main.music_norm_filter("twopass", -3.25) == "volume=-3.25dB"
+    # без измерения (поток) -fallback на однопроходный loudnorm
+    assert main.music_norm_filter("twopass", None).startswith("loudnorm=")
+    chain = main.mpv_music_chain(
+        "stereo", False, 2, normalize="twopass", loudness_gain_db=5.0
+    )
+    assert "volume=5.00dB" in chain
+
+
+def test_mpv_audio_chain_pre_gain_placement() -> None:
+    surround = main.mpv_audio_chain(True, 2, "", pre_gain_db=-2.5)
+    assert surround.startswith("lavfi=[volume=-2.50dB,surround,")
+    stereo = main.mpv_audio_chain(False, 2, "crossfeed=strength=0.35", pre_gain_db=4.0)
+    assert "crossfeed=strength=0.35,volume=4.00dB,alimiter=" in stereo
+    assert (
+        main.mpv_audio_chain(False, 2, "crossfeed=strength=0.35")
+        == "crossfeed=strength=0.35"
+    )

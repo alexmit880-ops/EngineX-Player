@@ -1,0 +1,51 @@
+{
+  "environment": {
+    "commit": "2441562edade67e8e3493670e1073015d7635594",
+    "python": "3.11.9",
+    "mpv": "mpv v0.42.0-3-g902818753 Copyright В© 2000-2026 mpv/MPlayer/mplayer2 projects",
+    "ffmpeg": "ffmpeg version 9.1-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+    "ffprobe": "ffprobe version 9.1-essentials_build-www.gyan.dev Copyright (c) 2007-2026 the FFmpeg developers",
+    "generated_at": "2026-12-13T21:28:23"
+  },
+  "results": [
+    {
+      "id": "L1",
+      "title": "Двухпроходная нормализация: интегральная громкость в ±0,5 LU от −16 LUFS",
+      "status": "ok",
+      "level": "MEASURED",
+      "measured": "loud_quiet.wav: -35.68->-16.00 (gain 19.68, err 0.00); loud_mid.wav: -26.68->-16.00 (gain 10.68, err 0.00)",
+      "threshold": "ошибка ≤ 0,5 LU на обоих файлах",
+      "unit": "LU",
+      "command": "app.measure_loudnorm + linear_gain_db + volume/alimiter, повторное измерение",
+      "artifacts": [],
+      "notes": "Фиксированное усиление без компрессии: точность ровно по измерению.",
+      "classification": ""
+    },
+    {
+      "id": "L2",
+      "title": "Без «дыхания»: разница сегментов после усиления не меняется",
+      "status": "ok",
+      "level": "MEASURED",
+      "measured": "вход 20.04 dB; twopass 20.04 dB (gain 12.75); dynaudnorm 2.76 dB",
+      "threshold": "отклонение twopass ≤ 0,5 dB от входной разницы",
+      "unit": "dB",
+      "command": "RMS сегментов 1-9 с / 11-19 с после volume+alimiter vs dynaudnorm",
+      "artifacts": [],
+      "notes": "Контроль: dynaudnorm подтягивает тихий сегмент (разница сжимается) - это и есть «дыхание».",
+      "classification": ""
+    },
+    {
+      "id": "L3",
+      "title": "Потолок пика: усиление обрезано по true-peak, выходной пик в норме",
+      "status": "ok",
+      "level": "MEASURED",
+      "measured": "вход I=-27.32 TP=-1.64; gain 0.14 (потолок 0.14); выход I=-27.19 TP=-1.50",
+      "threshold": "gain обрезан по потолку TP (меньше нужного >0,5 dB); выходной TP ≤ −1,2 dBTP",
+      "unit": "dBTP",
+      "command": "linear_gain_db с ceiling −1,5 + alimiter 0.84",
+      "artifacts": [],
+      "notes": "Если линейный режим невозможен, интегральная громкость не дотягивает до цели - динамика не сжимается.",
+      "classification": ""
+    }
+  ]
+}
