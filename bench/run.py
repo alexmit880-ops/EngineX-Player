@@ -52,12 +52,22 @@ def _env_header(ctx: Ctx) -> dict:
 
 
 def _load_checks(suite: str):
-    from bench.suites import audio, dub, loudness, perf, reliability, subs, video
+    from bench.suites import (
+        audio,
+        dub,
+        loudness,
+        perf,
+        reliability,
+        subs,
+        video,
+        videoenh,
+    )
 
     modules = {
         "audio": audio,
         "dub": dub,
         "loudness": loudness,
+        "videoenh": videoenh,
         "video": video,
         "subs": subs,
         "reliability": reliability,
@@ -86,6 +96,7 @@ def main(argv: list[str] | None = None) -> int:
             "perf",
             "dub",
             "loudness",
+            "videoenh",
             "all",
         ],
     )

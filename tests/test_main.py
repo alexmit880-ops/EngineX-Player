@@ -4133,3 +4133,14 @@ def test_audio_chain_dialogue_insertion() -> None:
     )
     assert "asplit=2" in chain and "acompressor=threshold=0.25" in chain
     assert chain.index("asplit=2") < chain.index("aformat=channel_layouts=5.1")
+
+
+# ----- опция «Улучшение» (Anime4K) -----
+
+
+def test_enhance_shader_paths() -> None:
+    assert main.enhance_shader_paths("off") == []
+    assert main.enhance_shader_paths("") == []
+    paths = main.enhance_shader_paths("anime4k")
+    assert len(paths) == 1 and paths[0].endswith("Anime4K_Upscale_CNN_x2_M.glsl")
+    assert Path(paths[0]).exists()

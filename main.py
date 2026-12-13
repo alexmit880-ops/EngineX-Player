@@ -3417,6 +3417,22 @@ def _surround_parts(
     return parts
 
 
+def _asset_path(rel: str) -> Path:
+    """Путь к ресурсу приложения: PyInstaller (_MEIPASS) или корень репозитория."""
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        return Path(base) / rel
+    return Path(__file__).resolve().parent / rel
+
+
+def enhance_shader_paths(mode: str) -> list[str]:
+    """Шейдеры опции «Улучшение»: Anime4K CNN M (MIT, bench E1/E2)."""
+    if str(mode or "off") != "anime4k":
+        return []
+    shader = _asset_path("assets/shaders/anime4k/Anime4K_Upscale_CNN_x2_M.glsl")
+    return [str(shader)] if shader.exists() else []
+
+
 GOVERNOR_MAX_STEP = 3
 
 
@@ -10363,6 +10379,13 @@ class LyricsScreen(QWidget):
         autoplay.setCheckable(True)
         autoplay.setChecked(self.btn_autoplay.isChecked())
         autoplay.toggled.connect(self.btn_autoplay.setChecked)
+        enhance = menu.addAction("Улучшение (мультфильмы, Anime4K)")
+        enhance.setCheckable(True)
+        enhance.setChecked(
+            str(QSettings("SubQ", "YouTubeMusicWidget").value("video_enhance", "off") or "off")
+            == "anime4k"
+        )
+        enhance.toggled.connect(self._toggle_enhancement)
         menu.addSeparator()
         autocrop = menu.addAction("Автообрезка чёрных полос")
         autocrop.setCheckable(True)
@@ -10567,6 +10590,7 @@ class LyricsScreen(QWidget):
                 self._mpv.set_property("video-sync", "display-resample")
                 self._mpv.set_property("interpolation", "yes")
         _LOUDNESS_HOLD.set()  # не мешаем рендеру фоновым анализом
+        self._apply_enhancement()
         self._gov_reset()
         self._apply_mpv_audio()
         self._mpv.set_property("pause", False)
@@ -10592,6 +10616,27 @@ class LyricsScreen(QWidget):
         if not getattr(self.window(), "_compact", False):
             self.video_controls.show()
         return True
+
+    def _apply_enhancement(self) -> None:
+        """Опция «Улучшение (мультфильмы)»: Anime4K из настроек видео."""
+        if self._mpv is None:
+            return
+        mode = (
+            str(
+                QSettings("SubQ", "YouTubeMusicWidget").value("video_enhance", "off")
+            )
+            or "off"
+        )
+        shaders = enhance_shader_paths(mode)
+        self._enhance_shaders = ";".join(shaders)
+        self._mpv.set_property("glsl-shaders", self._enhance_shaders)
+
+    def _toggle_enhancement(self, checked: bool) -> None:
+        QSettings("SubQ", "YouTubeMusicWidget").setValue(
+            "video_enhance", "anime4k" if checked else "off"
+        )
+        self._apply_enhancement()
+        self._gov_reset()  # базовая конфигурация рендера изменилась
 
     def _gov_reset(self) -> None:
         """Сброс регулятора нагрузки на новый файл: базовая конфигурация рендера."""
