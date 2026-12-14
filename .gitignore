@@ -10,13 +10,16 @@ __pycache__/
 # PyInstaller
 build/
 dist/
-*.spec
+# EngineX Player.spec в репозитории (воспроизводимая сборка), прочие spec — нет
+/*.spec
+!/EngineX Player.spec
 
 # Логи и временные файлы
 *.log
 
 # Bench: сгенерированные материалы (воссоздаются bench/gen/materials.py)
 bench/data/
+bench/report/
 
 # Bench: скачанные владельцем/ассистентом образцы (HDR10, AC-3) — не в репозитории
 /bench/material/

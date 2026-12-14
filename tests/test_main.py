@@ -4144,3 +4144,51 @@ def test_enhance_shader_paths() -> None:
     paths = main.enhance_shader_paths("anime4k")
     assert len(paths) == 1 and paths[0].endswith("Anime4K_Upscale_CNN_x2_M.glsl")
     assert Path(paths[0]).exists()
+
+
+# ----- бейдж: честная подпись причины (gap измерен vs только LRA) -----
+
+
+def test_badge_lra_only_says_dynamic_range(monkeypatch):
+    rec = {"integrated": -26.0, "lra": 20.1, "center_i": -29.45, "fronts_i": -29.23}
+    monkeypatch.setattr(main, "best_track_analysis", lambda path: rec)
+    badge = main.track_badge_for_path("D:/zona/Ballerina.mkv")
+    assert badge == "-26 LUFS · диапазон 20 LU · большой динамический диапазон"
+
+
+def test_badge_gap_says_quiet_dialogue(monkeypatch):
+    rec = {"integrated": -29.0, "lra": 23.2, "center_i": -35.0, "fronts_i": -29.0}
+    monkeypatch.setattr(main, "best_track_analysis", lambda path: rec)
+    badge = main.track_badge_for_path("x.mkv")
+    assert badge.endswith("тихие диалоги")
+
+
+# ----- сироты mpv: Job Object + стартовый sweep -----
+
+
+def test_orphan_mpv_pids_logic():
+    procs = [
+        {"pid": 10, "ppid": 999, "name": "mpv.exe"},  # родитель мёртв -> сирота
+        {"pid": 11, "ppid": 5, "name": "mpv.exe"},  # родитель жив
+        {"pid": 12, "ppid": 4242, "name": "mpv.exe"},  # родитель — мы сами
+        {"pid": 13, "ppid": 999, "name": "ffmpeg.exe"},
+        {"pid": 14, "ppid": 0, "name": "mpv.exe"},  # ppid неизвестен — не трогаем
+    ]
+    assert main._orphan_mpv_pids(procs, {5, 10, 11}, 4242) == [10]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Job Object: только Windows")
+def test_job_object_kills_child_on_close():
+    import subprocess as sp
+
+    proc = sp.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        job = main._assign_to_job_object(proc.pid)
+        assert job, "джоба не создалась"
+        assert proc.poll() is None
+        main._close_job_object(job)
+        proc.wait(timeout=10)
+        assert proc.poll() is not None
+    finally:
+        if proc.poll() is None:
+            proc.kill()

@@ -4193,8 +4193,12 @@ def track_badge_for_path(path: str) -> str:
     parts = [f"{float(rec['integrated']):.0f} LUFS"]
     if rec.get("lra") is not None:
         parts.append(f"диапазон {float(rec['lra']):.0f} LU")
-    if quiet_dialogue_flag(rec):
+    gap = dialogue_gap(rec)
+    if gap is not None and gap >= 3.0:
         parts.append("тихие диалоги")
+    elif float(rec.get("lra") or 0.0) >= 18.0:
+        # Диалоги отдельно не измерялись — честно подписываем диапазон.
+        parts.append("большой динамический диапазон")
     return " · ".join(parts)
 
 
@@ -4354,6 +4358,192 @@ def _patch_subprocess_hidden() -> None:
             super().__init__(*args, **kwargs)
 
     subprocess.Popen = _HiddenPopen
+
+# ----- жизненный цикл дочерних mpv: Job Object + уборка сирот -----
+
+_JOB_KILL_ON_CLOSE = 0x00002000
+
+
+def _assign_to_job_object(pid: int):
+    """Привязывает процесс к Job Object c KILL_ON_JOB_CLOSE.
+
+    При штатном выходе handle закрывает MpvEngine.stop(); при падении
+    или taskkill /F приложения OS закрывает все его handle — и Windows
+    завершает mpv вместе с джобой: сирот не остаётся. None при ошибке.
+    """
+    if sys.platform != "win32" or not pid:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        class _BasicLimit(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _IoCounters(ctypes.Structure):
+            _fields_ = [("v", ctypes.c_uint64 * 6)]
+
+        class _ExtendedLimit(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _BasicLimit),
+                ("IoInfo", _IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+        ]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _ExtendedLimit()
+        info.BasicLimitInformation.LimitFlags = _JOB_KILL_ON_CLOSE
+        if not kernel32.SetInformationJobObject(
+            job, 9, ctypes.byref(info), ctypes.sizeof(info)
+        ):
+            kernel32.CloseHandle(job)
+            return None
+        proc = kernel32.OpenProcess(0x0100 | 0x0001, False, pid)  # SET_QUOTA | TERMINATE
+        if not proc:
+            kernel32.CloseHandle(job)
+            return None
+        ok = kernel32.AssignProcessToJobObject(job, proc)
+        kernel32.CloseHandle(proc)
+        if not ok:
+            kernel32.CloseHandle(job)
+            return None
+        return job
+    except Exception:
+        return None
+
+
+def _close_job_object(job) -> None:
+    if not job:
+        return
+    try:
+        import ctypes
+
+        ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(job)
+    except Exception:
+        pass
+
+
+def _list_processes() -> list[dict]:
+    """Снимок процессов Windows через Toolhelp32: [{pid, ppid, name}]."""
+    if sys.platform != "win32":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _ProcessEntry32(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        kernel32.Process32FirstW.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32),
+        ]
+        kernel32.Process32FirstW.restype = wintypes.BOOL
+        kernel32.Process32NextW.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32),
+        ]
+        kernel32.Process32NextW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        snap = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if not snap or snap == ctypes.c_void_p(-1).value:
+            return []
+        out = []
+        entry = _ProcessEntry32()
+        entry.dwSize = ctypes.sizeof(entry)
+        try:
+            if kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+                while True:
+                    out.append({
+                        "pid": int(entry.th32ProcessID),
+                        "ppid": int(entry.th32ParentProcessID),
+                        "name": entry.szExeFile,
+                    })
+                    if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                        break
+        finally:
+            kernel32.CloseHandle(snap)
+        return out
+    except Exception:
+        return []
+
+
+def _orphan_mpv_pids(processes, alive_pids, own_pid: int) -> list[int]:
+    """mpv.exe, чей родитель уже мёртв (и не мы сами) — сироты прошлого запуска."""
+    out = []
+    for proc in processes:
+        if str(proc.get("name", "")).lower() != "mpv.exe":
+            continue
+        ppid = int(proc.get("ppid") or 0)
+        if ppid and ppid != own_pid and ppid not in alive_pids:
+            out.append(int(proc["pid"]))
+    return out
+
+
+def sweep_orphan_mpv() -> int:
+    """На старте убивает осиротевших mpv. Возвращает число убитых."""
+    procs = _list_processes()
+    if not procs:
+        return 0
+    alive = {p["pid"] for p in procs}
+    killed = 0
+    for pid in _orphan_mpv_pids(procs, alive, os.getpid()):
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/F"],
+                capture_output=True, timeout=10,
+            )
+            killed += 1
+        except Exception:
+            pass
+    if killed:
+        log_video(f"sweep_orphan_mpv: killed {killed} orphan mpv")
+    return killed
+
 
 
 def video_format_selector(max_height: int = VIDEO_MAX_HEIGHT) -> str:
@@ -9128,6 +9318,7 @@ class MpvEngine(QObject):
         super().__init__(parent)
         self._target = target
         self._process = None
+        self._job = None
         self._socket: Optional[QLocalSocket] = None
         self._buffer = b""
         self._pipe = ""
@@ -9166,6 +9357,8 @@ class MpvEngine(QObject):
             if self._process.poll() is None:
                 return True
             self._process = None  # процесс умер - запускаем заново
+            _close_job_object(getattr(self, "_job", None))
+            self._job = None
         exe = _find_mpv()
         if not exe:
             log_video("mpv not found")
@@ -9187,6 +9380,7 @@ class MpvEngine(QObject):
             self._process = None
             return False
         log_video(f"mpv started pid={self._process.pid} pipe={self._pipe}")
+        self._job = _assign_to_job_object(self._process.pid)
         self._retries = 0
         self._process_watch.start()
         self._try_connect()
@@ -9238,6 +9432,8 @@ class MpvEngine(QObject):
         self._process_watch.stop()
         self._poll.stop()
         self._process = None
+        _close_job_object(getattr(self, "_job", None))
+        self._job = None
         if self._socket is not None:
             self._socket.deleteLater()
             self._socket = None
@@ -9262,6 +9458,8 @@ class MpvEngine(QObject):
             with contextlib.suppress(Exception):
                 self._process.wait(2000)
             self._process = None
+        _close_job_object(getattr(self, "_job", None))
+        self._job = None
         self._buffer = b""
         self._duration_ms = 0
         self._position_ms = 0
@@ -10382,7 +10580,10 @@ class LyricsScreen(QWidget):
         enhance = menu.addAction("Улучшение (мультфильмы, Anime4K)")
         enhance.setCheckable(True)
         enhance.setChecked(
-            str(QSettings("SubQ", "YouTubeMusicWidget").value("video_enhance", "off") or "off")
+            str(
+                QSettings("SubQ", "YouTubeMusicWidget").value("video_enhance", "off")
+                or "off"
+            )
             == "anime4k"
         )
         enhance.toggled.connect(self._toggle_enhancement)
@@ -10622,9 +10823,7 @@ class LyricsScreen(QWidget):
         if self._mpv is None:
             return
         mode = (
-            str(
-                QSettings("SubQ", "YouTubeMusicWidget").value("video_enhance", "off")
-            )
+            str(QSettings("SubQ", "YouTubeMusicWidget").value("video_enhance", "off"))
             or "off"
         )
         shaders = enhance_shader_paths(mode)
@@ -17695,6 +17894,7 @@ def main() -> None:
             pass  # всё равно выходим: две копии не нужны
         return
 
+    sweep_orphan_mpv()
     _clean_old_temp_dirs()
     prune_video_cache(_video_cache_dir())
     prune_audio_cache(_audio_cache_dir())

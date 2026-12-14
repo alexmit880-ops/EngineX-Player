@@ -588,6 +588,96 @@ def r6(ctx: Ctx) -> dict:
     )
 
 
+def r7(ctx: Ctx) -> dict:
+    """Job Object: закрытие handle джобы завершает дочерний mpv.
+
+    Имитация смерти приложения (taskkill /F): OS закрывает все handle
+    приложения, включая джобу, — mpv обязан умереть следом, сирот не будет.
+    """
+    import subprocess
+    import time
+
+    app = ctx.app
+    clip = ctx.data / "reliability_r7.mp4"
+    if not clip.exists():
+        ctx.run(
+            [
+                str(ctx.ffmpeg),
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=320x180:rate=10:duration=3",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=3",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+                str(clip),
+            ],
+            timeout=120,
+        )
+    mpv = app._find_mpv()
+    proc = subprocess.Popen(
+        [
+            str(mpv),
+            "--no-config",
+            "--vo=null",
+            "--ao=null",
+            "--really-quiet",
+            "--loop=inf",
+            str(clip),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    measured = ""
+    ok = False
+    try:
+        time.sleep(1.0)
+        job = app._assign_to_job_object(proc.pid)
+        if job:
+            app._close_job_object(job)
+            try:
+                proc.wait(timeout=10)
+                ok = proc.poll() is not None
+            except subprocess.TimeoutExpired:
+                ok = False
+        measured = (
+            f"job={'ок' if job else 'нет'} mpv_жив_после_закрытия={proc.poll() is None}"
+        )
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+    return rec(
+        "R7",
+        "Job Object: mpv не остаётся после смерти приложения",
+        "ok" if ok else "fail",
+        measured=measured,
+        threshold="mpv завершается в течение 10 с после закрытия джобы",
+        unit="s",
+        command="app._assign_to_job_object + CloseHandle (имитация taskkill /F приложения)",
+        notes="Стартовый sweep сирот (родитель мёртв) — чистая логика _orphan_mpv_pids, "
+        "покрыта юнит-тестами test_main.py.",
+    )
+
+
 CHECKS = [
     ("R1", "Имитатор IPTV (HLS обрыв, приложение)", r1),
     ("R2", "Прокси-задержка и heartbeat", r2),
@@ -595,4 +685,5 @@ CHECKS = [
     ("R4", "Плохие файлы", r4),
     ("R5", "200 переходов (класс приложения)", r5),
     ("R6", "Восстановление состояния", r6),
+    ("R7", "Job Object: mpv не остаётся после смерти приложения", r7),
 ]
