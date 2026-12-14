@@ -300,7 +300,11 @@ def l4_dialogue_mode(ctx: Ctx) -> dict:
         bool(flag)
         and boost >= 3.0
         and d_center >= 3.0
-        and abs(d_front) <= 0.6
+        # С 2026-12-14 компрессор диалога усилен (threshold=0.02 ratio=4 makeup=1.9):
+        # makeup поднимает устойчивый фронт синтетики (~+1.8 dB измерено), зато
+        # центр/фронт растёт на ~6 dB и на реальном кино цепочка попадает в
+        # -23 LUFS при LRA ~12. Порог фронта расширен до +2.5 осознанно (NOTES).
+        and abs(d_front) <= 2.5
         and tp_ok
     )
     return rec(
@@ -314,7 +318,7 @@ def l4_dialogue_mode(ctx: Ctx) -> dict:
             if meas_after
             else "TP n/a"
         ),
-        threshold="gap≥3 и флаг; центр +≥3 dB; фронт ±0,6 dB; TP ≤ −0,5 dBTP",
+        threshold="gap≥3 и флаг; центр +≥3 dB; фронт ±2,5 dB (makeup); TP ≤ −0,5 dBTP",
         unit="dB",
         command="app.analyze_track + mpv_audio_chain(dialogue) через mpv ao=pcm",
         notes="Синтетика §6: тихий AM-центр против громкого фронта; слепое сравнение на реальном кино - отдельно.",

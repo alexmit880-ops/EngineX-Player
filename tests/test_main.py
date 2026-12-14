@@ -4131,7 +4131,7 @@ def test_audio_chain_dialogue_insertion() -> None:
     chain = main.mpv_audio_chain(
         True, 6, "", dialogue_boost_db=5.0, dialogue_presence_db=2.5
     )
-    assert "asplit=2" in chain and "acompressor=threshold=0.25" in chain
+    assert "asplit=2" in chain and "acompressor=threshold=0.02" in chain
     assert chain.index("asplit=2") < chain.index("aformat=channel_layouts=5.1")
 
 

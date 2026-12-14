@@ -3459,8 +3459,12 @@ def governor_decide(
     return step, healthy_streak
 
 
+# Подобрано замером на «Балерине» (2025): прежние threshold=0.25/ratio=2 давали
+# LRA ~19.8 (почти без эффекта). Новые параметры в порядке приложения
+# (leveling -> цепочка) дают I~-23 LUFS и LRA ~12 LU; пик до лимитера цепочки
+# может превышать 0 dBFS, финальный лимитер приложения режет его к потолку 0.89.
 DIALOGUE_COMPRESSOR = (
-    "acompressor=threshold=0.25:ratio=2:attack=10:release=250:makeup=1:detection=rms"
+    "acompressor=threshold=0.02:ratio=4:attack=5:release=300:makeup=1.9:detection=rms"
 )
 
 
@@ -4359,6 +4363,7 @@ def _patch_subprocess_hidden() -> None:
 
     subprocess.Popen = _HiddenPopen
 
+
 # ----- жизненный цикл дочерних mpv: Job Object + уборка сирот -----
 
 _JOB_KILL_ON_CLOSE = 0x00002000
@@ -4408,7 +4413,10 @@ def _assign_to_job_object(pid: int):
         kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
         kernel32.CreateJobObjectW.restype = wintypes.HANDLE
         kernel32.SetInformationJobObject.argtypes = [
-            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
         ]
         kernel32.SetInformationJobObject.restype = wintypes.BOOL
         kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -4428,7 +4436,9 @@ def _assign_to_job_object(pid: int):
         ):
             kernel32.CloseHandle(job)
             return None
-        proc = kernel32.OpenProcess(0x0100 | 0x0001, False, pid)  # SET_QUOTA | TERMINATE
+        proc = kernel32.OpenProcess(
+            0x0100 | 0x0001, False, pid
+        )  # SET_QUOTA | TERMINATE
         if not proc:
             kernel32.CloseHandle(job)
             return None
@@ -4479,11 +4489,13 @@ def _list_processes() -> list[dict]:
         kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
         kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
         kernel32.Process32FirstW.argtypes = [
-            wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32),
+            wintypes.HANDLE,
+            ctypes.POINTER(_ProcessEntry32),
         ]
         kernel32.Process32FirstW.restype = wintypes.BOOL
         kernel32.Process32NextW.argtypes = [
-            wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32),
+            wintypes.HANDLE,
+            ctypes.POINTER(_ProcessEntry32),
         ]
         kernel32.Process32NextW.restype = wintypes.BOOL
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -4498,11 +4510,13 @@ def _list_processes() -> list[dict]:
         try:
             if kernel32.Process32FirstW(snap, ctypes.byref(entry)):
                 while True:
-                    out.append({
-                        "pid": int(entry.th32ProcessID),
-                        "ppid": int(entry.th32ParentProcessID),
-                        "name": entry.szExeFile,
-                    })
+                    out.append(
+                        {
+                            "pid": int(entry.th32ProcessID),
+                            "ppid": int(entry.th32ParentProcessID),
+                            "name": entry.szExeFile,
+                        }
+                    )
                     if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
                         break
         finally:
@@ -4543,11 +4557,14 @@ def _mpv_command_lines(pids) -> dict:
     try:
         r = subprocess.run(
             [
-                "powershell", "-NoProfile", "-Command",
+                "powershell",
+                "-NoProfile",
+                "-Command",
                 "Get-CimInstance Win32_Process -Filter \"Name='mpv.exe'\" "
                 "| Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress",
             ],
-            capture_output=True, timeout=20,
+            capture_output=True,
+            timeout=20,
         )
         raw = r.stdout.decode("utf-8", "replace").strip()
         if not raw:
@@ -4573,7 +4590,8 @@ def sweep_orphan_mpv() -> int:
     alive = {p["pid"] for p in procs}
     own_pid = os.getpid()
     candidates = [
-        p for p in procs
+        p
+        for p in procs
         if str(p.get("name", "")).lower() == "mpv.exe"
         and int(p.get("ppid") or 0)
         and int(p["ppid"]) != own_pid
@@ -4588,7 +4606,8 @@ def sweep_orphan_mpv() -> int:
         try:
             subprocess.run(
                 ["taskkill", "/PID", str(pid), "/F"],
-                capture_output=True, timeout=10,
+                capture_output=True,
+                timeout=10,
             )
             killed += 1
         except Exception:
@@ -4596,7 +4615,6 @@ def sweep_orphan_mpv() -> int:
     if killed:
         log_video(f"sweep_orphan_mpv: killed {killed} orphan mpv")
     return killed
-
 
 
 def video_format_selector(max_height: int = VIDEO_MAX_HEIGHT) -> str:
