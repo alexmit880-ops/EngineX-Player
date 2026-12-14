@@ -4288,3 +4288,22 @@ def test_enter_fullscreen_without_video_gives_feedback():
     ls.set_video_status = seen.append
     ls._enter_fullscreen()
     assert seen == ["Видео ещё не загрузилось"]
+
+
+def test_quality_switch_invalidates_stream_cache(monkeypatch):
+    w, ls_calls, starts = _make_quality_widget(monkeypatch)
+    w._stream_url_cache = {("abc123", 1080): ("stale",), ("other", 1080): ("keep",)}
+    w._on_quality_changed("auto")
+    assert ("abc123", 1080) not in w._stream_url_cache
+    assert ("other", 1080) in w._stream_url_cache
+
+
+def test_playback_failure_falls_back_to_prev_quality(monkeypatch):
+    w, ls_calls, starts = _make_quality_widget(monkeypatch)
+    w._try_iptv_mirror = lambda: False
+    w._mark_channel_dead = lambda: None
+    w._on_quality_changed("auto")  # prev = Максимум
+    w._on_video_failed()
+    assert w._video_quality == "Максимум"
+    assert len(starts) == 2
+    assert "stop_video" not in ls_calls

@@ -16355,6 +16355,12 @@ class MusicWidget(QMainWindow):
             self._quality_prev = prev if prev != value else None
             self._quality_fallback_used = False
             self._quality_request = value
+            # Ссылки в кэше могли протухнуть (подпись/привязка к IP): после
+            # смены качества резолвим свежую, иначе mpv получит мёртвый URL.
+            cache = self.__dict__.get("_stream_url_cache")
+            if cache:
+                for key in [k for k in cache if k[0] == self.current_song.video_id]:
+                    cache.pop(key, None)
             self._start_video_download(self.current_song)
 
     def _quality_fallback_available(self) -> bool:
@@ -16380,6 +16386,10 @@ class MusicWidget(QMainWindow):
                 ls.cmb_quality.setCurrentIndex(idx)
                 ls.cmb_quality.blockSignals(False)
         log_video(f"quality fallback to {prev}")
+        cache = self.__dict__.get("_stream_url_cache")
+        if cache:
+            for key in [k for k in cache if k[0] == self.current_song.video_id]:
+                cache.pop(key, None)
         self._start_video_download(self.current_song)
         return True
 
@@ -16945,6 +16955,10 @@ class MusicWidget(QMainWindow):
 
     def _on_video_failed(self) -> None:
         if self._try_iptv_mirror():
+            return
+        # провал воспроизведения после смены качества: один откат на
+        # предыдущее качество вместо мёртвого текстового экрана
+        if self._quality_fallback_available():
             return
         self._mark_channel_dead()
         log_video("video_failed -> fallback to audio")
