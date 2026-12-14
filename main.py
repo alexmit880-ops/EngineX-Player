@@ -4512,11 +4512,22 @@ def _list_processes() -> list[dict]:
         return []
 
 
+_OWN_MPV_MARKER = "ytmw_mpv_"
+
+
 def _orphan_mpv_pids(processes, alive_pids, own_pid: int) -> list[int]:
-    """mpv.exe, чей родитель уже мёртв (и не мы сами) — сироты прошлого запуска."""
+    """Наши осиротевшие mpv: командная строка содержит IPC-маркер приложения
+    (ytmw_mpv_<pid>_<n>), а родитель уже мёртв и не мы сами.
+
+    Чужие mpv (самостоятельно запущенные пользователем) sweep не трогает,
+    даже если их родитель умер; без командной строки тоже не трогаем.
+    Живой mpv первого экземпляра защищает живой родитель.
+    """
     out = []
     for proc in processes:
         if str(proc.get("name", "")).lower() != "mpv.exe":
+            continue
+        if _OWN_MPV_MARKER not in str(proc.get("cmdline") or ""):
             continue
         ppid = int(proc.get("ppid") or 0)
         if ppid and ppid != own_pid and ppid not in alive_pids:
@@ -4524,14 +4535,56 @@ def _orphan_mpv_pids(processes, alive_pids, own_pid: int) -> list[int]:
     return out
 
 
+def _mpv_command_lines(pids) -> dict:
+    """Командные строки mpv по pid (CIM). При ошибке — пустой словарь (безопасно)."""
+    want = {int(x) for x in pids}
+    if not want:
+        return {}
+    try:
+        r = subprocess.run(
+            [
+                "powershell", "-NoProfile", "-Command",
+                "Get-CimInstance Win32_Process -Filter \"Name='mpv.exe'\" "
+                "| Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress",
+            ],
+            capture_output=True, timeout=20,
+        )
+        raw = r.stdout.decode("utf-8", "replace").strip()
+        if not raw:
+            return {}
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            data = [data]
+        return {
+            int(d["ProcessId"]): str(d.get("CommandLine") or "")
+            for d in data
+            if int(d["ProcessId"]) in want
+        }
+    except Exception:
+        return {}
+
+
 def sweep_orphan_mpv() -> int:
-    """На старте убивает осиротевших mpv. Возвращает число убитых."""
+    """На старте убивает только наших осиротевших mpv (IPC-маркер + мёртвый
+    родитель). Чужие mpv не трогает. Возвращает число убитых."""
     procs = _list_processes()
     if not procs:
         return 0
     alive = {p["pid"] for p in procs}
+    own_pid = os.getpid()
+    candidates = [
+        p for p in procs
+        if str(p.get("name", "")).lower() == "mpv.exe"
+        and int(p.get("ppid") or 0)
+        and int(p["ppid"]) != own_pid
+        and int(p["ppid"]) not in alive
+    ]
+    if candidates:
+        cmds = _mpv_command_lines({p["pid"] for p in candidates})
+        for proc in candidates:
+            proc["cmdline"] = cmds.get(proc["pid"], "")
     killed = 0
-    for pid in _orphan_mpv_pids(procs, alive, os.getpid()):
+    for pid in _orphan_mpv_pids(candidates, alive, own_pid):
         try:
             subprocess.run(
                 ["taskkill", "/PID", str(pid), "/F"],

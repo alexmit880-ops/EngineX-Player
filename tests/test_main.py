@@ -4167,12 +4167,20 @@ def test_badge_gap_says_quiet_dialogue(monkeypatch):
 
 
 def test_orphan_mpv_pids_logic():
+    own = r"--input-ipc-server=\\.\pipe\ytmw_mpv_777_1"
     procs = [
-        {"pid": 10, "ppid": 999, "name": "mpv.exe"},  # родитель мёртв -> сирота
-        {"pid": 11, "ppid": 5, "name": "mpv.exe"},  # родитель жив
-        {"pid": 12, "ppid": 4242, "name": "mpv.exe"},  # родитель — мы сами
-        {"pid": 13, "ppid": 999, "name": "ffmpeg.exe"},
-        {"pid": 14, "ppid": 0, "name": "mpv.exe"},  # ppid неизвестен — не трогаем
+        # наш mpv, родитель мёртв -> сирота, убиваем
+        {"pid": 10, "ppid": 999, "name": "mpv.exe", "cmdline": own},
+        # наш mpv, родитель жив (mpv первого экземпляра) -> не трогаем
+        {"pid": 11, "ppid": 5, "name": "mpv.exe", "cmdline": own},
+        # родитель — мы сами -> не трогаем
+        {"pid": 12, "ppid": 4242, "name": "mpv.exe", "cmdline": own},
+        # чужой mpv, родитель мёртв, но без нашего IPC-маркера -> не трогаем
+        {"pid": 13, "ppid": 999, "name": "mpv.exe", "cmdline": "mpv.exe movie.mkv"},
+        # нет командной строки -> безопасно не трогаем
+        {"pid": 14, "ppid": 999, "name": "mpv.exe"},
+        {"pid": 15, "ppid": 999, "name": "ffmpeg.exe", "cmdline": own},
+        {"pid": 16, "ppid": 0, "name": "mpv.exe", "cmdline": own},  # ppid неизвестен
     ]
     assert main._orphan_mpv_pids(procs, {5, 10, 11}, 4242) == [10]
 

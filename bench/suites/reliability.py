@@ -7,6 +7,7 @@ import http.server
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -678,6 +679,110 @@ def r7(ctx: Ctx) -> dict:
     )
 
 
+def r8(ctx: Ctx) -> dict:
+    """Sweep сирот: трогает только mpv с IPC-маркером приложения и мёртвым родителем.
+
+    Родитель-подниматель (короткий python) спавнит два mpv — чужой (без IPC)
+    и наш (с --input-ipc-server=\\pipe\\ytmw_mpv_...) — и умирает. Оба остаются
+    с мёртвым родителем. sweep_orphan_mpv обязан убить только нашего.
+    """
+    import subprocess
+    import time
+
+    app = ctx.app
+    clip = ctx.data / "reliability_r7.mp4"
+    if not clip.exists():
+        ctx.run(
+            [
+                str(ctx.ffmpeg),
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=320x180:rate=10:duration=3",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=3",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+                str(clip),
+            ],
+            timeout=120,
+        )
+    mpv = str(app._find_mpv())
+    parent = ctx.data / "reliability_r8_parent.py"
+    pids_file = ctx.data / "reliability_r8.pids"
+    parent.write_text(
+        "import os, subprocess, sys\n"
+        "mpv, clip, out = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+        "base = [mpv, '--no-config', '--vo=null', '--ao=null', '--really-quiet', '--loop=inf']\n"
+        "f = subprocess.Popen(base + [clip], stdin=subprocess.DEVNULL,\n"
+        "                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "o = subprocess.Popen(base + [r'--input-ipc-server=\\\\.\\pipe\\ytmw_mpv_r8test', clip],\n"
+        "                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,\n"
+        "                     stderr=subprocess.DEVNULL)\n"
+        "open(out, 'w').write(f'{f.pid} {o.pid}')\n"
+        "os._exit(0)\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [sys.executable, str(parent), mpv, str(clip), str(pids_file)],
+        capture_output=True,
+        timeout=60,
+    )
+    foreign_pid = own_pid = 0
+    for _ in range(20):
+        if pids_file.exists():
+            try:
+                foreign_pid, own_pid = (int(x) for x in pids_file.read_text().split())
+                break
+            except ValueError:
+                pass
+        time.sleep(0.5)
+    time.sleep(1.5)
+
+    def alive_pids():
+        return {p["pid"] for p in app._list_processes()}
+
+    before = alive_pids()
+    swept = app.sweep_orphan_mpv()
+    time.sleep(1.0)
+    after = alive_pids()
+    own_dead = bool(own_pid) and own_pid not in after
+    foreign_alive = bool(foreign_pid) and foreign_pid in after
+    if foreign_alive:
+        subprocess.run(
+            ["taskkill", "/PID", str(foreign_pid), "/F"],
+            capture_output=True,
+            timeout=10,
+        )
+    ok = own_dead and foreign_alive
+    return rec(
+        "R8",
+        "Sweep сирот: убивает только наш mpv (IPC-маркер), чужой не трогает",
+        "ok" if ok else "fail",
+        measured=f"чужой_mp?: жив={foreign_alive} наш_mp?: мёртв={own_dead} swept={swept}",
+        threshold="чужой mpv жив, наш убит",
+        unit="bool",
+        command="app.sweep_orphan_mpv() после смерти родителя-поднимателя",
+        notes="Родитель у обоих мёртв; различие — только IPC-маркер ytmw_mpv_ в командной строке.",
+    )
+
+
 CHECKS = [
     ("R1", "Имитатор IPTV (HLS обрыв, приложение)", r1),
     ("R2", "Прокси-задержка и heartbeat", r2),
@@ -686,4 +791,5 @@ CHECKS = [
     ("R5", "200 переходов (класс приложения)", r5),
     ("R6", "Восстановление состояния", r6),
     ("R7", "Job Object: mpv не остаётся после смерти приложения", r7),
+    ("R8", "Sweep сирот: только наш mpv по IPC-маркеру", r8),
 ]
