@@ -4545,3 +4545,59 @@ def test_next_falls_back_to_list_when_no_radio(monkeypatch):
     w.lbl_status = SimpleNamespace(setText=lambda t: None)
     w._next()
     assert played == ["rut1"]
+
+
+def _next_stub_widget(monkeypatch, songs, current_id):
+    from types import SimpleNamespace
+
+    w, played = _make_next_widget(monkeypatch, songs, current_id)
+    w._repeat = 0
+    w._radio_enabled = False
+    w._local_queue = []
+    w._radio_queue = []
+    w._iptv_step = lambda d: False
+    w._station_step = lambda d: False
+    w._local_step = lambda d: False
+    w._refill_radio_queue_async = lambda: None
+    statuses = []
+    w.lbl_status = SimpleNamespace(setText=lambda t: statuses.append(t))
+    return w, played, statuses
+
+
+def test_next_prefers_collection_over_similar_other_source(monkeypatch):
+    songs = _rutube_songs()
+    w, played, _st = _next_stub_widget(monkeypatch, songs, "rut0")
+    similar_calls = []
+    w._take_next_from_radio_queue = lambda: None
+
+    def fake_similar():
+        similar_calls.append(1)
+        return main.Song(video_id="yt999", title="YT", source="youtube")
+
+    w._take_next_similar = fake_similar
+    w._next()
+    assert played == ["rut1"]
+    assert similar_calls == []
+
+
+def test_next_at_collection_end_does_not_jump_source(monkeypatch):
+    songs = _rutube_songs()
+    w, played, statuses = _next_stub_widget(monkeypatch, songs, "rut2")
+    w._take_next_from_radio_queue = lambda: None
+    w._take_next_similar = lambda: main.Song(
+        video_id="yt999", title="YT", source="youtube"
+    )
+    w._next()
+    assert played == []
+    assert statuses and "Нет следующего" in statuses[-1]
+
+
+def test_next_radio_mode_still_uses_radio_queue(monkeypatch):
+    songs = _rutube_songs()
+    w, played, _st = _next_stub_widget(monkeypatch, songs, "rut0")
+    w._radio_enabled = True
+    radio_song = main.Song(video_id="radio1", title="R", source="youtube")
+    w._take_next_from_radio_queue = lambda: radio_song
+    w._take_next_similar = lambda: None
+    w._next()
+    assert played == ["radio1"]

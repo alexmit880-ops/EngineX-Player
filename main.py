@@ -15661,7 +15661,7 @@ class MusicWidget(QMainWindow):
             return
         if self._local_step(-1):
             return
-        if self._list_step(-1):
+        if not getattr(self, "_radio_enabled", False) and self._list_step(-1):
             return
         while self._back_stack:
             song = self._back_stack.pop()
@@ -15689,6 +15689,16 @@ class MusicWidget(QMainWindow):
                 continue
             return song
         return None
+
+    def _current_in_list(self) -> bool:
+        """Текущий трек есть в видимом списке результатов (подборка/поиск)."""
+        if not self.current_song:
+            return False
+        try:
+            songs = self.list_results.songs()
+        except Exception:
+            return False
+        return any(s.video_id == self.current_song.video_id for s in songs)
 
     def _list_step(self, delta: int) -> bool:
         """Следующий/предыдущий в текущем видимом списке результатов.
@@ -15734,6 +15744,16 @@ class MusicWidget(QMainWindow):
         if self._station_step(1):
             return
         if self._local_step(1):
+            return
+        # Явный контекст списка (подборка/поиск/библиотека) важнее подсказок
+        # другого источника: не смешиваем Rutube с YouTube-похожими.
+        # Радио-режим - исключение: там ведёт радио-очередь.
+        in_list = self._current_in_list()
+        if in_list and not getattr(self, "_radio_enabled", False):
+            if self._list_step(1):
+                return
+            # конец списка: не прыгаем в чужие источники
+            self.lbl_status.setText("Нет следующего трека")
             return
         # сначала очередь радио/микса, потом похожие
         song = self._take_next_from_radio_queue() or self._take_next_similar()
