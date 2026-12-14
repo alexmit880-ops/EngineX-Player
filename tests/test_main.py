@@ -4347,3 +4347,54 @@ def test_video_split_moved_relayouts_overlays():
     w._on_video_split_moved()
     assert calls == ["layout"]
     assert w.settings.values["video_split"] == [100, 200]
+
+
+# ----- Qt-фолбэк видео: переход к следующему клипу не должен залипать -----
+
+
+def test_play_qmedia_clears_stopping_flag(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    monkeypatch.setattr(
+        main, "QTimer",
+        SimpleNamespace(singleShot=staticmethod(lambda *a, **k: None)),
+    )
+    ls = main.LyricsScreen.__new__(main.LyricsScreen)
+    ls._video_stopping = True
+    sources = []
+    ls._player = SimpleNamespace(
+        setSource=lambda u: sources.append(u), play=lambda: None
+    )
+    ls.video = SimpleNamespace(clear_frame=lambda: None)
+    ls._video_loading = False
+    ls.update = lambda: None
+    ls.set_video_status = lambda t: None
+    ls.video_controls = SimpleNamespace(show=lambda: None)
+    ls._layout_video_overlays = lambda: None
+    ls._play_qmedia("C:/clips/next.mp4")
+    assert ls._video_stopping is False
+    assert sources
+
+
+def test_on_media_status_loaded_activates_and_fits(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    ls = main.LyricsScreen.__new__(main.LyricsScreen)
+    ls._video_stopping = False
+    ls._video_active = False
+    ls._video_loading = True
+    ls._player = SimpleNamespace(hasVideo=lambda: True)
+    rec = []
+    ls.video = SimpleNamespace(
+        show=lambda: rec.append("show"), raise_=lambda: rec.append("raise")
+    )
+    ls.lbl_cover = SimpleNamespace(hide=lambda: rec.append("cover"))
+    ls._fit_video_pane = lambda: rec.append("fit")
+    ls._controls_timer = SimpleNamespace(start=lambda: rec.append("timer"))
+    ls.set_video_status = lambda t: rec.append(("status", t))
+    ls._on_media_status(main.QMediaPlayer.MediaStatus.LoadedMedia)
+    assert ls._video_active is True
+    assert ls._video_loading is False
+    assert "fit" in rec

@@ -11107,6 +11107,10 @@ class LyricsScreen(QWidget):
         if self._player is None:
             self.set_video_status("Видео недоступно (QtMultimedia)")
             return
+        # как в _play_mpv: новый запуск отменяет предыдущий stop, иначе
+        # _on_media_status навсегда проигнорирует LoadedMedia и экран
+        # останется в текстовой панели поверх «невидимого» видео
+        self._video_stopping = False
         log_video(f"play_video path={path}")
         if hasattr(self.video, "clear_frame"):
             self.video.clear_frame()
@@ -11265,9 +11269,9 @@ class LyricsScreen(QWidget):
                 self._video_loading = False
                 self.video.show()
                 self.video.raise_()
-                self._layout_video_overlays()
-                self._controls_timer.start()
                 self.lbl_cover.hide()
+                self._fit_video_pane()
+                self._controls_timer.start()
                 self.set_video_status("")
                 log_video("video sink ready (hasVideo=True)")
             else:
