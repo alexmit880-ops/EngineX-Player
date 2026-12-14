@@ -1479,11 +1479,21 @@ def songs_from_soundcloud_entries(entries, limit: int = 50) -> list["Song"]:
             continue
         thumbs = entry.get("thumbnails") or []
         thumb = thumbs[-1]["url"] if thumbs else entry.get("thumbnail")
+        title = entry.get("title") or "?"
+        artists = entry.get("uploader") or entry.get("channel") or ""
+        if title == "?" and url:
+            # плоские записи без названий: достаём из slug URL
+            # (soundcloud.com/<user>/<slug>)
+            parts = [p for p in str(url).split("/") if p]
+            if len(parts) >= 2:
+                title = parts[-1].replace("-", " ").strip().title() or "?"
+                if not artists:
+                    artists = parts[-2]
         songs.append(
             Song(
                 video_id=vid,
-                title=entry.get("title") or "?",
-                artists=entry.get("uploader") or entry.get("channel") or "",
+                title=title,
+                artists=artists,
                 duration=format_duration(entry.get("duration")),
                 thumbnail=thumb,
                 source="soundcloud",
@@ -1580,15 +1590,30 @@ def soundcloud_official_sets(limit: int = 40) -> list[dict]:
 
 
 def soundcloud_set_songs(url: str, limit: int = 50) -> list["Song"]:
-    """Треки одного сета SoundCloud через yt-dlp (полный разбор: без названий не работает)."""
+    """Треки одного сета SoundCloud через yt-dlp.
+
+    Полный разбор даёт названия, но падает на DRM-треках сета — поэтому
+    ignoreerrors (плохие записи пропускаются). Если полный разбор дал
+    пустоту/ошибку — плоский запасной путь (названия доберутся из URL).
+    """
     if not _HAS_YTDLP:
         raise RuntimeError("yt-dlp не установлен")
-    opts = {
+    full_opts = {
         "quiet": True,
         "no_warnings": True,
+        "ignoreerrors": True,
         "noprogress": True,
     }
-    with yt_dlp.YoutubeDL(opts) as ydl:
+    try:
+        with yt_dlp.YoutubeDL(full_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+        songs = songs_from_soundcloud_entries(info.get("entries") or [], limit)
+        if songs:
+            return songs
+    except Exception:
+        pass
+    flat_opts = {**full_opts, "extract_flat": True}
+    with yt_dlp.YoutubeDL(flat_opts) as ydl:
         info = ydl.extract_info(url, download=False)
     return songs_from_soundcloud_entries(info.get("entries") or [], limit)
 

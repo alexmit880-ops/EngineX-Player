@@ -4660,3 +4660,75 @@ def test_list_step_uses_play_context_not_visible_results(monkeypatch):
     assert w._current_in_list() is True
     assert w._list_step(1) is True
     assert played == ["rut1"]
+
+
+# ----- SoundCloud подборки: DRM-треки не должны ронять весь сет -----
+
+
+def test_soundcloud_entries_slug_title_fallback():
+    songs = main.songs_from_soundcloud_entries(
+        [{"id": "1", "url": "https://soundcloud.com/eave47/a-humble-goat"}]
+    )
+    assert songs[0].title == "A Humble Goat"
+    assert songs[0].artists == "eave47"
+
+
+def _fake_ydl_class(full_entries=None, full_raises=False):
+    calls = []
+
+    class _FakeYDL:
+        def __init__(self, opts):
+            self.opts = opts
+            calls.append(opts)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=False):
+            if self.opts.get("extract_flat"):
+                return {
+                    "entries": [
+                        {
+                            "id": "9",
+                            "url": "https://soundcloud.com/someuser/some-track-slug",
+                        }
+                    ]
+                }
+            if full_raises:
+                raise RuntimeError("DRM boom")
+            return {"entries": full_entries or []}
+
+    return _FakeYDL, calls
+
+
+def test_soundcloud_set_songs_flat_fallback_on_full_failure(monkeypatch):
+    fake, calls = _fake_ydl_class(full_raises=True)
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", fake)
+    monkeypatch.setattr(main, "_HAS_YTDLP", True)
+    songs = main.soundcloud_set_songs("https://soundcloud.com/x/sets/y")
+    assert calls[0].get("ignoreerrors") is True
+    assert not calls[0].get("extract_flat")
+    assert calls[1].get("extract_flat") is True
+    assert songs[0].title == "Some Track Slug"
+    assert songs[0].artists == "someuser"
+
+
+def test_soundcloud_set_songs_full_preferred(monkeypatch):
+    fake, calls = _fake_ydl_class(
+        full_entries=[
+            {
+                "id": "7",
+                "title": "Real Title",
+                "uploader": "Real Artist",
+                "webpage_url": "https://soundcloud.com/realartist/real-title",
+            }
+        ]
+    )
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", fake)
+    monkeypatch.setattr(main, "_HAS_YTDLP", True)
+    songs = main.soundcloud_set_songs("https://soundcloud.com/x/sets/y")
+    assert len(calls) == 1
+    assert songs[0].title == "Real Title"
