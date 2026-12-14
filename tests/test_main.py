@@ -4483,3 +4483,65 @@ def test_apply_mpv_subtitles_never_builds_timed_ass():
     ls._apply_mpv_subtitles()
     assert "set_subs" not in rec
     assert ls._mpv_subtitles is False
+
+
+# ----- Next/Prev внутри видимого списка (подборка Rutube и т.п.) -----
+
+
+def _make_next_widget(monkeypatch, songs, current_id, shuffle=False):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    w = main.MusicWidget.__new__(main.MusicWidget)
+    w.current_song = next(s for s in songs if s.video_id == current_id)
+    w._shuffle = shuffle
+    w.list_results = SimpleNamespace(songs=lambda: list(songs))
+    played = []
+    w._play_song = lambda song, **k: played.append(song.video_id)
+    return w, played
+
+
+def _rutube_songs(n=3):
+    return [
+        main.Song(video_id=f"rut{i}", title=f"T{i}", source="rutube")
+        for i in range(n)
+    ]
+
+
+def test_list_step_next_prev_in_rutube_collection(monkeypatch):
+    songs = _rutube_songs()
+    w, played = _make_next_widget(monkeypatch, songs, "rut0")
+    assert w._list_step(1) is True
+    assert played == ["rut1"]
+    w.current_song = songs[1]
+    assert w._list_step(-1) is True
+    assert played[-1] == "rut0"
+
+
+def test_list_step_end_and_not_in_list(monkeypatch):
+    songs = _rutube_songs()
+    w, played = _make_next_widget(monkeypatch, songs, "rut2")
+    assert w._list_step(1) is False
+    assert played == []
+    w.current_song = main.Song(video_id="чужой", title="X", source="rutube")
+    assert w._list_step(1) is False
+    assert w._list_step(-1) is False
+    assert played == []
+
+
+def test_next_falls_back_to_list_when_no_radio(monkeypatch):
+    songs = _rutube_songs()
+    w, played = _make_next_widget(monkeypatch, songs, "rut0")
+    w._repeat = 0
+    w._radio_enabled = False
+    w._local_queue = []
+    w._iptv_step = lambda d: False
+    w._station_step = lambda d: False
+    w._local_step = lambda d: False
+    w._take_next_from_radio_queue = lambda: None
+    w._take_next_similar = lambda: None
+    from types import SimpleNamespace
+
+    w.lbl_status = SimpleNamespace(setText=lambda t: None)
+    w._next()
+    assert played == ["rut1"]

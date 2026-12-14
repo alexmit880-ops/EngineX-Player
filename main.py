@@ -15661,6 +15661,8 @@ class MusicWidget(QMainWindow):
             return
         if self._local_step(-1):
             return
+        if self._list_step(-1):
+            return
         while self._back_stack:
             song = self._back_stack.pop()
             if not self.current_song or song.video_id != self.current_song.video_id:
@@ -15688,6 +15690,40 @@ class MusicWidget(QMainWindow):
             return song
         return None
 
+    def _list_step(self, delta: int) -> bool:
+        """Следующий/предыдущий в текущем видимом списке результатов.
+
+        Подборка Rutube, поиск и библиотека живут в list_results, а очередь
+        радио/похожих для них пуста: без этого шага Next упирался в
+        «Нет следующего трека». Вызывается только когда радио/похожие пусты.
+        """
+        if not self.current_song:
+            return False
+        try:
+            songs = self.list_results.songs()
+        except Exception:
+            return False
+        index = next(
+            (
+                i
+                for i, s in enumerate(songs)
+                if s.video_id == self.current_song.video_id
+            ),
+            -1,
+        )
+        if index < 0 or len(songs) < 2:
+            return False
+        if getattr(self, "_shuffle", False):
+            import random
+
+            target = random.choice([i for i in range(len(songs)) if i != index])
+        else:
+            target = index + delta
+            if target < 0 or target >= len(songs):
+                return False
+        self._play_song(songs[target])
+        return True
+
     def _next(self) -> None:
         self._user_switched = True
         if self._repeat == 2 and self.current_song:
@@ -15707,6 +15743,8 @@ class MusicWidget(QMainWindow):
             if self._radio_enabled and len(self._radio_queue) < 5:
                 self._refill_radio_queue_async()
         else:
+            if self._list_step(1):
+                return
             if self._radio_enabled and self.current_song:
                 self._radio_waiting = True
                 self._refill_radio_queue_async()
