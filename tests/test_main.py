@@ -716,7 +716,7 @@ def test_related_worker_emits_result(qapp):
     expected = [Song(video_id="v1", title="Похожая")]
     svc.get_related.return_value = expected
 
-    worker = RelatedWorker(svc, "vid")
+    worker = RelatedWorker(svc, Song(video_id="vid", title="T"))
     results = []
     worker.finished.connect(lambda r: results.append(r))
     worker.run()
@@ -4357,7 +4357,8 @@ def test_play_qmedia_clears_stopping_flag(monkeypatch):
 
     monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
     monkeypatch.setattr(
-        main, "QTimer",
+        main,
+        "QTimer",
         SimpleNamespace(singleShot=staticmethod(lambda *a, **k: None)),
     )
     ls = main.LyricsScreen.__new__(main.LyricsScreen)
@@ -4503,8 +4504,7 @@ def _make_next_widget(monkeypatch, songs, current_id, shuffle=False):
 
 def _rutube_songs(n=3):
     return [
-        main.Song(video_id=f"rut{i}", title=f"T{i}", source="rutube")
-        for i in range(n)
+        main.Song(video_id=f"rut{i}", title=f"T{i}", source="rutube") for i in range(n)
     ]
 
 
@@ -4601,3 +4601,62 @@ def test_next_radio_mode_still_uses_radio_queue(monkeypatch):
     w._take_next_similar = lambda: None
     w._next()
     assert played == ["radio1"]
+
+
+# ----- похожие по своему источнику + контекст подборки для стрелок -----
+
+
+def test_related_worker_rutube_uses_rutube_search(qapp, monkeypatch):
+    seen = []
+
+    def fake_rutube(query, limit=15):
+        seen.append(query)
+        return [
+            main.Song(video_id="rutself", title="Self", source="rutube"),
+            main.Song(video_id="rut2", title="Other", source="rutube"),
+        ]
+
+    monkeypatch.setattr(main, "rutube_search", fake_rutube)
+    song = main.Song(
+        video_id="rutself", title="Song", artists="Artist", source="rutube"
+    )
+    out = []
+    worker = main.RelatedWorker(None, song)
+    worker.finished.connect(lambda r: out.append(r))
+    worker.run()
+    assert seen and "Song" in seen[0] and "Artist" in seen[0]
+    assert out and [s.video_id for s in out[0][1]] == ["rut2"]
+
+
+def test_related_worker_soundcloud_uses_soundcloud_search(qapp, monkeypatch):
+    seen = []
+
+    def fake_sc(query, limit=15):
+        seen.append(query)
+        return [
+            main.Song(video_id="scself", title="Self", source="soundcloud"),
+            main.Song(video_id="sc2", title="Other", source="soundcloud"),
+        ]
+
+    monkeypatch.setattr(main, "soundcloud_search", fake_sc)
+    song = main.Song(
+        video_id="scself", title="Track", artists="Band", source="soundcloud"
+    )
+    out = []
+    worker = main.RelatedWorker(None, song)
+    worker.finished.connect(lambda r: out.append(r))
+    worker.run()
+    assert seen and "Track" in seen[0]
+    assert out and [s.video_id for s in out[0][1]] == ["sc2"]
+
+
+def test_list_step_uses_play_context_not_visible_results(monkeypatch):
+    from types import SimpleNamespace
+
+    songs = _rutube_songs(3)
+    w, played = _make_next_widget(monkeypatch, songs, "rut0")
+    w.list_results = SimpleNamespace(songs=lambda: [])
+    w._play_context_songs = list(songs)
+    assert w._current_in_list() is True
+    assert w._list_step(1) is True
+    assert played == ["rut1"]

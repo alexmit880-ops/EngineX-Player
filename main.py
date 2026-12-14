@@ -2439,16 +2439,27 @@ class RadioBuildWorker(QThread):
 
 
 class RelatedWorker(QThread):
-    finished = pyqtSignal(object)  # list[Song] | Exception
+    finished = pyqtSignal(object)  # (video_id, list[Song] | Exception)
 
-    def __init__(self, service: YTMusicService, video_id: str) -> None:
+    def __init__(self, service: YTMusicService, song: "Song") -> None:
         super().__init__()
         self.service = service
-        self.video_id = video_id
+        self.song = song
+        self.video_id = song.video_id
 
     def run(self) -> None:
         try:
-            self.finished.emit((self.video_id, self.service.get_related(self.video_id)))
+            query = f"{self.song.title} {self.song.artists}".strip()
+            if self.song.source == "rutube":
+                # у Rutube нет related-эндпоинта API: похожие ищем поиском
+                # по тому же источнику, не уводим пользователя на YouTube
+                payload = rutube_search(query, limit=15)
+            elif self.song.source == "soundcloud":
+                payload = soundcloud_search(query, limit=15)
+            else:
+                payload = self.service.get_related(self.video_id)
+            payload = [s for s in payload if s.video_id != self.video_id]
+            self.finished.emit((self.video_id, payload))
         except Exception as exc:  # pragma: no cover
             self.finished.emit((self.video_id, exc))
 
@@ -12966,6 +12977,7 @@ class MusicWidget(QMainWindow):
         self._station_queue: list[Song] = []
         self._station_index = 0
         self._local_queue: list[Song] = []
+        self._play_context_songs: list[Song] = []
         self._local_index = 0
         self._local_video_queue: list[str] = []
         self._local_video_index = 0
@@ -15260,6 +15272,20 @@ class MusicWidget(QMainWindow):
         song.liked = song.video_id in self._liked_ids()
         song.disliked = song.video_id in self._disliked_ids()
         self.current_song = song
+        if not _from_radio:
+            # контекст списка, из которого запустили трек (подборка в
+            # home_list, поиск/библиотека в list_results): Next/Prev идут
+            # по нему, не смешиваясь с похожими другого источника
+            for _lst in (getattr(self, "home_list", None), self.list_results):
+                if _lst is None:
+                    continue
+                try:
+                    _ctx = _lst.songs()
+                except Exception:
+                    continue
+                if any(s.video_id == song.video_id for s in _ctx):
+                    self._play_context_songs = list(_ctx)
+                    break
         if song.source == "local":
             for index, item in enumerate(self._local_queue):
                 if item.video_id == song.video_id:
@@ -15318,11 +15344,11 @@ class MusicWidget(QMainWindow):
         else:
             self._start_download(song)
 
-        # похожие треки (есть только у YouTube Music).
+        # похожие треки: у каждого источника свои (YouTube API, Rutube и
+        # SoundCloud - поиском по тому же источнику, без смешивания).
         # Очистку откладываем: клик может прийти из строки этого же списка.
-        if song.source == "youtube":
-            video_id = song.video_id
-            QTimer.singleShot(0, lambda: self._load_related(video_id))
+        if song.source in ("youtube", "rutube", "soundcloud"):
+            QTimer.singleShot(0, lambda s=song: self._load_related(s))
         else:
             QTimer.singleShot(0, self.list_similar.clear)
 
@@ -15496,10 +15522,10 @@ class MusicWidget(QMainWindow):
         except RuntimeError:
             pass  # виджет уже удалён (закрытие окна) — обложка не нужна
 
-    def _load_related(self, video_id: str) -> None:
+    def _load_related(self, song: Song) -> None:
         self.list_similar.clear()
         self.lbl_status.setText("Подбираю похожие…")
-        self._related_worker = RelatedWorker(self.service, video_id)
+        self._related_worker = RelatedWorker(self.service, song)
         self._related_worker.finished.connect(self._on_related_done)
         self._track_worker(self._related_worker)
         self._related_worker.start()
@@ -15690,37 +15716,59 @@ class MusicWidget(QMainWindow):
             return song
         return None
 
+    def _list_candidates(self) -> list:
+        """Списки-претенденты для Next/Prev в порядке приоритета:
+        контекст запуска (подборка), видимые результаты, домашняя подборка."""
+        out = []
+        ctx = self.__dict__.get("_play_context_songs")
+        if ctx:
+            out.append(list(ctx))
+        for lst in (
+            self.__dict__.get("list_results"),
+            self.__dict__.get("home_list"),
+        ):
+            if lst is None:
+                continue
+            try:
+                out.append(list(lst.songs()))
+            except Exception:
+                continue
+        return out
+
     def _current_in_list(self) -> bool:
-        """Текущий трек есть в видимом списке результатов (подборка/поиск)."""
+        """Текущий трек есть в контексте запуска или видимых списках."""
         if not self.current_song:
             return False
-        try:
-            songs = self.list_results.songs()
-        except Exception:
-            return False
-        return any(s.video_id == self.current_song.video_id for s in songs)
+        return any(
+            any(s.video_id == self.current_song.video_id for s in songs)
+            for songs in self._list_candidates()
+        )
 
     def _list_step(self, delta: int) -> bool:
-        """Следующий/предыдущий в текущем видимом списке результатов.
+        """Следующий/предыдущий по контексту запуска и видимым спискам.
 
-        Подборка Rutube, поиск и библиотека живут в list_results, а очередь
-        радио/похожих для них пуста: без этого шага Next упирался в
-        «Нет следующего трека». Вызывается только когда радио/похожие пусты.
+        Подборка Rutube живёт в home_list, поиск/библиотека - в
+        list_results, а контекст запуска запоминается в _play_song:
+        стрелки идут по нему и не берут «похожие» чужого источника.
         """
         if not self.current_song:
             return False
-        try:
-            songs = self.list_results.songs()
-        except Exception:
+        songs = []
+        index = -1
+        for cand in self._list_candidates():
+            pos = next(
+                (
+                    i
+                    for i, s in enumerate(cand)
+                    if s.video_id == self.current_song.video_id
+                ),
+                -1,
+            )
+            if pos >= 0:
+                songs, index = cand, pos
+                break
+        if index < 0:
             return False
-        index = next(
-            (
-                i
-                for i, s in enumerate(songs)
-                if s.video_id == self.current_song.video_id
-            ),
-            -1,
-        )
         if index < 0 or len(songs) < 2:
             return False
         if getattr(self, "_shuffle", False):
@@ -15787,7 +15835,7 @@ class MusicWidget(QMainWindow):
                 and not self._radio_queue
             ):
                 self._radio_waiting = True
-                self._load_related(self.current_song.video_id)
+                self._load_related(self.current_song)
         else:
             self._radio_waiting = False
             self.lbl_status.setText("Радио выключено")
