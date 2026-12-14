@@ -10539,10 +10539,13 @@ class LyricsScreen(QWidget):
             self.lbl_empty.hide()
         self.list_lyrics.scrollToTop()
         self._apply_mpv_subtitles()
-        if self._video_active and self._text_enabled and not self._timed:
-            self._set_lyrics_overlay(True)
-        if not self._text_enabled or (self._video_active and self._timed):
-            # во время видео с синхронизированным текстом - только субтитр
+        if self._video_active:
+            # видео: текст песни не показываем, только субтитры ролика
+            self._set_lyrics_overlay(False)
+            self.list_lyrics.hide()
+            self.lbl_empty.hide()
+            self.lbl_subtitle.hide()
+        elif not self._text_enabled:
             self.list_lyrics.hide()
             self.lbl_empty.hide()
         self._sync_presence()
@@ -10568,19 +10571,7 @@ class LyricsScreen(QWidget):
             index = active_lyric_index(self._timed, position)
             if index != self._active:
                 self._set_active(index)
-            if self._video_active and self._text_enabled and not self._mpv_subtitles:
-                if 0 <= index < len(self._timed):
-                    line = self._timed[index][1]
-                    if line != self.lbl_subtitle.text():
-                        # строка выплывает, а не появляется рывком
-                        self.lbl_subtitle.setText(line)
-                        self._subtitle_anim.stop()
-                        self._subtitle_anim.setStartValue(0.0)
-                        self._subtitle_anim.setEndValue(1.0)
-                        self._subtitle_anim.start()
-                    self.lbl_subtitle.show()
-                else:
-                    self.lbl_subtitle.hide()
+            # при видео текст песни не рисуем: только субтитры ролика (CC)
         if self._video_active or self._video_loading:
             return  # без пульсации, чтобы не мешать видео
         if self._envelope and position >= 0:
@@ -10717,14 +10708,13 @@ class LyricsScreen(QWidget):
             self._set_lyrics_overlay(False)
             return
         if self._video_active:
-            if self._timed:
-                # синхронизированный текст - субтитры рисует mpv
-                self._set_lyrics_overlay(False)
-                self.list_lyrics.hide()
-                self.lbl_empty.hide()
-            else:
-                # обычный текст - полупрозрачный оверлей поверх видео
-                self._set_lyrics_overlay(True)
+            # При видео кнопка управляет только субтитрами самого ролика
+            # (CC выше через sub-visibility); текст песни поверх видео не
+            # показываем - он мешает. Текст песни - только в аудио-режиме ниже.
+            self._set_lyrics_overlay(False)
+            self.list_lyrics.hide()
+            self.lbl_empty.hide()
+            self.lbl_subtitle.hide()
             return
         self._set_lyrics_overlay(False)
         self.list_lyrics.show()
@@ -11060,13 +11050,13 @@ class LyricsScreen(QWidget):
         if self._stream_subtitle_path:
             # у ролика есть свои субтитры - они приоритетнее текста песни
             self._mpv._send(["sub-add", self._stream_subtitle_path, "select"])
+            self._mpv.set_property("sub-visibility", bool(self._text_enabled))
             self._mpv_subtitles = True
         else:
             self._apply_mpv_subtitles()
-        if not self._timed and self._text_enabled:
-            self._set_lyrics_overlay(True)
-        else:
-            self._set_lyrics_overlay(False)
+        # при видео текст песни не показываем: только субтитры ролика
+        self._set_lyrics_overlay(False)
+        self.lbl_subtitle.hide()
         self._sync_presence()
         update_size = getattr(self.window(), "_update_compact_size", None)
         if update_size is not None:
@@ -11499,21 +11489,15 @@ class LyricsScreen(QWidget):
         self._layout_video_overlays()
 
     def _apply_mpv_subtitles(self) -> None:
-        """Синхронизированный текст отдаём mpv: субтитры рисуются поверх видео."""
+        """При видео субтитры - только CC самого ролика (подключаются в
+        _on_mpv_loaded через sub-add и управляются sub-visibility).
+        Текст песни поверх видео не показываем: он только мешает.
+        Текст песни виден только в аудио-режиме отдельной панелью."""
         if self._mpv is None or self._stream_subtitle_path:
             return
-        if not (self._video_active and self._timed and self._text_enabled):
-            if self._mpv_subtitles:
-                self._mpv.clear_subtitles()
-            self._mpv_subtitles = False
-            return
-        cues = normalize_cues(list(self._timed))
-        if not cues:
-            return
-        width = self._mpv._video_w or 1920
-        height = self._mpv._video_h or 1080
-        self._mpv.set_subtitles(build_ass(cues, width, height))
-        self._mpv_subtitles = True
+        if self._mpv_subtitles:
+            self._mpv.clear_subtitles()
+        self._mpv_subtitles = False
 
     def _fit_video_pane(self) -> None:
         """Видео занимает всю панель; без видео - текст или обложка."""

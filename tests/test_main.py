@@ -4398,3 +4398,88 @@ def test_on_media_status_loaded_activates_and_fits(monkeypatch):
     assert ls._video_active is True
     assert ls._video_loading is False
     assert "fit" in rec
+
+
+# ----- кнопка «текст»: при видео только субтитры, при аудио только текст -----
+
+
+def _make_lyrics_stub():
+    from types import SimpleNamespace
+
+    ls = main.LyricsScreen.__new__(main.LyricsScreen)
+    rec = []
+
+    def widget(name):
+        return SimpleNamespace(
+            hide=lambda: rec.append((name, "hide")),
+            show=lambda: rec.append((name, "show")),
+            blockSignals=lambda b: None,
+            setChecked=lambda c: None,
+            count=lambda: 1,
+        )
+
+    ls.lbl_subtitle = widget("lbl_subtitle")
+    ls.list_lyrics = widget("list_lyrics")
+    ls.lbl_empty = widget("lbl_empty")
+    ls.btn_text = widget("btn_text")
+    ls._stream_subtitle_path = ""
+    ls._mpv = None
+    ls._mpv_subtitles = False
+    ls._timed = [(0.0, "la")]
+    ls._text_enabled = False
+    ls._video_active = False
+    ls._video_loading = False
+    ls._set_lyrics_overlay = lambda on: rec.append(("overlay", on))
+    ls._sync_presence = lambda: None
+    ls.split_video = SimpleNamespace(
+        sizes=lambda: [100, 100],
+        height=lambda: 400,
+        setSizes=lambda sizes: rec.append(("sizes", list(sizes))),
+    )
+    return ls, rec
+
+
+def test_video_text_enabled_shows_only_subtitles():
+    ls, rec = _make_lyrics_stub()
+    ls._video_active = True
+    ls.set_text_enabled(True)
+    assert ls._text_enabled is True
+    assert ("overlay", True) not in rec
+    assert ("overlay", False) in rec
+    assert ("list_lyrics", "hide") in rec
+    assert ("lbl_subtitle", "hide") in rec
+
+
+def test_video_text_disabled_hides_all():
+    ls, rec = _make_lyrics_stub()
+    ls._video_active = True
+    ls.set_text_enabled(False)
+    assert ("overlay", True) not in rec
+    assert ("list_lyrics", "hide") in rec
+    assert ("lbl_subtitle", "hide") in rec
+
+
+def test_audio_text_enabled_shows_lyrics_pane():
+    ls, rec = _make_lyrics_stub()
+    ls._video_active = False
+    ls.set_text_enabled(True)
+    assert ("list_lyrics", "show") in rec
+    assert ("overlay", True) not in rec
+
+
+def test_apply_mpv_subtitles_never_builds_timed_ass():
+    from types import SimpleNamespace
+
+    ls, rec = _make_lyrics_stub()
+    ls._mpv = SimpleNamespace(
+        clear_subtitles=lambda: rec.append("clear"),
+        set_subtitles=lambda text: rec.append("set_subs"),
+        _video_w=1920,
+        _video_h=1080,
+    )
+    ls._mpv_subtitles = True
+    ls._video_active = True
+    ls._text_enabled = True
+    ls._apply_mpv_subtitles()
+    assert "set_subs" not in rec
+    assert ls._mpv_subtitles is False
