@@ -4200,3 +4200,91 @@ def test_job_object_kills_child_on_close():
     finally:
         if proc.poll() is None:
             proc.kill()
+
+
+# ----- смена качества YouTube: видео не умирает при провале нового потока -----
+
+
+class _FakeSettings:
+    def __init__(self):
+        self.values = {}
+
+    def setValue(self, k, v):
+        self.values[k] = v
+
+
+def _make_quality_widget(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    w = main.MusicWidget.__new__(main.MusicWidget)
+    w.settings = _FakeSettings()
+    w._video_quality = "Максимум"
+    w._video_enabled = True
+    w.current_song = main.Song(video_id="abc123", title="T", source="youtube")
+    w.player = SimpleNamespace(stop=lambda: None)
+    w.lbl_status = SimpleNamespace(setText=lambda t: None)
+    w._resume_position_ms = 0
+    ls_calls = []
+    w._lyrics_screen = SimpleNamespace(
+        stop_video=lambda: ls_calls.append("stop_video"),
+        play_stream=lambda *a, **k: ls_calls.append(("play_stream", a, k)),
+        _pending_seek_ms=0,
+    )
+    starts = []
+    w._start_video_download = lambda song, allow_stream=True: starts.append(
+        allow_stream
+    )
+    w._clear_prefetch = lambda: None
+    w._mark_playing_kind = lambda kind: None
+    w._schedule_stream_prefetch = lambda: None
+    return w, ls_calls, starts
+
+
+def test_quality_switch_keeps_video_and_falls_back_once(monkeypatch):
+    w, ls_calls, starts = _make_quality_widget(monkeypatch)
+    w._on_quality_changed("720p")
+    assert "stop_video" not in ls_calls
+    assert w._quality_prev == "Максимум"
+    assert starts == [True]
+    # новый поток не открылся -> откат на предыдущее качество, видео живо
+    w._on_stream_resolved(("abc123", "", "", [], "format unavailable", ""))
+    assert w._video_quality == "Максимум"
+    assert starts == [True, True]
+    assert "stop_video" not in ls_calls
+    # вторая ошибка подряд: откат исчерпан -> штатная загрузка файла
+    w._on_stream_resolved(("abc123", "", "", [], "boom", ""))
+    assert starts[-1] is False
+
+
+def test_quality_success_clears_prev_and_plays(monkeypatch):
+    w, ls_calls, starts = _make_quality_widget(monkeypatch)
+    w._on_quality_changed("720p")
+    w._on_stream_resolved(("abc123", "http://v", "http://a", [], "", ""))
+    assert any(isinstance(c, tuple) and c[0] == "play_stream" for c in ls_calls)
+    assert w._quality_prev is None
+    # ошибка после успеха не откатывает молча на старое качество
+    w._on_stream_resolved(("abc123", "", "", [], "boom", ""))
+    assert w._video_quality == "720p"
+    assert starts[-1] is False
+
+
+def test_quality_stale_resolve_restarted_not_played(monkeypatch):
+    w, ls_calls, starts = _make_quality_widget(monkeypatch)
+    w._on_quality_changed("720p")
+    w._on_quality_changed("1080p")
+    before = list(starts)
+    w._quality_request = "720p"  # пришла резолюция прошлого запроса
+    w._on_stream_resolved(("abc123", "http://v", "http://a", [], "", ""))
+    assert not any(isinstance(c, tuple) and c[0] == "play_stream" for c in ls_calls)
+    assert len(starts) == len(before) + 1
+
+
+def test_enter_fullscreen_without_video_gives_feedback():
+    ls = main.LyricsScreen.__new__(main.LyricsScreen)
+    ls._video_active = False
+    ls._video_loading = False
+    seen = []
+    ls.set_video_status = seen.append
+    ls._enter_fullscreen()
+    assert seen == ["Видео ещё не загрузилось"]

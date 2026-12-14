@@ -11673,7 +11673,8 @@ class LyricsScreen(QWidget):
         self._layout_video_overlays()
 
     def _enter_fullscreen(self) -> None:
-        if not self._video_active:
+        if not self._video_active and not getattr(self, "_video_loading", False):
+            self.set_video_status("Видео ещё не загрузилось")
             return
         self._saved_geometry = self.window().geometry()
         # без ручек растягивания и перетаскивания окна
@@ -16338,6 +16339,7 @@ class MusicWidget(QMainWindow):
         return int(self._video_quality.rstrip("p")), False
 
     def _on_quality_changed(self, value: str) -> None:
+        prev = getattr(self, "_video_quality", value)
         self._video_quality = value
         self.settings.setValue("video_quality", value)
         if (
@@ -16345,10 +16347,41 @@ class MusicWidget(QMainWindow):
             and self._video_enabled
             and self.current_song.source == "youtube"
         ):
-            if self._lyrics_screen is not None:
-                self._lyrics_screen.stop_video()
-            self._video_active = False
+            # Текущее видео НЕ останавливаем: замена произойдёт только при
+            # успешном открытии нового качества. Если новый поток/загрузка
+            # провалятся, откатимся на предыдущее качество, а не оставим
+            # экран в мёртвом текстовом состоянии (фулскрин/театр при этом
+            # выглядят сломанными: _enter_fullscreen выходит без видео).
+            self._quality_prev = prev if prev != value else None
+            self._quality_fallback_used = False
+            self._quality_request = value
             self._start_video_download(self.current_song)
+
+    def _quality_fallback_available(self) -> bool:
+        """Откат на предыдущее качество один раз после провала нового.
+
+        True — откат выполнен и повторный запуск уже сделан; текущее видео
+        при этом не останавливалось и продолжает играть.
+        """
+        prev = getattr(self, "_quality_prev", None)
+        if not prev or getattr(self, "_quality_fallback_used", False):
+            return False
+        if not self.current_song:
+            return False
+        self._quality_fallback_used = True
+        self._video_quality = prev
+        self._quality_request = prev
+        self.settings.setValue("video_quality", prev)
+        ls = self._lyrics_screen
+        if ls is not None and hasattr(ls, "cmb_quality"):
+            idx = ls.cmb_quality.findText(prev)
+            if idx >= 0:
+                ls.cmb_quality.blockSignals(True)
+                ls.cmb_quality.setCurrentIndex(idx)
+                ls.cmb_quality.blockSignals(False)
+        log_video(f"quality fallback to {prev}")
+        self._start_video_download(self.current_song)
+        return True
 
     def _on_text_toggled(self, enabled: bool) -> None:
         self._text_enabled = enabled
@@ -16603,13 +16636,21 @@ class MusicWidget(QMainWindow):
         video_id, video_url, audio_url, headers, error, captions = result
         if not self.current_song or self.current_song.video_id != video_id:
             return
+        if getattr(self, "_quality_request", None) not in (None, self._video_quality):
+            # пришла устаревшая резолюция (качество успели переключить ещё раз)
+            log_video("stream resolve stale (quality changed again), restarting")
+            self._start_video_download(self.current_song)
+            return
         if error or not video_url:
             log_video(f"stream resolve failed: {error}")
+            if self._quality_fallback_available():
+                return
             self._start_video_download(self.current_song, allow_stream=False)
             return
         self._clear_prefetch()
         self.player.stop()
         self._video_active = True
+        self._quality_prev = None
         self._radio_waiting = False
         if self._lyrics_screen is not None:
             self._lyrics_screen.play_stream(
@@ -16631,7 +16672,13 @@ class MusicWidget(QMainWindow):
         )
         if not self.current_song or self.current_song.video_id != video_id:
             return
+        if getattr(self, "_quality_request", None) not in (None, self._video_quality):
+            log_video("video download stale (quality changed again), restarting")
+            self._start_video_download(self.current_song)
+            return
         if error or not path:
+            if self._quality_fallback_available():
+                return
             reason = (error or "файл не создан")[:120]
             self.lbl_status.setText(f"Видео недоступно: {reason}")
             # один сбой не отключает видео навсегда: следующий трек попробует снова
@@ -16645,6 +16692,7 @@ class MusicWidget(QMainWindow):
         self._clear_prefetch()
         self.player.stop()
         self._video_active = True
+        self._quality_prev = None
         self._current_video_file = path
         self._radio_waiting = False
         if self._lyrics_screen is not None:
