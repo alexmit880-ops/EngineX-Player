@@ -4307,3 +4307,43 @@ def test_playback_failure_falls_back_to_prev_quality(monkeypatch):
     assert w._video_quality == "Максимум"
     assert len(starts) == 2
     assert "stop_video" not in ls_calls
+
+
+# ----- оверлеи поверх видео: перераскладка после переезда сплиттера -----
+
+
+def test_fit_video_pane_relayouts_overlays_after_resize():
+    from types import SimpleNamespace
+
+    ls = main.LyricsScreen.__new__(main.LyricsScreen)
+    order = []
+    ls._video_active = True
+    ls.list_lyrics = SimpleNamespace(
+        hide=lambda: order.append("hide_lyrics"),
+        show=lambda: order.append("show_lyrics"),
+    )
+    ls.split_video = SimpleNamespace(
+        setSizes=lambda sizes: order.append(("sizes", list(sizes)))
+    )
+    ls._layout_video_overlays = lambda: order.append("layout")
+    ls._fit_video_pane()
+    assert order == ["hide_lyrics", ("sizes", [1, 0]), "layout"]
+    order.clear()
+    ls._video_active = False
+    ls._fit_video_pane()
+    assert order == ["show_lyrics", ("sizes", [0, 1]), "layout"]
+
+
+def test_video_split_moved_relayouts_overlays():
+    from types import SimpleNamespace
+
+    w = main.MusicWidget.__new__(main.MusicWidget)
+    w.settings = _FakeSettings()
+    calls = []
+    w._lyrics_screen = SimpleNamespace(
+        split_video=SimpleNamespace(sizes=lambda: [100, 200]),
+        _layout_video_overlays=lambda: calls.append("layout"),
+    )
+    w._on_video_split_moved()
+    assert calls == ["layout"]
+    assert w.settings.values["video_split"] == [100, 200]

@@ -11517,9 +11517,13 @@ class LyricsScreen(QWidget):
             # мини-обложка под видео не нужна: она есть в нижней панели
             self.list_lyrics.hide()
             self.split_video.setSizes([1, 0])
-            return
-        self.list_lyrics.show()
-        self.split_video.setSizes([0, 1])
+        else:
+            self.list_lyrics.show()
+            self.split_video.setSizes([0, 1])
+        # сплиттер переехал - оверлеи (субтитры/текст/управление) пересчитать
+        # под новую геометрию видео, иначе они остаются на старом месте и
+        # перекрывают видео после перехода к следующему треку/видео
+        self._layout_video_overlays()
 
     def _normal_video_height(self) -> int:
         return 120 if self._embedded else 220
@@ -13039,7 +13043,10 @@ class MusicWidget(QMainWindow):
         )
         if self._lyrics_screen is not None:
             self._lyrics_screen.split_video.splitterMoved.connect(
-                lambda *_: self._layout_save_timer.start()
+                lambda *_: (
+                    self._lyrics_screen._layout_video_overlays(),
+                    self._layout_save_timer.start(),
+                )
             )
         # пропорции применяем после show(): до него у сплиттеров нет размера
         QTimer.singleShot(0, self._restore_splitter_proportions)
@@ -16402,6 +16409,7 @@ class MusicWidget(QMainWindow):
             self.settings.setValue(
                 "video_split", self._lyrics_screen.split_video.sizes()
             )
+            self._lyrics_screen._layout_video_overlays()
 
     def _on_autoplay_toggled(self, enabled: bool) -> None:
         self._autoplay = enabled
