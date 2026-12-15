@@ -5096,3 +5096,29 @@ def test_search_worker_videos_only_uses_video_search(qapp):
     worker.finished.connect(lambda r: out.append(r))
     worker.run()
     assert out == [("query", expected)]
+
+
+# ----- пауза фонового анализа громкости: без busy-spin -----
+
+
+def test_loudness_hold_wait_blocks_while_set():
+    import threading
+    import time as _time
+
+    main._LOUDNESS_HOLD.set()
+    done = threading.Event()
+
+    def target():
+        main._wait_loudness_hold()
+        done.set()
+
+    t = threading.Thread(target=target, daemon=True)
+    t.start()
+    try:
+        _time.sleep(0.8)
+        assert t.is_alive() and not done.is_set()
+    finally:
+        main._LOUDNESS_HOLD.clear()
+    assert done.wait(3.0)
+    t.join(timeout=3.0)
+    assert not t.is_alive()

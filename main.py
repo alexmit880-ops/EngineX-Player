@@ -4094,6 +4094,14 @@ def measure_loudnorm(path: str, timeout: int = 900) -> Optional[dict]:
 
 ANALYZER_VERSION = 2
 _LOUDNESS_HOLD = threading.Event()
+
+
+def _wait_loudness_hold() -> None:
+    """Пауза фонового анализа громкости на время видео (флаг установлен)."""
+    while _LOUDNESS_HOLD.is_set():
+        time.sleep(0.5)
+
+
 _LOUDNORM_AF = "loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json"
 
 
@@ -5436,6 +5444,7 @@ class LocalLoudnessWorker(QThread):
                 continue
             if load_loudness(path) is not None:
                 continue
+            _wait_loudness_hold()
             meas = measure_loudnorm(path)
             if meas is None:
                 log_video(f"loudness measure failed: {path}")
@@ -5478,7 +5487,10 @@ class LocalTrackAnalysisWorker(QThread):
             if self.isInterruptionRequested():
                 break
             while _LOUDNESS_HOLD.is_set() and not self.isInterruptionRequested():
-                _LOUDNESS_HOLD.wait(1.0)
+                # Event.wait() при установленном флаге возвращается сразу же:
+                # это был busy-spin на 100% ядра всё время видео, голодавший
+                # главный поток. Спим короткими интервалами вместо ожидания.
+                time.sleep(0.5)
             path = str(job.get("path") or "")
             try:
                 Path(path).stat()
