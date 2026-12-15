@@ -5968,6 +5968,11 @@ _YT_DEAD_TTL = 300.0
 # (стрим-резолв, видео-загрузка, префетч) не должны долбить yt-dlp повторно.
 _YT_INFO_CACHE: dict[str, tuple[float, dict]] = {}
 _YT_INFO_TTL = 120.0
+# Негативный кэш: параллельные пути одного трека не долбят yt-dlp по кругу
+# впустую в первые секунды после провала (отложенный повтор при бот-стене
+# идёт через 15 с и сюда не попадает).
+_YT_FAIL_CACHE: dict[str, tuple[float, str]] = {}
+_YT_FAIL_TTL = 10.0
 _YT_COOKIE_BROWSERS = ("firefox", "chrome", "edge")
 _INVIDIOUS_GOOD: Optional[str] = (
     QSettings("SubQ", "YouTubeMusicWidget").value("invidious_good") or None
@@ -6060,17 +6065,23 @@ def _media_formats(info) -> list[dict]:
     return out
 
 
-def _extract_with_variants(url: str, base_opts: dict):
+def _extract_with_variants(url: str, base_opts: dict, cancel_event=None):
     """extract_info по вариантам кук; успех — есть медиаформаты.
 
     Возвращает (info, вариант). Бросает последнюю ошибку, если не вышло.
+    cancel_event: кооперативная отмена проигравшего потока гонки resolve.
     """
     global _YT_GOOD_VARIANT
     cached = _YT_INFO_CACHE.get(url)
     if cached and time.monotonic() - cached[0] < _YT_INFO_TTL:
         return cached[1], "cache"
+    failed = _YT_FAIL_CACHE.get(url)
+    if failed and time.monotonic() - failed[0] < _YT_FAIL_TTL:
+        raise RuntimeError(failed[1])
     last_exc: Optional[Exception] = None
     for label, extra in _yt_variants():
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("resolve cancelled (race lost)")
         opts = {**base_opts, **extra}
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -6087,6 +6098,7 @@ def _extract_with_variants(url: str, base_opts: dict):
                     "could not find",
                     "unsupported browser",
                     "cookies database",
+                    "Unable to handle request",
                 )
             ):
                 _YT_DEAD_VARIANTS[label] = time.monotonic()
@@ -6102,9 +6114,15 @@ def _extract_with_variants(url: str, base_opts: dict):
             return info, label
         _YT_DEAD_VARIANTS[label] = time.monotonic()
         log_video(f"yt-dlp variant {label}: no media formats (SABR/antibot)")
+    err_text = (
+        str(last_exc)
+        if last_exc is not None
+        else "YouTube не отдал медиаформаты (антибот/SABR)"
+    )
+    _YT_FAIL_CACHE[url] = (time.monotonic(), err_text)
     if last_exc is not None:
         raise last_exc
-    raise RuntimeError("YouTube не отдал медиаформаты (антибот/SABR)")
+    raise RuntimeError(err_text)
 
 
 def _invidious_hosts() -> list[str]:
@@ -6592,7 +6610,9 @@ def resolve_stream_urls(
             "socket_timeout": 10,
         }
         info, _variant = _extract_with_variants(
-            f"https://music.youtube.com/watch?v={video_id}", opts
+            f"https://music.youtube.com/watch?v={video_id}",
+            opts,
+            cancel_event=cancel,
         )
         picked = pick_stream_formats(
             list((info or {}).get("formats") or []), max_height
@@ -6614,6 +6634,9 @@ def resolve_stream_urls(
 
     from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
+    import threading
+
+    cancel = threading.Event()
     pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="resolve")
     try:
         futures = {
@@ -6627,13 +6650,16 @@ def resolve_stream_urls(
             )
             for fut in done_futures:
                 try:
-                    return fut.result()
+                    result = fut.result()
+                    cancel.set()  # проигравший поток останавливается на границе вариантов
+                    return result
                 except Exception as exc:
                     errors.append(f"{futures[fut]}: {exc}")
             if not pending:
                 break
         raise RuntimeError("; ".join(errors) or "не удалось получить потоки")
     finally:
+        cancel.set()
         pool.shutdown(wait=False)
 
 

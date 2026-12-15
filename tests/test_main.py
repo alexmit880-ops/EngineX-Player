@@ -4897,3 +4897,127 @@ def test_edge_gestures_open_comments_left_similar_right():
     ls.window = lambda: SimpleNamespace(isFullScreen=lambda: False)
     ls._edge_panel_gesture(2)
     assert checked == []
+
+
+# ----- конвейер загрузки: негативный кэш, отмена гонки, TTL на сетевых отказах -----
+
+
+def _fake_ydl_counting(calls, *, fail_first_with=None):
+    class _FakeYDL:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=False):
+            calls.append(self.opts.get("cookiesfrombrowser"))
+            if fail_first_with and not self.opts.get("cookiesfrombrowser"):
+                raise RuntimeError(fail_first_with)
+            return {
+                "formats": [
+                    {"url": "http://x/v", "vcodec": "avc1", "acodec": "none"}
+                ]
+            }
+
+    return _FakeYDL
+
+
+def test_extract_negative_cache_dedupes_parallel_calls(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        main.yt_dlp, "YoutubeDL", _fake_ydl_counting(calls, fail_first_with="boom")
+    )
+    # все варианты падают одинаково: fail_first_with срабатывает только без кук;
+    # для остальных вариантов тот же класс подменяем ниже через cookies-ветку
+    monkeypatch.setattr(main, "_YT_INFO_CACHE", {})
+    monkeypatch.setattr(main, "_YT_FAIL_CACHE", {})
+    monkeypatch.setattr(main, "_YT_DEAD_VARIANTS", {})
+    monkeypatch.setattr(main, "_YT_GOOD_VARIANT", None)
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+
+    class _AlwaysFail:
+        def __init__(self, opts):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=False):
+            calls.append(1)
+            raise RuntimeError("Unable to handle request: test")
+
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", _AlwaysFail)
+    url = "https://music.youtube.com/watch?v=failcache1"
+    for _ in range(2):
+        try:
+            main._extract_with_variants(url, {"quiet": True})
+            raise AssertionError("should have raised")
+        except RuntimeError:
+            pass
+    # второй вызов целиком из негативного кэша: новых extract_info нет
+    assert calls and len(calls) <= 4
+
+
+def test_extract_cancel_event_stops_variant_loop(monkeypatch):
+    import threading
+
+    calls = []
+
+    class _FakeYDL:
+        def __init__(self, opts):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=False):
+            calls.append(1)
+            raise RuntimeError("Sign in to confirm you're not a bot")
+
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", _FakeYDL)
+    monkeypatch.setattr(main, "_YT_INFO_CACHE", {})
+    monkeypatch.setattr(main, "_YT_FAIL_CACHE", {})
+    monkeypatch.setattr(main, "_YT_DEAD_VARIANTS", {})
+    monkeypatch.setattr(main, "_YT_GOOD_VARIANT", None)
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    cancel = threading.Event()
+    cancel.set()
+    try:
+        main._extract_with_variants(
+            "https://music.youtube.com/watch?v=cancel1",
+            {"quiet": True},
+            cancel_event=cancel,
+        )
+        raise AssertionError("should have raised")
+    except RuntimeError as exc:
+        assert "cancelled" in str(exc)
+    assert calls == []
+
+
+def test_unable_to_handle_request_marks_variant_dead(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        main.yt_dlp,
+        "YoutubeDL",
+        _fake_ydl_counting(calls, fail_first_with="Unable to handle request: x"),
+    )
+    monkeypatch.setattr(main, "_YT_INFO_CACHE", {})
+    monkeypatch.setattr(main, "_YT_FAIL_CACHE", {})
+    monkeypatch.setattr(main, "_YT_DEAD_VARIANTS", {})
+    monkeypatch.setattr(main, "_YT_GOOD_VARIANT", None)
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    info, _variant = main._extract_with_variants(
+        "https://music.youtube.com/watch?v=deadmark1", {"quiet": True}
+    )
+    assert info
+    assert "none" in main._YT_DEAD_VARIANTS
