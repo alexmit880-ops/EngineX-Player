@@ -10055,6 +10055,7 @@ class LyricsScreen(QWidget):
     quality_changed = pyqtSignal(str)
     text_toggled = pyqtSignal(bool)
     comments_requested = pyqtSignal(str)
+    similar_chosen = pyqtSignal(object)  # Song из панели похожих (фулскрин)
     autoplay_changed = pyqtSignal(bool)
 
     def __init__(self, position_provider, parent=None) -> None:
@@ -10312,6 +10313,14 @@ class LyricsScreen(QWidget):
         self.btn_comments.setToolTip("Комментарии YouTube")
         self.btn_comments.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_comments.toggled.connect(self._toggle_comments)
+        self.btn_similar = QPushButton("")
+        self.btn_similar.setCheckable(True)
+        self.btn_similar.setFixedSize(28, 24)
+        self.btn_similar.setToolTip(
+            "Похожие треки (панель сбоку, можно в полном экране)"
+        )
+        self.btn_similar.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_similar.toggled.connect(self._toggle_similar)
         self.btn_dialogue = QPushButton("Диалоги")
         self.btn_dialogue.setCheckable(True)
         self.btn_dialogue.setFixedSize(72, 24)
@@ -10326,6 +10335,7 @@ class LyricsScreen(QWidget):
             self.btn_autoplay,
             self.btn_settings,
             self.btn_comments,
+            self.btn_similar,
             self.btn_dialogue,
         ):
             b.setStyleSheet(
@@ -10343,6 +10353,7 @@ class LyricsScreen(QWidget):
             (self.btn_autoplay, "repeat"),
             (self.btn_settings, "sliders"),
             (self.btn_comments, "comment"),
+            (self.btn_similar, "mix"),
         ):
             _button.setText("")
             set_button_icon(_button, _kind, 15)
@@ -10357,6 +10368,7 @@ class LyricsScreen(QWidget):
         vc.addWidget(self.btn_autoplay)
         vc.addWidget(self.btn_text)
         vc.addWidget(self.btn_comments)
+        vc.addWidget(self.btn_similar)
         vc.addWidget(self.btn_dialogue)
         vc.addWidget(self.btn_settings)
         vc.addWidget(self.btn_full)
@@ -10394,6 +10406,29 @@ class LyricsScreen(QWidget):
         _cpl.addWidget(self.list_comments, 1)
         self.panel_comments.hide()
         self.panel_comments.setParent(self)
+        # панель похожих треков сбоку (работает и в полном экране):
+        # выбор трека не выходит из фулскрина
+        self.panel_similar = QWidget(self)
+        self.panel_similar.setObjectName("similarPanel")
+        self.panel_similar.setStyleSheet(
+            """
+            #similarPanel { background: rgba(18,18,20,0.92); border-radius: 12px; }
+            QLabel { color:#fff; font-size:12px; font-weight:700; }
+            """
+        )
+        _spl = QVBoxLayout(self.panel_similar)
+        _spl.setContentsMargins(10, 8, 10, 8)
+        _spl.setSpacing(4)
+        self.lbl_similar_head = QLabel("Похожие треки")
+        _spl.addWidget(self.lbl_similar_head)
+        self.list_similar_panel = SongListWidget()
+        self.list_similar_panel.song_clicked.connect(
+            lambda song: self.similar_chosen.emit(song)
+        )
+        _spl.addWidget(self.list_similar_panel, 1)
+        self.panel_similar.hide()
+        self.panel_similar.setParent(self)
+        self._similar_songs: list[Song] = []
         self._esc_fullscreen = QShortcut(QKeySequence("Escape"), self)
         self._esc_fullscreen.setContext(Qt.ShortcutContext.ApplicationShortcut)
         self._esc_fullscreen.activated.connect(self._exit_fullscreen)
@@ -11236,6 +11271,19 @@ class LyricsScreen(QWidget):
         self.list_comments.clear()
         self.list_comments.addItem(f"Комментарии недоступны: {message[:120]}")
 
+    def set_similar_songs(self, songs) -> None:
+        """Заполняет панель похожих (музыка/видео по своим источникам)."""
+        self._similar_songs = list(songs or [])
+        self.list_similar_panel.clear()
+        for s in self._similar_songs:
+            self.list_similar_panel.add_song(s)
+
+    def _toggle_similar(self, checked: bool) -> None:
+        self.panel_similar.setVisible(checked)
+        if checked:
+            self._layout_video_overlays()
+            self.panel_similar.raise_()
+
     def _toggle_comments(self, checked: bool) -> None:
         self.panel_comments.setVisible(checked)
         if checked:
@@ -11252,6 +11300,10 @@ class LyricsScreen(QWidget):
         self.btn_comments.blockSignals(True)
         self.btn_comments.setChecked(False)
         self.btn_comments.blockSignals(False)
+        self.panel_similar.hide()
+        self.btn_similar.blockSignals(True)
+        self.btn_similar.setChecked(False)
+        self.btn_similar.blockSignals(False)
         self._stall_timer.stop()
         self._buffering = False
         if self._mpv is not None:
@@ -11651,7 +11703,7 @@ class LyricsScreen(QWidget):
             if self.panel_comments.isVisible():
                 panel_w = max(220, min(320, self.width() - 16))
                 self.panel_comments.setGeometry(
-                    self.width() - panel_w - 8,
+                    8,
                     8,
                     panel_w,
                     max(120, self.height() - 16),
@@ -11701,15 +11753,26 @@ class LyricsScreen(QWidget):
             )
             self.lbl_subtitle.raise_()
         if self.panel_comments.isVisible():
+            # комментарии - слева (жест к левому краю), похожие - справа
             panel_w = max(220, min(320, int(video.width() * 0.38)))
             panel_h = max(120, video.height() - controls_h - 2 * margin - 8)
             self.panel_comments.setGeometry(
-                video.x() + video.width() - panel_w - margin,
+                video.x() + margin,
                 video.y() + margin,
                 panel_w,
                 panel_h,
             )
             self.panel_comments.raise_()
+        if self.panel_similar.isVisible():
+            panel_w = max(220, min(320, int(video.width() * 0.38)))
+            panel_h = max(120, video.height() - controls_h - 2 * margin - 8)
+            self.panel_similar.setGeometry(
+                video.x() + video.width() - panel_w - margin,
+                video.y() + margin,
+                panel_w,
+                panel_h,
+            )
+            self.panel_similar.raise_()
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
@@ -12010,9 +12073,27 @@ class LyricsScreen(QWidget):
             return
         super().mousePressEvent(event)
 
+    def _edge_panel_gesture(self, x: float) -> None:
+        """Жест у краёв экрана в полном экране: влево - комментарии,
+        вправо до конца - похожие треки. Панели потом закрываются
+        повторным нажатием их кнопок в панели управления."""
+        if not self.window().isFullScreen() or not self._video_active:
+            return
+        width = self.width()
+        if x <= 6:
+            if not self.panel_comments.isVisible():
+                self.btn_comments.setChecked(True)
+        elif x >= width - 6:
+            if not self.panel_similar.isVisible():
+                self.btn_similar.setChecked(True)
+
     def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
         # экран неподвижен: движение мыши только для управления, не для перетаскивания
         self._drag_pos = None
+        try:
+            self._edge_panel_gesture(event.position().x())
+        except Exception:
+            pass
         super().mouseMoveEvent(event)
 
 
@@ -13291,6 +13372,7 @@ class MusicWidget(QMainWindow):
         self._lyrics_screen.video_disabled.connect(self._disable_video)
         self._lyrics_screen.video_finished.connect(self._on_video_finished)
         self._lyrics_screen.video_failed.connect(self._on_video_failed)
+        self._lyrics_screen.similar_chosen.connect(self._play_song)
         self._lyrics_screen.video_stopped.connect(self._on_video_stopped)
         self._lyrics_screen.local_video_requested.connect(self._prepare_local_video)
         self._lyrics_screen.comments_requested.connect(self._on_comments_requested)
@@ -14962,6 +15044,16 @@ class MusicWidget(QMainWindow):
             ):
                 self._toggle_theater()
                 return True
+            # F как T: глобально через фильтр главного окна, а не только
+            # когда фокус на видео-экране (иначе клавиша мертва до клика по видео)
+            if (
+                not isinstance(focus, (QLineEdit, QTextEdit))
+                and getattr(self, "_lyrics_screen", None) is not None
+                and self._lyrics_screen.isVisible()
+                and _is_physical_letter(event, "F")
+            ):
+                self._lyrics_screen._toggle_fullscreen()
+                return True
             if (
                 event.key() == Qt.Key.Key_Escape
                 and self._theater
@@ -15579,6 +15671,8 @@ class MusicWidget(QMainWindow):
 
     def _load_related(self, song: Song) -> None:
         self.list_similar.clear()
+        if self._lyrics_screen is not None:
+            self._lyrics_screen.set_similar_songs([])
         self.lbl_status.setText("Подбираю похожие…")
         self._related_worker = RelatedWorker(self.service, song)
         self._related_worker.finished.connect(self._on_related_done)
@@ -15593,9 +15687,12 @@ class MusicWidget(QMainWindow):
             self._radio_waiting = False
             self.lbl_status.setText("Похожие недоступны")
             return
+        filtered = filter_disliked(payload, self._disliked_ids())
         self.list_similar.clear()
-        for s in filter_disliked(payload, self._disliked_ids()):
+        for s in filtered:
             self.list_similar.add_song(s)
+        if self._lyrics_screen is not None:
+            self._lyrics_screen.set_similar_songs(filtered)
         if self.lbl_status.text() == "Подбираю похожие…":
             self.lbl_status.setText("Готово")
         # радио ждало похожие для текущего трека

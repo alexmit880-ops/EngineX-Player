@@ -4812,3 +4812,88 @@ def test_bot_wall_download_delayed_retry_and_reason(monkeypatch):
     )
     assert "Не удалось загрузить:" in statuses[-1]
     assert "Unable to handle request" in statuses[-1]
+
+
+# ----- F глобально как T + панель похожих в полном экране -----
+
+
+def test_f_key_routes_to_fullscreen_via_event_filter(qapp):
+    from types import SimpleNamespace
+
+    from PyQt6.QtCore import QEvent
+
+    w = main.MusicWidget.__new__(main.MusicWidget)
+    toggled = []
+    w._theater = False
+    w._lyrics_screen = SimpleNamespace(
+        _toggle_fullscreen=lambda: toggled.append("fs"),
+        isVisible=lambda: True,
+    )
+
+    class _Ev:
+        def type(self):
+            return QEvent.Type.KeyPress
+
+        def modifiers(self):
+            return main.Qt.KeyboardModifier.NoModifier
+
+        def key(self):
+            return main.Qt.Key.Key_F
+
+    assert w.eventFilter(None, _Ev()) is True
+    assert toggled == ["fs"]
+
+
+def test_similar_panel_populate_and_toggle():
+    from types import SimpleNamespace
+
+    ls = main.LyricsScreen.__new__(main.LyricsScreen)
+    added = []
+    ls.list_similar_panel = SimpleNamespace(
+        clear=lambda: added.append("clear"),
+        add_song=lambda s: added.append(s.video_id),
+    )
+    ls.set_similar_songs(
+        [
+            main.Song(video_id="a", title="A"),
+            main.Song(video_id="b", title="B"),
+        ]
+    )
+    assert added == ["clear", "a", "b"]
+    rec = []
+    ls.panel_similar = SimpleNamespace(
+        setVisible=lambda v: rec.append(("vis", v)),
+        raise_=lambda: rec.append("raise"),
+    )
+    ls._layout_video_overlays = lambda: rec.append("layout")
+    ls._toggle_similar(True)
+    assert rec == [("vis", True), "layout", "raise"]
+
+
+def test_edge_gestures_open_comments_left_similar_right():
+    from types import SimpleNamespace
+
+    ls = main.LyricsScreen.__new__(main.LyricsScreen)
+    ls._video_active = True
+    ls.window = lambda: SimpleNamespace(isFullScreen=lambda: True)
+    ls.width = lambda: 1000
+    checked = []
+    ls.panel_comments = SimpleNamespace(isVisible=lambda: False)
+    ls.panel_similar = SimpleNamespace(isVisible=lambda: False)
+    ls.btn_comments = SimpleNamespace(
+        setChecked=lambda v: checked.append(("comments", v))
+    )
+    ls.btn_similar = SimpleNamespace(
+        setChecked=lambda v: checked.append(("similar", v))
+    )
+    ls._edge_panel_gesture(2)
+    assert checked == [("comments", True)]
+    checked.clear()
+    ls._edge_panel_gesture(998)
+    assert checked == [("similar", True)]
+    checked.clear()
+    ls._edge_panel_gesture(500)
+    assert checked == []
+    ls.window = lambda: SimpleNamespace(isFullScreen=lambda: False)
+    ls._edge_panel_gesture(2)
+    assert checked == []
