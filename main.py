@@ -1684,6 +1684,23 @@ def parse_rutube_categories(data) -> list[dict]:
     return picks
 
 
+def _rutube_music_picks(picks: list[dict]) -> list[dict]:
+    """Только музыкальные категории Rutube.
+
+    Остальные 40 категорий (недвижимость, эзотерика, строительство...)
+    не подборки для плеера, а шум, из-за которого YouTube-подборки
+    не видно в меню. Если фильтр опустошил список (API переименовал
+    категории) - отдаём исходный, чтобы меню не опустело совсем.
+    """
+
+    def _music(pick: dict) -> bool:
+        name = str(pick.get("title") or "").strip().lower()
+        return name == "аудио" or "музык" in name or "клип" in name
+
+    filtered = [p for p in picks if _music(p)]
+    return filtered or picks
+
+
 def rutube_categories() -> list[dict]:
     """Все категории Rutube (открытый API, без ключей).
 
@@ -1708,7 +1725,7 @@ def rutube_categories() -> list[dict]:
             )
         except Exception:
             pass
-        return picks
+        return _rutube_music_picks(picks)
     except Exception as exc:
         try:
             cached = parse_rutube_categories(
@@ -1718,7 +1735,7 @@ def rutube_categories() -> list[dict]:
             cached = []
         if cached:
             log_video(f"picks rutube: API недоступен ({exc}), кэш на {len(cached)}")
-            return cached
+            return _rutube_music_picks(cached)
         raise
 
 
@@ -2052,11 +2069,11 @@ class YTMusicService:
                 top_songs = []
         return top_songs, playlists
 
-    def get_home_playlists(self, limit: int = 16) -> list[dict]:
+    def get_home_playlists(self, limit: int = 40) -> list[dict]:
         """Подборки с главной страницы YouTube Music."""
         if not self.yt:
             raise RuntimeError("ytmusicapi не установлен")
-        rows = self.yt.get_home(limit=2)
+        rows = self.yt.get_home(limit=6)
         picks: list[dict] = []
         seen: set[str] = set()
         for row in rows or []:

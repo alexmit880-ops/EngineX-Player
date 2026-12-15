@@ -5021,3 +5021,44 @@ def test_unable_to_handle_request_marks_variant_dead(monkeypatch):
     )
     assert info
     assert "none" in main._YT_DEAD_VARIANTS
+
+
+# ----- подборки главной: YouTube больше, Rutube только музыка -----
+
+
+def test_rutube_music_picks_filter():
+    picks = [
+        {"title": "Музыка"},
+        {"title": "Аудио"},
+        {"title": "Музыкальные клипы"},
+        {"title": "Аудиокниги"},
+        {"title": "Недвижимость"},
+        {"title": "Эзотерика"},
+        {"title": "Развлечения"},
+    ]
+    out = main._rutube_music_picks(picks)
+    assert [p["title"] for p in out] == ["Музыка", "Аудио", "Музыкальные клипы"]
+
+
+def test_rutube_music_picks_fallback_when_empty():
+    picks = [{"title": "Недвижимость"}]
+    assert main._rutube_music_picks(picks) == picks
+
+
+def test_get_home_playlists_default_limit_40():
+    class _FakeYT:
+        def get_home(self, limit=2):
+            return [
+                {
+                    "contents": [
+                        {"playlistId": f"PL{i}", "title": f"T{i}"}
+                        for i in range(60)
+                    ]
+                }
+            ]
+
+    svc = main.YTMusicService.__new__(main.YTMusicService)
+    svc.yt = _FakeYT()
+    picks = svc.get_home_playlists()
+    assert len(picks) == 40
+    assert picks[0]["id"] == "PL0"
