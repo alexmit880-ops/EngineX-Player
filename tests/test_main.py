@@ -5035,17 +5035,35 @@ def test_rutube_music_picks_filter():
         {"title": "Недвижимость"},
         {"title": "Эзотерика"},
         {"title": "Развлечения"},
+        {"title": "Спорт"},
+        {"title": "Фильмы"},
+        {"title": "Сериалы"},
+        {"title": "Юмор"},
+        {"title": "Видеоигры"},
+        {"title": "Аниме"},
     ]
-    out = main._rutube_music_picks(picks)
-    assert [p["title"] for p in out] == ["Музыка", "Аудио", "Музыкальные клипы"]
+    out = main._rutube_balanced_picks(picks)
+    assert [p["title"] for p in out] == [
+        "Музыка",
+        "Аудио",
+        "Музыкальные клипы",
+        "Аудиокниги",
+        "Развлечения",
+        "Спорт",
+        "Фильмы",
+        "Сериалы",
+        "Юмор",
+        "Видеоигры",
+        "Аниме",
+    ]
 
 
 def test_rutube_music_picks_fallback_when_empty():
     picks = [{"title": "Недвижимость"}]
-    assert main._rutube_music_picks(picks) == picks
+    assert main._rutube_balanced_picks(picks) == picks
 
 
-def test_get_home_playlists_default_limit_40():
+def test_get_home_playlists_default_limit_30():
     class _FakeYT:
         def get_home(self, limit=2):
             return [
@@ -5060,5 +5078,21 @@ def test_get_home_playlists_default_limit_40():
     svc = main.YTMusicService.__new__(main.YTMusicService)
     svc.yt = _FakeYT()
     picks = svc.get_home_playlists()
-    assert len(picks) == 40
+    assert len(picks) == 30
     assert picks[0]["id"] == "PL0"
+
+
+def test_search_worker_videos_only_uses_video_search(qapp):
+    from types import SimpleNamespace
+
+    expected = [main.Song(video_id="v1", title="Video", kind_hint="video")]
+    svc = SimpleNamespace(
+        search_videos=lambda q: expected,
+        search=lambda q: (_ for _ in ()).throw(AssertionError("music search used")),
+        search_channels=lambda q: (_ for _ in ()).throw(AssertionError("channels used")),
+    )
+    out = []
+    worker = main.SearchWorker(svc, "query", videos_only=True)
+    worker.finished.connect(lambda r: out.append(r))
+    worker.run()
+    assert out == [("query", expected)]

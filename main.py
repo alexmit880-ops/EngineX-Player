@@ -1684,21 +1684,45 @@ def parse_rutube_categories(data) -> list[dict]:
     return picks
 
 
-def _rutube_music_picks(picks: list[dict]) -> list[dict]:
-    """Только музыкальные категории Rutube.
+_RUTUBE_JUNK_CATEGORIES = {
+    "недвижимость",
+    "строительство и ремонт",
+    "сад и огород",
+    "религия",
+    "эзотерика",
+    "охота и рыбалка",
+    "бизнес и предпринимательство",
+    "техника и оборудование",
+    "обзоры и распаковки товаров",
+    "дизайн",
+    "лайфхаки",
+    "политика",
+}
 
-    Остальные 40 категорий (недвижимость, эзотерика, строительство...)
-    не подборки для плеера, а шум, из-за которого YouTube-подборки
-    не видно в меню. Если фильтр опустошил список (API переименовал
-    категории) - отдаём исходный, чтобы меню не опустело совсем.
+
+def _rutube_balanced_picks(picks: list[dict], limit: int = 30) -> list[dict]:
+    """Сбалансированные категории Rutube: музыкальные первыми, мусорные
+    (недвижимость, эзотерика, строительство...) выброшены, всего ~30 -
+    столько же, сколько подборок YouTube, чтобы меню не тонуло в Rutube.
+    Если после фильтра осталось слишком мало (API сменил названия) -
+    отдаём исходный список обрезанным до limit.
     """
 
+    def _name(pick: dict) -> str:
+        return str(pick.get("title") or "").strip().lower()
+
     def _music(pick: dict) -> bool:
-        name = str(pick.get("title") or "").strip().lower()
+        name = _name(pick)
         return name == "аудио" or "музык" in name or "клип" in name
 
-    filtered = [p for p in picks if _music(p)]
-    return filtered or picks
+    music = [p for p in picks if _music(p)]
+    rest = [
+        p for p in picks if not _music(p) and _name(p) not in _RUTUBE_JUNK_CATEGORIES
+    ]
+    balanced = music + rest
+    if len(balanced) < 10:
+        return picks[:limit]
+    return balanced[:limit]
 
 
 def rutube_categories() -> list[dict]:
@@ -1725,7 +1749,7 @@ def rutube_categories() -> list[dict]:
             )
         except Exception:
             pass
-        return _rutube_music_picks(picks)
+        return _rutube_balanced_picks(picks)
     except Exception as exc:
         try:
             cached = parse_rutube_categories(
@@ -1735,7 +1759,7 @@ def rutube_categories() -> list[dict]:
             cached = []
         if cached:
             log_video(f"picks rutube: API недоступен ({exc}), кэш на {len(cached)}")
-            return _rutube_music_picks(cached)
+            return _rutube_balanced_picks(cached)
         raise
 
 
@@ -2069,7 +2093,7 @@ class YTMusicService:
                 top_songs = []
         return top_songs, playlists
 
-    def get_home_playlists(self, limit: int = 40) -> list[dict]:
+    def get_home_playlists(self, limit: int = 30) -> list[dict]:
         """Подборки с главной страницы YouTube Music."""
         if not self.yt:
             raise RuntimeError("ytmusicapi не установлен")
@@ -2433,13 +2457,20 @@ class YTMusicService:
 class SearchWorker(QThread):
     finished = pyqtSignal(object)  # list[Song] | Exception
 
-    def __init__(self, service: YTMusicService, query: str) -> None:
+    def __init__(
+        self, service: YTMusicService, query: str, videos_only: bool = False
+    ) -> None:
         super().__init__()
         self.service = service
         self.query = query
+        self.videos_only = videos_only
 
     def run(self) -> None:
         try:
+            if self.videos_only:
+                # обычные ролики YouTube (не только музыка): без каналов-префиксов
+                self.finished.emit((self.query, self.service.search_videos(self.query)))
+                return
             songs = self.service.search(self.query)
             try:
                 channels = self.service.search_channels(self.query)
@@ -13365,6 +13396,7 @@ class MusicWidget(QMainWindow):
             _button.setFixedHeight(32)
         self.cmb_source = QComboBox()
         self.cmb_source.addItem("YouTube", "youtube")
+        self.cmb_source.addItem("Видео YouTube", "youtube_video")
         self.cmb_source.addItem("SoundCloud", "soundcloud")
         self.cmb_source.addItem("Rutube", "rutube")
         self.cmb_source.addItem("Internet Archive", "archive")
@@ -15321,6 +15353,22 @@ class MusicWidget(QMainWindow):
             self._archive_search_worker.finished.connect(self._on_archive_search_done)
             self._track_worker(self._archive_search_worker)
             self._archive_search_worker.start()
+            return
+        if source == "youtube_video":
+            if not self.service.available():
+                QMessageBox.warning(
+                    self, "ytmusicapi", "Установите ytmusicapi: uv add ytmusicapi"
+                )
+                return
+            self._remember_search(q)
+            self._showing_liked = False
+            self.lbl_results.setText("Видео YouTube по запросу")
+            self.list_results.clear()
+            self.lbl_status.setText("Ищу видео на YouTube…")
+            self._search_worker = SearchWorker(self.service, q, videos_only=True)
+            self._search_worker.finished.connect(self._on_search_done)
+            self._track_worker(self._search_worker)
+            self._search_worker.start()
             return
         if not self.service.available():
             QMessageBox.warning(
