@@ -2112,7 +2112,7 @@ def test_yt_variants_modes():
         "firefox",
         {"cookiesfrombrowser": ("firefox",)},
     )
-    main._YT_DEAD_VARIANTS.add("chrome")
+    main._YT_DEAD_VARIANTS["chrome"] = main.time.monotonic()
     assert "chrome" not in [label for label, _ in main._yt_variants("auto")]
     main._YT_DEAD_VARIANTS.clear()
 
@@ -4732,3 +4732,83 @@ def test_soundcloud_set_songs_full_preferred(monkeypatch):
     songs = main.soundcloud_set_songs("https://soundcloud.com/x/sets/y")
     assert len(calls) == 1
     assert songs[0].title == "Real Title"
+
+
+# ----- загрузка YouTube: мёртвые варианты протухают, extract_info общий -----
+
+
+def test_dead_variant_ttl_expires(monkeypatch):
+    monkeypatch.setattr(main, "_YT_DEAD_VARIANTS", {})
+    monkeypatch.setattr(main, "_YT_GOOD_VARIANT", None)
+    main._YT_DEAD_VARIANTS["firefox"] = main.time.monotonic()
+    labels = [label for label, _ in main._yt_variants()]
+    assert "firefox" not in labels
+    main._YT_DEAD_VARIANTS["firefox"] = main.time.monotonic() - 400
+    labels = [label for label, _ in main._yt_variants()]
+    assert "firefox" in labels
+
+
+def test_extract_with_variants_uses_info_cache(monkeypatch):
+    calls = []
+
+    class _FakeYDL:
+        def __init__(self, opts):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=False):
+            calls.append(url)
+            return {
+                "formats": [{"url": "http://x/v", "vcodec": "avc1", "acodec": "none"}]
+            }
+
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", _FakeYDL)
+    monkeypatch.setattr(main, "_YT_INFO_CACHE", {})
+    monkeypatch.setattr(main, "_YT_DEAD_VARIANTS", {})
+    monkeypatch.setattr(main, "_YT_GOOD_VARIANT", None)
+    url = "https://music.youtube.com/watch?v=cachetest1"
+    _info1, _v1 = main._extract_with_variants(url, {"quiet": True})
+    _info2, v2 = main._extract_with_variants(url, {"quiet": True})
+    assert len(calls) == 1
+    assert v2 == "cache"
+
+
+def test_bot_wall_download_delayed_retry_and_reason(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    shots = []
+
+    class _FakeTimer:
+        @staticmethod
+        def singleShot(ms, fn):
+            shots.append((ms, fn))
+
+    monkeypatch.setattr(main, "QTimer", _FakeTimer)
+    w = main.MusicWidget.__new__(main.MusicWidget)
+    song = main.Song(video_id="vid1", title="T", source="youtube")
+    w.current_song = song
+    w._wave_enabled = False
+    w._radio_enabled = False
+    w._dl_retry_tried = set()
+    statuses = []
+    w.lbl_status = SimpleNamespace(setText=lambda t: statuses.append(t))
+    w._set_play_icon = lambda b: None
+    starts = []
+    w._start_download = lambda s: starts.append(s.video_id)
+    w._on_download_done(("vid1", None, "Sign in to confirm you're not a bot"))
+    assert statuses[-1].startswith("YouTube отклонил запрос")
+    assert shots and shots[0][0] == 15000
+    shots[0][1]()  # трек всё ещё текущий -> повтор стартует
+    assert starts == ["vid1"]
+    # второй провал: в статусе конкретная причина, а не общая надпись
+    w._on_download_done(
+        ("vid1", None, "Unable to handle request: 2 unexpected error(s)")
+    )
+    assert "Не удалось загрузить:" in statuses[-1]
+    assert "Unable to handle request" in statuses[-1]

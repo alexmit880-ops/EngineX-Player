@@ -5960,7 +5960,14 @@ def _prepare_captions(info: dict, video_id: str) -> str:
 _YT_GOOD_VARIANT: Optional[str] = (
     QSettings("SubQ", "YouTubeMusicWidget").value("yt_good_variant") or None
 )
-_YT_DEAD_VARIANTS: set[str] = set()
+# Мёртвые варианты с TTL: бот-стена и запертые куки временны, вариант
+# нельзя хоронить на всю сессию - через TTL пробуем снова.
+_YT_DEAD_VARIANTS: dict[str, float] = {}
+_YT_DEAD_TTL = 300.0
+# Общий кэш extract_info по URL: параллельные пути одного трека
+# (стрим-резолв, видео-загрузка, префетч) не должны долбить yt-dlp повторно.
+_YT_INFO_CACHE: dict[str, tuple[float, dict]] = {}
+_YT_INFO_TTL = 120.0
 _YT_COOKIE_BROWSERS = ("firefox", "chrome", "edge")
 _INVIDIOUS_GOOD: Optional[str] = (
     QSettings("SubQ", "YouTubeMusicWidget").value("invidious_good") or None
@@ -5999,7 +6006,8 @@ def _yt_variants(mode: Optional[str] = None) -> list[tuple[str, dict]]:
     variants: list[tuple[str, dict]] = []
 
     def add(label: str, extra: dict) -> None:
-        if label in _YT_DEAD_VARIANTS:
+        dead_ts = _YT_DEAD_VARIANTS.get(label)
+        if dead_ts is not None and time.monotonic() - dead_ts < _YT_DEAD_TTL:
             return
         if all(label != item[0] for item in variants):
             variants.append((label, extra))
@@ -6058,6 +6066,9 @@ def _extract_with_variants(url: str, base_opts: dict):
     Возвращает (info, вариант). Бросает последнюю ошибку, если не вышло.
     """
     global _YT_GOOD_VARIANT
+    cached = _YT_INFO_CACHE.get(url)
+    if cached and time.monotonic() - cached[0] < _YT_INFO_TTL:
+        return cached[1], "cache"
     last_exc: Optional[Exception] = None
     for label, extra in _yt_variants():
         opts = {**base_opts, **extra}
@@ -6078,17 +6089,18 @@ def _extract_with_variants(url: str, base_opts: dict):
                     "cookies database",
                 )
             ):
-                _YT_DEAD_VARIANTS.add(label)
+                _YT_DEAD_VARIANTS[label] = time.monotonic()
             log_video(f"yt-dlp variant {label} failed: {str(exc)[:160]}")
             continue
         if _media_formats(info):
             _YT_GOOD_VARIANT = label
-            _YT_DEAD_VARIANTS.discard(label)
+            _YT_DEAD_VARIANTS.pop(label, None)
+            _YT_INFO_CACHE[url] = (time.monotonic(), info)
             QSettings("SubQ", "YouTubeMusicWidget").setValue("yt_good_variant", label)
             if label != "none":
                 log_video(f"yt-dlp works with cookies: {label}")
             return info, label
-        _YT_DEAD_VARIANTS.add(label)
+        _YT_DEAD_VARIANTS[label] = time.monotonic()
         log_video(f"yt-dlp variant {label}: no media formats (SABR/antibot)")
     if last_exc is not None:
         raise last_exc
@@ -7419,6 +7431,9 @@ def download_audio(
     if ffmpeg:
         opts["ffmpeg_location"] = ffmpeg
     target = source_url or f"https://music.youtube.com/watch?v={video_id}"
+    if "youtube.com" in target:
+        # тот же рабочий вариант с куками, что и у остальных путей загрузки
+        opts.update(_best_yt_variant_opts())
     with yt_dlp.YoutubeDL(opts) as ydl:
         ydl.download([target])
     mp3 = out_dir_p / f"{name}.mp3"
@@ -15463,6 +15478,11 @@ class MusicWidget(QMainWindow):
         self._track_worker(self._download_worker)
         self._download_worker.start()
 
+    def _retry_download_later(self, video_id: str) -> None:
+        """Отложенный повтор после бот-стены: только если трек всё ещё текущий."""
+        if self.current_song and self.current_song.video_id == video_id:
+            self._start_download(self.current_song)
+
     def _on_download_done(self, result) -> None:
         video_id, path, error = result
         # пользователь мог успеть переключить трек
@@ -15470,21 +15490,26 @@ class MusicWidget(QMainWindow):
             return
         if error or not path:
             song = self.current_song
-            # 1) одна повторная загрузка при сетевом сбое
-            if (
-                video_id not in self._dl_retry_tried
-                and not _is_bot_wall_error(error)
-                and song.source
-                in (
-                    "youtube",
-                    "soundcloud",
-                    "rutube",
-                )
+            # 1) одна повторная загрузка; при бот-стене - с задержкой:
+            # немедленный повтор ту же стену и получит
+            if video_id not in self._dl_retry_tried and song.source in (
+                "youtube",
+                "soundcloud",
+                "rutube",
             ):
                 self._dl_retry_tried.add(video_id)
-                self.lbl_status.setText("Загрузка не удалась — пробую ещё раз…")
-                log_video(f"download retry once: {video_id}")
-                self._start_download(song)
+                if _is_bot_wall_error(error):
+                    self.lbl_status.setText(
+                        "YouTube отклонил запрос — повтор через 15 секунд…"
+                    )
+                    log_video(f"download bot-wall delayed retry: {video_id}")
+                    QTimer.singleShot(
+                        15000, lambda vid=video_id: self._retry_download_later(vid)
+                    )
+                else:
+                    self.lbl_status.setText("Загрузка не удалась — пробую ещё раз…")
+                    log_video(f"download retry once: {video_id}")
+                    self._start_download(song)
                 return
             # 2) прямой поток вместо загрузки (Rutube/SoundCloud)
             if (
@@ -15508,7 +15533,12 @@ class MusicWidget(QMainWindow):
                 if self._fail_streak <= 12:
                     self._next()
                     return
-            self.lbl_status.setText("Не удалось загрузить — откройте в браузере")
+            reason = (str(error or "").splitlines() or [""])[0][:80]
+            self.lbl_status.setText(
+                f"Не удалось загрузить: {reason}"
+                if reason
+                else "Не удалось загрузить — откройте в браузере"
+            )
             self._set_play_icon(False)
             return
         self._fail_streak = 0
