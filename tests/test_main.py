@@ -5139,6 +5139,7 @@ def _idle_engine(monkeypatch):
     eng._job = None
     eng._socket = None
     eng._idle_timer = SimpleNamespace(stop=lambda: None)
+    eng._audio_gen = 0
     return eng, proc, killed
 
 
@@ -5197,12 +5198,66 @@ def test_liked_from_events_db_last_action_wins(tmp_path):
         "created_at TEXT)"
     )
     rows = [
-        ("youtube:aaa", "youtube", "music", "T1", "A1", "like", 214000, "2026-01-01T00:00:00"),
-        ("youtube:aaa", "youtube", "music", "T1", "A1", "unlike", 214000, "2026-01-02T00:00:00"),
-        ("youtube:bbb", "youtube", "video", "T2", "A2", "like", 100000, "2026-01-03T00:00:00"),
-        ("radio:http://x/stream", "radio", "radio", "Station", "grp", "dislike", 0, "2026-01-04T00:00:00"),
-        ("youtube:ccc", "youtube", "music", "T3", "A3", "like", 5000, "2026-01-05T00:00:00"),
-        ("youtube:ccc", "youtube", "music", "T3", "A3", "dislike", 5000, "2026-01-06T00:00:00"),
+        (
+            "youtube:aaa",
+            "youtube",
+            "music",
+            "T1",
+            "A1",
+            "like",
+            214000,
+            "2026-01-01T00:00:00",
+        ),
+        (
+            "youtube:aaa",
+            "youtube",
+            "music",
+            "T1",
+            "A1",
+            "unlike",
+            214000,
+            "2026-01-02T00:00:00",
+        ),
+        (
+            "youtube:bbb",
+            "youtube",
+            "video",
+            "T2",
+            "A2",
+            "like",
+            100000,
+            "2026-01-03T00:00:00",
+        ),
+        (
+            "radio:http://x/stream",
+            "radio",
+            "radio",
+            "Station",
+            "grp",
+            "dislike",
+            0,
+            "2026-01-04T00:00:00",
+        ),
+        (
+            "youtube:ccc",
+            "youtube",
+            "music",
+            "T3",
+            "A3",
+            "like",
+            5000,
+            "2026-01-05T00:00:00",
+        ),
+        (
+            "youtube:ccc",
+            "youtube",
+            "music",
+            "T3",
+            "A3",
+            "dislike",
+            5000,
+            "2026-01-06T00:00:00",
+        ),
     ]
     c.executemany(
         "INSERT INTO events (track_id, source, kind, title, artist, action, "
@@ -5228,12 +5283,11 @@ def test_recover_favorites_only_when_empty(monkeypatch):
     saved = []
     w._save_liked_songs = lambda: saved.append("liked")
     w._save_disliked_songs = lambda: saved.append("disliked")
-    monkeypatch.setattr(
-        main, "_liked_from_events_db", lambda path: ([song], [])
-    )
+    monkeypatch.setattr(main, "_liked_from_events_db", lambda path: ([song], []))
     w._recover_favorites_if_empty()
     assert w._liked_songs == [song]
     assert saved == ["liked"]
+
     # непустые списки не перезаписываем
     def boom(path):
         raise AssertionError("helper must not be called")
@@ -5267,3 +5321,83 @@ def test_process_creation_time_current_process():
     assert main._process_creation_time(2**31 - 1) is None or isinstance(
         main._process_creation_time(2**31 - 1), int
     )
+
+
+# ----- проверка audio-add: нет дорожки -> повтор, затем failed -----
+
+
+def _audio_engine(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    monkeypatch.setattr(
+        main,
+        "QTimer",
+        SimpleNamespace(singleShot=staticmethod(lambda *a, **k: None)),
+    )
+    eng = main.MpvEngine.__new__(main.MpvEngine)
+    eng._pending_audio = "http://audio/x"
+    eng._audio_gen = 3
+    eng._audio_retries = 0
+    eng._audio_verify_gen = -1
+    sent = []
+    eng._send = lambda cmd, request_id=None: sent.append((cmd, request_id))
+    failed = []
+    eng.failed = SimpleNamespace(emit=lambda msg: failed.append(msg))
+    return eng, sent, failed
+
+
+def test_audio_verify_stale_gen_no_send(monkeypatch):
+    eng, sent, _failed = _audio_engine(monkeypatch)
+    eng._verify_audio(2)
+    assert sent == []
+    eng._verify_audio(3)
+    assert sent == [(["get_property", "track-list"], 81)]
+
+
+def test_audio_verify_reply_retries_then_fails(monkeypatch):
+    eng, sent, failed = _audio_engine(monkeypatch)
+    eng._audio_verify_gen = 3
+    no_audio = {"request_id": 81, "data": [{"type": "video", "id": 1}]}
+    eng._handle(no_audio)
+    assert eng._audio_retries == 1
+    assert (["audio-add", "http://audio/x", "select"], None) in sent
+    eng._handle(no_audio)
+    assert eng._audio_retries == 2
+    eng._handle(no_audio)
+    assert failed == ["mpv: аудио не загрузилось"]
+
+
+def test_audio_verify_reply_ok_when_track_present(monkeypatch):
+    eng, sent, failed = _audio_engine(monkeypatch)
+    eng._audio_verify_gen = 3
+    eng._handle({"request_id": 81, "data": [{"type": "video"}, {"type": "audio"}]})
+    assert failed == []
+    assert sent == []
+
+
+# ----- субтитры: кулдаун после 429, чтобы не долбить timedtext -----
+
+
+def test_captions_cooldown_after_429(monkeypatch):
+    import time as _time
+
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    monkeypatch.setattr(main, "_CAPTIONS_COOLDOWN_UNTIL", 0.0)
+    monkeypatch.setattr(
+        main, "pick_subtitle", lambda info: {"url": "http://x", "lang": "ru"}
+    )
+
+    def boom(*a, **k):
+        raise RuntimeError("429 Client Error: Too Many Requests")
+
+    monkeypatch.setattr(main.requests, "get", boom)
+    assert main._prepare_captions({}, "vid1") == ""
+    assert main._CAPTIONS_COOLDOWN_UNTIL > _time.time() + 60
+    # в кулдауне pick_subtitle даже не вызывается
+    monkeypatch.setattr(
+        main,
+        "pick_subtitle",
+        lambda info: (_ for _ in ()).throw(AssertionError("must not call")),
+    )
+    assert main._prepare_captions({}, "vid2") == ""

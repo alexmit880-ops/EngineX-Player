@@ -6074,8 +6074,18 @@ def pick_stream_formats(
     return str(video["url"]), str(audio["url"])
 
 
+_CAPTIONS_COOLDOWN_UNTIL = 0.0
+
+
 def _prepare_captions(info: dict, video_id: str) -> str:
-    """Скачивает субтитры ролика и превращает их в чистый ASS."""
+    """Скачивает субтитры ролика и превращает их в чистый ASS.
+
+    После 429 (Too Many Requests) timedtext не долбим 120 секунд:
+    субтитры просто пропускаются для следующих роликов.
+    """
+    global _CAPTIONS_COOLDOWN_UNTIL
+    if time.time() < _CAPTIONS_COOLDOWN_UNTIL:
+        return ""
     track = pick_subtitle(info)
     if track is None:
         return ""
@@ -6094,6 +6104,8 @@ def _prepare_captions(info: dict, video_id: str) -> str:
         log_video(f"captions prepared: {len(cues)} cues ({track['lang']})")
         return str(target)
     except Exception as exc:
+        if "429" in str(exc):
+            _CAPTIONS_COOLDOWN_UNTIL = time.time() + 120.0
         log_video(f"captions failed: {exc}")
         return ""
 
@@ -9630,6 +9642,9 @@ class MpvEngine(QObject):
         self._video_h = 0
         self._requested_channels = ""
         self._pending_audio = ""
+        self._audio_gen = 0
+        self._audio_retries = 0
+        self._audio_verify_gen = -1
         self._default_user_agent = ""
         self._default_referrer = ""
         self._custom_ua = False
@@ -9807,6 +9822,7 @@ class MpvEngine(QObject):
         self._send(["stop"])
         self._position_ms = 0
         self._duration_ms = 0
+        self._audio_gen = getattr(self, "_audio_gen", 0) + 1
         self._mark_media_idle()
 
     def _mark_media_idle(self) -> None:
@@ -9831,6 +9847,35 @@ class MpvEngine(QObject):
         self._idle_quitting = True
         with contextlib.suppress(Exception):
             process.terminate()
+
+    def _verify_audio(self, gen: int) -> None:
+        """Проверка audio-add: дорожка должна появиться в track-list.
+
+        audio-add асинхронна; если внешний аудиопоток не открылся
+        (завис/403 у компаньона), раньше это никто не замечал и ролик
+        играл без звука до конца. Ответ track-list придёт с id=81.
+        """
+        if gen != getattr(self, "_audio_gen", 0) or not self._pending_audio:
+            return
+        self._audio_verify_gen = gen
+        self._send(["get_property", "track-list"], request_id=81)
+
+    def _on_audio_verify_reply(self, tracks: list) -> None:
+        if getattr(self, "_audio_verify_gen", -1) != getattr(self, "_audio_gen", 0):
+            return  # ответ прошлой загрузки
+        if any(isinstance(t, dict) and t.get("type") == "audio" for t in tracks):
+            log_video("audio-add verified: audio track present")
+            return
+        retries = int(getattr(self, "_audio_retries", 0))
+        if retries < 2 and self._pending_audio:
+            self._audio_retries = retries + 1
+            log_video(f"audio-add retry {self._audio_retries}/2 (no audio track)")
+            self._send(["audio-add", self._pending_audio, "select"])
+            gen = getattr(self, "_audio_gen", 0)
+            QTimer.singleShot(4000, lambda: self._verify_audio(gen))
+            return
+        log_video("audio-add failed: no audio track after retries")
+        self.failed.emit("mpv: аудио не загрузилось")
 
     # ----- команды -----
     def _send(self, command: list, request_id: Optional[int] = None) -> None:
@@ -9859,6 +9904,8 @@ class MpvEngine(QObject):
         idle_timer = getattr(self, "_idle_timer", None)
         if idle_timer is not None:
             idle_timer.stop()
+        self._audio_gen = getattr(self, "_audio_gen", 0) + 1
+        self._audio_retries = 0
         header_list = [str(header) for header in (headers or [])]
         has_ua = any(h.lower().startswith("user-agent:") for h in header_list)
         has_ref = any(
@@ -10149,6 +10196,8 @@ class MpvEngine(QObject):
             log_video(
                 f"mpv af accepted={payload.get('data')!r} error={payload.get('error')}"
             )
+        elif request == 81 and isinstance(payload.get("data"), list):
+            self._on_audio_verify_reply(payload["data"])
         elif request == 8 and isinstance(payload.get("data"), list):
             channels = 0
             for track in payload["data"]:
@@ -10186,6 +10235,8 @@ class MpvEngine(QObject):
                 # на первом холодном запуске команда теряется и нет звука
                 log_video("audio-add after file-loaded")
                 self._send(["audio-add", self._pending_audio, "select"])
+                gen = getattr(self, "_audio_gen", 0)
+                QTimer.singleShot(4000, lambda: self._verify_audio(gen))
             self._send(["get_property", "vo-configured"], request_id=4)
             self._send(["get_property", "current-vo"], request_id=5)
             self._send(["get_property", "video-params"], request_id=6)
