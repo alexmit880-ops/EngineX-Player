@@ -4619,6 +4619,65 @@ def _list_processes() -> list[dict]:
 
 
 _OWN_MPV_MARKER = "ytmw_mpv_"
+_SWEEP_STATS: dict = {}
+
+
+def _process_creation_time(pid: int):
+    """Время создания процесса (FILETIME int64) или None при ошибке."""
+    if sys.platform != "win32" or not pid:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetProcessTimes.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+        ]
+        kernel32.GetProcessTimes.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))  # QUERY_LIMITED
+        if not handle:
+            return None
+        try:
+            created = wintypes.FILETIME()
+            dummy = wintypes.FILETIME()
+            if not kernel32.GetProcessTimes(
+                handle,
+                ctypes.byref(created),
+                ctypes.byref(dummy),
+                ctypes.byref(dummy),
+                ctypes.byref(dummy),
+            ):
+                return None
+            return (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return None
+
+
+def _parent_is_dead(proc, by_pid, alive_pids) -> bool:
+    """Родитель мёртв или PID переиспользован: настоящий родитель создан
+    строго раньше ребёнка; иначе по этому PID уже другой процесс."""
+    ppid = int(proc.get("ppid") or 0)
+    if not ppid:
+        return False
+    parent = by_pid.get(ppid)
+    if parent is None:
+        return ppid not in alive_pids
+    parent_ctime = parent.get("ctime")
+    ctime = proc.get("ctime")
+    if parent_ctime is not None and ctime is not None and parent_ctime >= ctime:
+        return True
+    return False
 
 
 def _orphan_mpv_pids(processes, alive_pids, own_pid: int) -> list[int]:
@@ -4629,6 +4688,7 @@ def _orphan_mpv_pids(processes, alive_pids, own_pid: int) -> list[int]:
     даже если их родитель умер; без командной строки тоже не трогаем.
     Живой mpv первого экземпляра защищает живой родитель.
     """
+    by_pid = {int(p["pid"]): p for p in processes if p.get("pid") is not None}
     out = []
     for proc in processes:
         if str(proc.get("name", "")).lower() != "mpv.exe":
@@ -4636,7 +4696,9 @@ def _orphan_mpv_pids(processes, alive_pids, own_pid: int) -> list[int]:
         if _OWN_MPV_MARKER not in str(proc.get("cmdline") or ""):
             continue
         ppid = int(proc.get("ppid") or 0)
-        if ppid and ppid != own_pid and ppid not in alive_pids:
+        if not ppid or ppid == own_pid:
+            continue
+        if _parent_is_dead(proc, by_pid, alive_pids):
             out.append(int(proc["pid"]))
     return out
 
@@ -4680,21 +4742,41 @@ def sweep_orphan_mpv() -> int:
     if not procs:
         return 0
     alive = {p["pid"] for p in procs}
+    by_pid_all = {p["pid"]: p for p in procs}
     own_pid = os.getpid()
-    candidates = [
+    mpv_procs = [
         p
         for p in procs
         if str(p.get("name", "")).lower() == "mpv.exe"
         and int(p.get("ppid") or 0)
         and int(p["ppid"]) != own_pid
-        and int(p["ppid"]) not in alive
     ]
+    # времена создания — только для mpv и их родителей (парa PID+ctime
+    # отличает переиспользованный PID от настоящего живого родителя)
+    want_ctime = {int(p["pid"]) for p in mpv_procs} | {
+        int(p["ppid"]) for p in mpv_procs if p.get("ppid")
+    }
+    for pid in want_ctime:
+        entry = by_pid_all.get(pid)
+        if entry is not None:
+            entry["ctime"] = _process_creation_time(pid)
+    candidates = [p for p in mpv_procs if _parent_is_dead(p, by_pid_all, alive)]
     if candidates:
         cmds = _mpv_command_lines({p["pid"] for p in candidates})
         for proc in candidates:
             proc["cmdline"] = cmds.get(proc["pid"], "")
+    stats = {
+        "candidates": len(candidates),
+        "killed": 0,
+        "skipped_no_cmdline": sum(1 for p in candidates if not p.get("cmdline")),
+        "skipped_foreign": sum(
+            1
+            for p in candidates
+            if p.get("cmdline") and _OWN_MPV_MARKER not in p["cmdline"]
+        ),
+    }
     killed = 0
-    for pid in _orphan_mpv_pids(candidates, alive, own_pid):
+    for pid in _orphan_mpv_pids(procs, alive, own_pid):
         try:
             subprocess.run(
                 ["taskkill", "/PID", str(pid), "/F"],
@@ -4704,8 +4786,16 @@ def sweep_orphan_mpv() -> int:
             killed += 1
         except Exception:
             pass
-    if killed:
-        log_video(f"sweep_orphan_mpv: killed {killed} orphan mpv")
+    stats["killed"] = killed
+    _SWEEP_STATS.clear()
+    _SWEEP_STATS.update(stats)
+    if candidates or killed:
+        log_video(
+            f"sweep_orphan_mpv: candidates={stats['candidates']} "
+            f"killed={killed} "
+            f"skipped_no_cmdline={stats['skipped_no_cmdline']} "
+            f"skipped_foreign={stats['skipped_foreign']}"
+        )
     return killed
 
 

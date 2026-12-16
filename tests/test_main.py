@@ -5240,3 +5240,30 @@ def test_recover_favorites_only_when_empty(monkeypatch):
 
     monkeypatch.setattr(main, "_liked_from_events_db", boom)
     w._recover_favorites_if_empty()
+
+
+# ----- sweep сирот: переиспользование PID по паре pid+ctime -----
+
+
+def test_orphan_mpv_pid_reuse_detected():
+    own = r"--input-ipc-server=\\.\pipe\ytmw_mpv_1_1"
+    procs = [
+        # родитель якобы жив (pid в списке), но создан ПОСЛЕ mpv -> PID переиспользован
+        {"pid": 10, "ppid": 20, "name": "mpv.exe", "cmdline": own, "ctime": 1000},
+        {"pid": 20, "ppid": 0, "name": "other.exe", "ctime": 2000},
+        # настоящий родитель: создан раньше ребёнка -> жив, не трогаем
+        {"pid": 11, "ppid": 21, "name": "mpv.exe", "cmdline": own, "ctime": 3000},
+        {"pid": 21, "ppid": 0, "name": "other.exe", "ctime": 2000},
+    ]
+    assert main._orphan_mpv_pids(procs, {10, 11, 20, 21}, 4242) == [10]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="только Windows")
+def test_process_creation_time_current_process():
+    import os as _os
+
+    ctime = main._process_creation_time(_os.getpid())
+    assert isinstance(ctime, int) and ctime > 0
+    assert main._process_creation_time(2**31 - 1) is None or isinstance(
+        main._process_creation_time(2**31 - 1), int
+    )
