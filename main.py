@@ -13104,6 +13104,59 @@ def _initial_video_enabled(settings) -> bool:
     return str(settings.value("video_enabled", "true") or "true").lower() == "true"
 
 
+def _liked_from_events_db(db_path) -> tuple[list[Song], list[Song]]:
+    """Восстановление избранного из журнала событий.
+
+    Состояние трека — последнее действие like/unlike/dislike по нему;
+    порядок — от самого свежего лайка. Используется, только если списки
+    избранного пусты (ключ реестра уже пропадал без следа).
+    """
+    import sqlite3
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        rows = conn.execute(
+            "SELECT track_id, source, kind, title, artist, action, "
+            "duration_ms, created_at FROM events "
+            "WHERE action IN ('like','unlike','dislike','undislike') ORDER BY id"
+        ).fetchall()
+    finally:
+        conn.close()
+    last: dict[str, tuple] = {}
+    for row in rows:
+        last[row[0]] = row
+
+    def build(row: tuple, liked: bool) -> Song:
+        track_id, source, kind, title, artist, _action, dur_ms, _ts = row
+        if ":" in str(track_id):
+            src, vid = str(track_id).split(":", 1)
+        else:
+            src, vid = (source or "youtube"), str(track_id)
+        dur = ""
+        if dur_ms:
+            sec = int(dur_ms) // 1000
+            dur = f"{sec // 60}:{sec % 60:02d}"
+        return Song(
+            video_id=vid,
+            title=title or "",
+            artists=artist or "",
+            duration=dur,
+            liked=liked,
+            disliked=not liked,
+            kind_hint="video" if kind == "video" else "",
+            source=src or source or "youtube",
+        )
+
+    liked_rows = [r for r in last.values() if r[5] == "like"]
+    disliked_rows = [r for r in last.values() if r[5] == "dislike"]
+    liked_rows.sort(key=lambda r: r[7] or "", reverse=True)
+    disliked_rows.sort(key=lambda r: r[7] or "", reverse=True)
+    return (
+        [build(r, True) for r in liked_rows],
+        [build(r, False) for r in disliked_rows],
+    )
+
+
 class MusicWidget(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -13143,6 +13196,7 @@ class MusicWidget(QMainWindow):
         self._play_history: list[Song] = self._load_play_history()
         self._liked_songs: list[Song] = self._load_liked_songs()
         self._disliked_songs: list[Song] = self._load_disliked_songs()
+        self._recover_favorites_if_empty()
         # журнал прослушиваний (SQLite): сигналы для будущей «Моей волны»
         self._events = EventLog(_app_data_dir() / "events.db")
         self._events.import_seed(self._liked_songs, self._play_history)
@@ -14616,6 +14670,28 @@ class MusicWidget(QMainWindow):
 
     def _disliked_ids(self) -> set[str]:
         return {s.video_id for s in self._disliked_songs}
+
+    def _recover_favorites_if_empty(self) -> None:
+        """Ключ liked_songs уже пропадал из реестра без следа: если оба
+        списка пусты, пересобираем их из журнала событий и сохраняем."""
+        if self._liked_songs or self._disliked_songs:
+            return
+        try:
+            liked, disliked = _liked_from_events_db(_app_data_dir() / "events.db")
+        except Exception:
+            return
+        if not liked and not disliked:
+            return
+        if liked:
+            self._liked_songs = liked
+            self._save_liked_songs()
+        if disliked:
+            self._disliked_songs = disliked
+            self._save_disliked_songs()
+        log_video(
+            f"favorites recovered from events.db: "
+            f"liked={len(liked)} disliked={len(disliked)}"
+        )
 
     def _load_play_stats(self) -> dict:
         raw = self.settings.value("play_stats", "")

@@ -5181,3 +5181,62 @@ def test_mpv_stop_media_arms_idle_timer(monkeypatch):
     assert sent == [["stop"]]
     assert eng._has_media is False
     assert started == [True]
+
+
+# ----- восстановление избранного из журнала событий -----
+
+
+def test_liked_from_events_db_last_action_wins(tmp_path):
+    import sqlite3
+
+    db = tmp_path / "events.db"
+    c = sqlite3.connect(str(db))
+    c.execute(
+        "CREATE TABLE events (id INTEGER PRIMARY KEY, track_id TEXT, source TEXT, "
+        "kind TEXT, title TEXT, artist TEXT, action TEXT, duration_ms INTEGER, "
+        "created_at TEXT)"
+    )
+    rows = [
+        ("youtube:aaa", "youtube", "music", "T1", "A1", "like", 214000, "2026-01-01T00:00:00"),
+        ("youtube:aaa", "youtube", "music", "T1", "A1", "unlike", 214000, "2026-01-02T00:00:00"),
+        ("youtube:bbb", "youtube", "video", "T2", "A2", "like", 100000, "2026-01-03T00:00:00"),
+        ("radio:http://x/stream", "radio", "radio", "Station", "grp", "dislike", 0, "2026-01-04T00:00:00"),
+        ("youtube:ccc", "youtube", "music", "T3", "A3", "like", 5000, "2026-01-05T00:00:00"),
+        ("youtube:ccc", "youtube", "music", "T3", "A3", "dislike", 5000, "2026-01-06T00:00:00"),
+    ]
+    c.executemany(
+        "INSERT INTO events (track_id, source, kind, title, artist, action, "
+        "duration_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        rows,
+    )
+    c.commit()
+    c.close()
+    liked, disliked = main._liked_from_events_db(db)
+    assert [s.video_id for s in liked] == ["bbb"]
+    assert liked[0].duration == "1:40"
+    assert liked[0].kind_hint == "video"
+    assert liked[0].liked is True
+    assert [s.video_id for s in disliked] == ["ccc", "http://x/stream"]
+
+
+def test_recover_favorites_only_when_empty(monkeypatch):
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    w = main.MusicWidget.__new__(main.MusicWidget)
+    song = main.Song(video_id="x1", title="T", source="youtube", liked=True)
+    w._liked_songs = []
+    w._disliked_songs = []
+    saved = []
+    w._save_liked_songs = lambda: saved.append("liked")
+    w._save_disliked_songs = lambda: saved.append("disliked")
+    monkeypatch.setattr(
+        main, "_liked_from_events_db", lambda path: ([song], [])
+    )
+    w._recover_favorites_if_empty()
+    assert w._liked_songs == [song]
+    assert saved == ["liked"]
+    # непустые списки не перезаписываем
+    def boom(path):
+        raise AssertionError("helper must not be called")
+
+    monkeypatch.setattr(main, "_liked_from_events_db", boom)
+    w._recover_favorites_if_empty()
