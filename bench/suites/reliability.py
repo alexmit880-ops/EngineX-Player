@@ -468,14 +468,129 @@ def r4(ctx: Ctx) -> dict:
     )
 
 
-def r5(ctx: Ctx) -> dict:
-    """200 быстрых переходов на уровне настоящего MpvAudioPlayer (offscreen).
+def _r5_run(ctx: Ctx, load_threads: int, final_timeout: float) -> dict:
+    """Один прогон 200 переходов MpvAudioPlayer с диагностикой событий.
 
-    Цикл: play_file / preload_next / stop / повторный play на коротких файлах,
-    как при быстрых кликах пользователя в очереди; в конце движок должен
-    снова играть и отдавать позицию.
+    Возвращает: cycles/errors, max/final позицию, хвост событий движка
+    (loaded/finished/failed/playing), движок жив, время ожидания финала.
+    Позиция 0 в финале означает: позиция ни разу не превысила 50 мс -
+    медиа не стартовало/не продвигалось (не «перезапустилось»).
     """
+    import hashlib
+    import threading
+
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    tiny = ctx.data / "tiny03.wav"
+    src = str(tiny)
+    player = ctx.app.MpvAudioPlayer()
+    # движок MpvAudioPlayer создаётся лениво при первом play_file
+    player.play_file(src)
+    app.processEvents()
+    engine = player._engine
+    events: list[tuple[float, str]] = []
+    t_start = time.time()
+
+    def stamp(name):
+        events.append((round(time.time() - t_start, 2), name))
+
+    engine.loaded.connect(lambda: stamp("loaded"))
+    engine.finished.connect(lambda: stamp("finished"))
+    engine.failed.connect(lambda msg: stamp(f"failed:{str(msg)[:40]}"))
+    engine.playing_changed.connect(lambda v: stamp(f"playing={v}"))
+    stop_load = threading.Event()
+    loaders = []
+    if load_threads:
+
+        def _spin():
+            while not stop_load.is_set():
+                hashlib.sha256(b"x" * 4096).digest()
+
+        for _ in range(load_threads):
+            th = threading.Thread(target=_spin, daemon=True)
+            th.start()
+            loaders.append(th)
+    done_cycles = 0
+    errors = []
+    try:
+        t0 = time.time()
+        for i in range(200):
+            try:
+                if i % 7 == 6:
+                    player.stop()
+                elif i % 3 == 0:
+                    player.preload_next(src)
+                    if not player.play_file(src):
+                        errors.append(f"cycle {i}: play_file False")
+                else:
+                    if not player.play_file(src):
+                        errors.append(f"cycle {i}: play_file False")
+                app.processEvents()
+                done_cycles += 1
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"cycle {i}: {type(exc).__name__}: {exc}")
+                break
+            if time.time() - t0 > 180:
+                errors.append("таймаут 180с")
+                break
+        app.processEvents()
+        player.play_file(ctx.d("sine1k_48.wav"))
+        max_pos = 0
+        final_pos = -1
+        f0 = time.time()
+        while time.time() - f0 < final_timeout:
+            app.processEvents()
+            final_pos = player.position_ms()
+            max_pos = max(max_pos, final_pos)
+            if final_pos > 50:
+                break
+            time.sleep(0.03)
+        final_wait = time.time() - f0
+        engine_alive = bool(getattr(engine, "is_running", lambda: False)())
+        return {
+            "cycles": done_cycles,
+            "errors": errors[:3],
+            "max_pos": max_pos,
+            "final_pos": final_pos,
+            "final_wait": round(final_wait, 2),
+            "events_tail": [name for _t, name in events[-6:]],
+            "engine_alive": engine_alive,
+        }
+    finally:
+        stop_load.set()
+        try:
+            player.stop()
+        except Exception:
+            pass
+        try:
+            if engine is not None and engine._process is not None:
+                engine._process.terminate()
+        except Exception:
+            pass
+
+
+def _r5_classify(run: dict, final_timeout: float) -> str:
+    if run["errors"] or run["cycles"] != 200:
+        return "error"
+    if run["max_pos"] > 50:
+        return "ok"
+    if any(str(e).startswith("loaded") for e in run["events_tail"]) or any(
+        "loaded" == str(e) for e in run["events_tail"]
+    ):
+        return "slow"
+    return "no-start"
+
+
+def _r5_suite(
+    ctx: Ctx,
+    check_id: str,
+    title: str,
+    load_threads: int,
+    final_timeout: float,
+    runs: int = 10,
+) -> dict:
     tiny = ctx.data / "tiny03.wav"
     if not tiny.exists():
         ctx.run(
@@ -496,74 +611,99 @@ def r5(ctx: Ctx) -> dict:
             ],
             timeout=60,
         )
-    try:
-        from PyQt6.QtWidgets import QApplication
+    results = []
+    for _ in range(runs):
+        try:
+            run = _r5_run(ctx, load_threads, final_timeout)
+        except Exception as exc:  # noqa: BLE001
+            run = {
+                "cycles": 0,
+                "errors": [f"{type(exc).__name__}: {exc}"],
+                "max_pos": 0,
+                "final_pos": -1,
+                "final_wait": final_timeout,
+                "events_tail": [],
+                "engine_alive": False,
+            }
+        run["kind"] = _r5_classify(run, final_timeout)
+        results.append(run)
+    ok_runs = [r for r in results if r["kind"] == "ok"]
+    passed = len(ok_runs) == runs
+    worst_wait = max((r["final_wait"] for r in results), default=0.0)
+    kinds = {}
+    for r in results:
+        kinds[r["kind"]] = kinds.get(r["kind"], 0) + 1
+    first_bad = next((r for r in results if r["kind"] != "ok"), None)
+    measured = (
+        f"успешных {len(ok_runs)}/{runs}; виды={kinds}; "
+        f"макс.ожидание финала={worst_wait:.1f}с (окно {final_timeout:.0f}с)"
+    )
+    if first_bad is not None:
+        measured += (
+            f"; первый плохой: циклов={first_bad['cycles']} "
+            f"max_pos={first_bad['max_pos']} событий={first_bad['events_tail']}"
+        )
+    return rec(
+        check_id,
+        title,
+        "PASS" if passed else "FAIL",
+        measured=measured,
+        threshold=f"{runs} прогонов по 200 переходов без ошибок, позиция >50 мс в окне {final_timeout:.0f}с",
+        unit="runs",
+        command=(
+            f"MpvAudioPlayer x{runs}, load_threads={load_threads}, "
+            f"диагностика событий движка в каждом прогоне"
+        ),
+        notes="Позиция 0 = не стартовало (max_pos за окно), не перезапуск: "
+        "перезапуск виден повтором loaded в событиях. no-start/slow/error "
+        "различаются по хвосту событий.",
+        classification="DEFECT" if not passed else "",
+    )
 
-        app = QApplication.instance() or QApplication([])
-        player = ctx.app.MpvAudioPlayer()
-    except Exception as exc:
+
+def r5(ctx: Ctx) -> dict:
+    """200 переходов x10 без нагрузки (стабильность, не одиночный прогон)."""
+    try:
+        return _r5_suite(
+            ctx,
+            "R5",
+            "200 переходов x10 без нагрузки (класс приложения)",
+            load_threads=0,
+            final_timeout=10.0,
+        )
+    except Exception as exc:  # noqa: BLE001
         return rec(
             "R5",
-            "200 переходов (класс приложения)",
+            "200 переходов x10 без нагрузки (класс приложения)",
             "INCONCLUSIVE",
             measured=f"harness недоступен: {exc}",
             classification="UNKNOWN",
         )
-    src = str(tiny)
-    done_cycles = 0
-    errors = []
-    t0 = time.time()
-    for i in range(200):
-        try:
-            if i % 7 == 6:
-                player.stop()
-            elif i % 3 == 0:
-                player.preload_next(src)
-                if not player.play_file(src):
-                    errors.append(f"cycle {i}: play_file False")
-            else:
-                if not player.play_file(src):
-                    errors.append(f"cycle {i}: play_file False")
-            app.processEvents()
-            done_cycles += 1
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"cycle {i}: {type(exc).__name__}: {exc}")
-            break
-        if time.time() - t0 > 180:
-            errors.append("таймаут 180с")
-            break
-    # финал: движок жив и играет
-    final_ok = False
-    final_pos = -1
+
+
+def r5b(ctx: Ctx) -> dict:
+    """Тот же шторм переходов под CPU-нагрузкой (6 потоков): окно финала 30 с.
+
+    Отдельная проверка: в реальной жизни нагрузка бывает. Увеличенное окно
+    допустимо только потому, что события проверяются по порядку; no-start
+    и error внутри окна — FAIL в любом случае.
+    """
     try:
-        time.sleep(0.5)  # дать IPC-очереди после шторма команд успокоиться
-        app.processEvents()
-        player.play_file(ctx.d("sine1k_48.wav"))
-        t0 = time.time()
-        while time.time() - t0 < 10:
-            app.processEvents()
-            final_pos = player.position_ms()
-            if final_pos > 50:
-                final_ok = True
-                break
-            time.sleep(0.03)
-        player.stop()
-        engine = player._engine
-        if engine is not None and engine._process is not None:
-            engine._process.terminate()
+        return _r5_suite(
+            ctx,
+            "R5b",
+            "200 переходов x10 под CPU-нагрузкой (6 потоков)",
+            load_threads=6,
+            final_timeout=30.0,
+        )
     except Exception as exc:  # noqa: BLE001
-        errors.append(f"финал: {type(exc).__name__}: {exc}")
-    ok = done_cycles == 200 and final_ok and not errors
-    return rec(
-        "R5",
-        "200 переходов на MpvAudioPlayer",
-        "PASS" if ok else "FAIL",
-        measured=f"циклов {done_cycles}/200, ошибок {errors[:3] or 'нет'}, финал: позиция {final_pos} мс",
-        threshold="без зависаний и падений; движок отвечает после цикла",
-        notes="Уровень класса приложения (музыка/радио-путь). Прикладные гонки «Моей волны» в GUI "
-        "(generation-счётчики, playlist-pos) остаются CODE_REVIEW.",
-        classification="DEFECT" if not ok else "",
-    )
+        return rec(
+            "R5b",
+            "200 переходов x10 под CPU-нагрузкой (6 потоков)",
+            "INCONCLUSIVE",
+            measured=f"harness недоступен: {exc}",
+            classification="UNKNOWN",
+        )
 
 
 def r6(ctx: Ctx) -> dict:
@@ -680,11 +820,16 @@ def r7(ctx: Ctx) -> dict:
 
 
 def r8(ctx: Ctx) -> dict:
-    """Sweep сирот: трогает только mpv с IPC-маркером приложения и мёртвым родителем.
+    """Sweep сирот: только наш mpv (IPC-маркер) и только с мёртвым родителем.
 
-    Родитель-подниматель (короткий python) спавнит два mpv — чужой (без IPC)
-    и наш (с --input-ipc-server=\\pipe\\ytmw_mpv_...) — и умирает. Оба остаются
-    с мёртвым родителем. sweep_orphan_mpv обязан убить только нашего.
+    Сценарии в одном замере:
+    a) реальный: чужой и наш mpv с мёртвым родителем -> жив только чужой;
+    b) саботаж «убивает всех»: командные строки подменены маркером для обоих
+       -> чужой тоже умирает (контроль обязан это заметить);
+    c) саботаж «уборка отключена»: снимок процессов пуст -> наш сирота остаётся;
+    d) живой родитель: наш mpv не трогается (сценарий второго экземпляра:
+       пока первый жив, его mpv не сирота).
+    ok только если верны все исходы.
     """
     import subprocess
     import time
@@ -739,47 +884,125 @@ def r8(ctx: Ctx) -> dict:
         "os._exit(0)\n",
         encoding="utf-8",
     )
-    subprocess.run(
-        [sys.executable, str(parent), mpv, str(clip), str(pids_file)],
-        capture_output=True,
-        timeout=60,
+    live_parent = ctx.data / "reliability_r8_live.py"
+    live_pids_file = ctx.data / "reliability_r8_live.pids"
+    live_parent.write_text(
+        "import subprocess, sys, time\n"
+        "mpv, clip, out = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+        "base = [mpv, '--no-config', '--vo=null', '--ao=null', '--really-quiet', '--loop=inf', "
+        "r'--input-ipc-server=\\\\.\\pipe\\ytmw_mpv_r8live', clip]\n"
+        "o = subprocess.Popen(base, stdin=subprocess.DEVNULL,\n"
+        "                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "open(out, 'w').write(str(o.pid))\n"
+        "time.sleep(120)\n",
+        encoding="utf-8",
     )
-    foreign_pid = own_pid = 0
-    for _ in range(20):
-        if pids_file.exists():
-            try:
-                foreign_pid, own_pid = (int(x) for x in pids_file.read_text().split())
-                break
-            except ValueError:
-                pass
-        time.sleep(0.5)
-    time.sleep(1.5)
 
     def alive_pids():
         return {p["pid"] for p in app._list_processes()}
 
-    before = alive_pids()
-    swept = app.sweep_orphan_mpv()
-    time.sleep(1.0)
-    after = alive_pids()
-    own_dead = bool(own_pid) and own_pid not in after
-    foreign_alive = bool(foreign_pid) and foreign_pid in after
-    if foreign_alive:
+    def kill_pid(pid):
+        if pid:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/F"],
+                capture_output=True,
+                timeout=10,
+            )
+
+    def spawn_pair():
+        pids_file.unlink(missing_ok=True)
         subprocess.run(
-            ["taskkill", "/PID", str(foreign_pid), "/F"],
+            [sys.executable, str(parent), mpv, str(clip), str(pids_file)],
             capture_output=True,
-            timeout=10,
+            timeout=60,
         )
-    ok = own_dead and foreign_alive
+        foreign_pid = own_pid = 0
+        for _ in range(20):
+            if pids_file.exists():
+                try:
+                    foreign_pid, own_pid = (
+                        int(x) for x in pids_file.read_text().split()
+                    )
+                    break
+                except ValueError:
+                    pass
+            time.sleep(0.5)
+        time.sleep(1.5)
+        return foreign_pid, own_pid
+
+    results = {}
+    # a) реальный сценарий
+    f_pid, o_pid = spawn_pair()
+    app.sweep_orphan_mpv()
+    time.sleep(1.5)
+    after = alive_pids()
+    results["real_foreign_alive"] = bool(f_pid) and f_pid in after
+    results["real_own_dead"] = bool(o_pid) and o_pid not in after
+    kill_pid(f_pid)
+    kill_pid(o_pid)
+    # b) саботаж «убивает всех»: маркер у обоих
+    orig_cmdlines = app._mpv_command_lines
+    f_pid, o_pid = spawn_pair()
+    try:
+        app._mpv_command_lines = lambda pids: {
+            int(x): r"--input-ipc-server=\\.\pipe\ytmw_mpv_sabotage" for x in pids
+        }
+        app.sweep_orphan_mpv()
+    finally:
+        app._mpv_command_lines = orig_cmdlines
+    time.sleep(1.5)
+    after = alive_pids()
+    results["sabotage_all_kills_foreign"] = bool(f_pid) and f_pid not in after
+    kill_pid(f_pid)
+    kill_pid(o_pid)
+    # c) саботаж «уборка отключена»: снимок пуст
+    orig_list = app._list_processes
+    f_pid, o_pid = spawn_pair()
+    try:
+        app._list_processes = lambda: []
+        app.sweep_orphan_mpv()
+    finally:
+        app._list_processes = orig_list
+    time.sleep(1.5)
+    after = alive_pids()
+    results["sabotage_off_keeps_own"] = bool(o_pid) and o_pid in after
+    kill_pid(f_pid)
+    kill_pid(o_pid)
+    # d) живой родитель не даёт считать mpv сиротой
+    live_pids_file.unlink(missing_ok=True)
+    live_proc = subprocess.Popen(
+        [sys.executable, str(live_parent), mpv, str(clip), str(live_pids_file)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    live_pid = 0
+    for _ in range(20):
+        if live_pids_file.exists():
+            try:
+                live_pid = int(live_pids_file.read_text().strip())
+            except ValueError:
+                live_pid = 0
+            if live_pid:
+                break
+        time.sleep(0.5)
+    time.sleep(1.0)
+    app.sweep_orphan_mpv()
+    time.sleep(1.5)
+    results["live_parent_keeps_own"] = bool(live_pid) and live_pid in alive_pids()
+    kill_pid(live_pid)
+    if live_proc.poll() is None:
+        live_proc.kill()
+    ok = all(results.values())
     return rec(
         "R8",
-        "Sweep сирот: убивает только наш mpv (IPC-маркер), чужой не трогает",
+        "Sweep сирот: только наш mpv с мёртвым родителем (+контроль саботажа)",
         "ok" if ok else "fail",
-        measured=f"чужой_mp?: жив={foreign_alive} наш_mp?: мёртв={own_dead} swept={swept}",
-        threshold="чужой mpv жив, наш убит",
+        measured=" ".join(f"{k}={v}" for k, v in results.items()),
+        threshold="real: чужой жив, наш мёртв; sabotage-all: чужой умирает (замечено); "
+        "sabotage-off: наш остаётся (замечено); живой родитель: наш жив",
         unit="bool",
-        command="app.sweep_orphan_mpv() после смерти родителя-поднимателя",
-        notes="Родитель у обоих мёртв; различие — только IPC-маркер ytmw_mpv_ в командной строке.",
+        command="app.sweep_orphan_mpv() x4 сценария, саботаж через _mpv_command_lines/_list_processes",
+        notes="Негативные контроли встроены: сломанная в любую сторону уборка обязана уронить R8.",
     )
 
 
@@ -788,7 +1011,8 @@ CHECKS = [
     ("R2", "Прокси-задержка и heartbeat", r2),
     ("R3", "Убийство mpv (движок приложения)", r3),
     ("R4", "Плохие файлы", r4),
-    ("R5", "200 переходов (класс приложения)", r5),
+    ("R5", "200 переходов x10 без нагрузки (класс приложения)", r5),
+    ("R5b", "200 переходов x10 под CPU-нагрузкой", r5b),
     ("R6", "Восстановление состояния", r6),
     ("R7", "Job Object: mpv не остаётся после смерти приложения", r7),
     ("R8", "Sweep сирот: только наш mpv по IPC-маркеру", r8),
