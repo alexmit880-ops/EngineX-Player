@@ -9959,16 +9959,18 @@ class MpvEngine(QObject):
         self._pending_audio = audio_source or ""
         self._current_source = source
         # HLS-манифест: audio-add по IPC после загрузки может молча не
-        # подцепиться (проверено на логе 09:22/09:36) - там же
-        # --audio-file при загрузке работает. Для прямых URL audio-add.
+        # подцепиться (проверено на логе 09:22/09:36), а опции loadfile
+        # mpv игнорирует. Работает глобальное свойство audio-file,
+        # выставленное ДО loadfile (как --audio-file в CLI). Для прямых
+        # URL остаётся audio-add после file-loaded.
         self._audio_via_option = bool(
             audio_source
             and not append
             and ("manifest.googlevideo.com" in source or ".m3u8" in source)
         )
-        command = ["loadfile", source, "append" if append else "replace"]
         if self._audio_via_option:
-            command += [-1, {"audio-file": audio_source}]
+            self._send(["set_property", "audio-file", audio_source])
+        command = ["loadfile", source, "append" if append else "replace"]
         self._send(command)
 
     def play(self) -> None:
@@ -17189,6 +17191,8 @@ class MusicWidget(QMainWindow):
         if cache:
             for key in [k for k in cache if k[0] == self.current_song.video_id]:
                 cache.pop(key, None)
+        for key in [k for k in _YT_INFO_CACHE if self.current_song.video_id in k]:
+            _YT_INFO_CACHE.pop(key, None)
         self._start_video_download(self.current_song, allow_stream=True)
 
     def _retry_stream_when_online(self) -> None:

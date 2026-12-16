@@ -5430,16 +5430,20 @@ def test_load_hls_uses_audio_file_option(monkeypatch):
         "https://manifest.googlevideo.com/api/manifest/hls_playlist/x/itag/270/",
         audio_source="https://audio/x",
     )
-    load_cmds = [c for c, _r in sent if c and c[0] == "loadfile"]
+    cmds = [c for c, _r in sent]
+    assert ["set_property", "audio-file", "https://audio/x"] in cmds
+    load_cmds = [c for c in cmds if c and c[0] == "loadfile"]
     assert load_cmds == [
         [
             "loadfile",
             "https://manifest.googlevideo.com/api/manifest/hls_playlist/x/itag/270/",
             "replace",
-            -1,
-            {"audio-file": "https://audio/x"},
         ]
     ]
+    # свойство выставлено ДО loadfile, как --audio-file в CLI
+    assert cmds.index(["set_property", "audio-file", "https://audio/x"]) < cmds.index(
+        load_cmds[0]
+    )
     assert eng._audio_via_option is True
     sent.clear()
     eng.load("https://example.com/v.mp4", audio_source="https://audio/y")
@@ -5459,12 +5463,22 @@ def test_stream_retry_evicts_cached_urls(monkeypatch):
         ("vid9", 720): ("v", "a", [], "", ""),
         ("other", 720): ("v2", "a2", [], "", ""),
     }
+    monkeypatch.setattr(
+        main,
+        "_YT_INFO_CACHE",
+        {
+            "https://music.youtube.com/watch?v=vid9": (0.0, {}),
+            "https://music.youtube.com/watch?v=other": (0.0, {}),
+        },
+    )
     started = []
-    w._start_video_download = (
-        lambda song, allow_stream=True: started.append(allow_stream)
+    w._start_video_download = lambda song, allow_stream=True: started.append(
+        allow_stream
     )
     w.lbl_status = SimpleNamespace(setText=lambda t: None)
     w._on_video_stream_retry(0)
     assert ("vid9", 720) not in w._stream_url_cache
     assert ("other", 720) in w._stream_url_cache
+    assert not any("vid9" in k for k in main._YT_INFO_CACHE)
+    assert any("other" in k for k in main._YT_INFO_CACHE)
     assert started == [True]
