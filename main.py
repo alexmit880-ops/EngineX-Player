@@ -9527,6 +9527,8 @@ class MpvEngine(QObject):
         self._target = target
         self._process = None
         self._job = None
+        self._has_media = False
+        self._idle_quitting = False
         self._socket: Optional[QLocalSocket] = None
         self._buffer = b""
         self._pipe = ""
@@ -9558,6 +9560,10 @@ class MpvEngine(QObject):
         self._process_watch = QTimer(self)
         self._process_watch.setInterval(2000)
         self._process_watch.timeout.connect(self._check_process)
+        self._idle_timer = QTimer(self)
+        self._idle_timer.setSingleShot(True)
+        self._idle_timer.setInterval(30000)
+        self._idle_timer.timeout.connect(self._on_idle_timeout)
 
     # ----- жизненный цикл -----
     def start(self) -> bool:
@@ -9639,13 +9645,21 @@ class MpvEngine(QObject):
         log_video(f"mpv process exited code={code}")
         self._process_watch.stop()
         self._poll.stop()
+        idle_timer = getattr(self, "_idle_timer", None)
+        if idle_timer is not None:
+            idle_timer.stop()
         self._process = None
         _close_job_object(getattr(self, "_job", None))
         self._job = None
         if self._socket is not None:
             self._socket.deleteLater()
             self._socket = None
-        self.failed.emit(f"mpv завершился (код {code})")
+        if getattr(self, "_idle_quitting", False):
+            # штатный выход простаивающего движка — не авария
+            self._idle_quitting = False
+            log_video("mpv idle-quit завершён")
+        else:
+            self.failed.emit(f"mpv завершился (код {code})")
 
     def is_running(self) -> bool:
         return self._process is not None and self._process.poll() is None
@@ -9654,6 +9668,9 @@ class MpvEngine(QObject):
         self._poll.stop()
         self._connect_timer.stop()
         self._process_watch.stop()
+        idle_timer = getattr(self, "_idle_timer", None)
+        if idle_timer is not None:
+            idle_timer.stop()
         if self._socket is not None:
             self._send(["quit"])
             self._socket.flush()
@@ -9700,6 +9717,30 @@ class MpvEngine(QObject):
         self._send(["stop"])
         self._position_ms = 0
         self._duration_ms = 0
+        self._mark_media_idle()
+
+    def _mark_media_idle(self) -> None:
+        """Медиа нет: через 30 с простаивающий процесс завершится сам.
+
+        Аудио- и видео-движки живут отдельно; без этого после сессии
+        аудио+видео остаются два mpv (второй простаивает с памятью и
+        удерживает устройство). Быстрые переключения успевают за 30 с.
+        """
+        self._has_media = False
+        timer = getattr(self, "_idle_timer", None)
+        if timer is not None:
+            timer.start()
+
+    def _on_idle_timeout(self) -> None:
+        if getattr(self, "_has_media", False) or getattr(self, "_idle_quitting", False):
+            return
+        process = self._process
+        if process is None or process.poll() is not None:
+            return
+        log_video("mpv idle timeout: quit")
+        self._idle_quitting = True
+        with contextlib.suppress(Exception):
+            process.terminate()
 
     # ----- команды -----
     def _send(self, command: list, request_id: Optional[int] = None) -> None:
@@ -9724,6 +9765,10 @@ class MpvEngine(QObject):
         headers: Optional[list] = None,
         append: bool = False,
     ) -> None:
+        self._has_media = True
+        idle_timer = getattr(self, "_idle_timer", None)
+        if idle_timer is not None:
+            idle_timer.stop()
         header_list = [str(header) for header in (headers or [])]
         has_ua = any(h.lower().startswith("user-agent:") for h in header_list)
         has_ref = any(
@@ -10064,9 +10109,11 @@ class MpvEngine(QObject):
             # автопереход только на реальный конец файла, не на ручной stop
             if reason in ("eof", ""):
                 self._ended = True
+                self._mark_media_idle()
                 self.finished.emit()
             elif reason == "error":
                 self._ended = True
+                self._mark_media_idle()
                 self.failed.emit("mpv: ошибка воспроизведения")
         elif event == "property-change" and payload.get("name") == "paused-for-cache":
             self.buffering_changed.emit(bool(payload.get("data")))
@@ -10106,6 +10153,7 @@ class MpvEngine(QObject):
             self._est_frames = int(payload.get("data") or 0)
         elif event == "idle" and self._duration_ms and not self._ended:
             # end-file уже сообщил о конце: не дублируем событие
+            self._mark_media_idle()
             self.finished.emit()
         elif event == "log-message":
             text = payload.get("text") or ""

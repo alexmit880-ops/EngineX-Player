@@ -4918,9 +4918,7 @@ def _fake_ydl_counting(calls, *, fail_first_with=None):
             if fail_first_with and not self.opts.get("cookiesfrombrowser"):
                 raise RuntimeError(fail_first_with)
             return {
-                "formats": [
-                    {"url": "http://x/v", "vcodec": "avc1", "acodec": "none"}
-                ]
+                "formats": [{"url": "http://x/v", "vcodec": "avc1", "acodec": "none"}]
             }
 
     return _FakeYDL
@@ -5069,8 +5067,7 @@ def test_get_home_playlists_default_limit_30():
             return [
                 {
                     "contents": [
-                        {"playlistId": f"PL{i}", "title": f"T{i}"}
-                        for i in range(60)
+                        {"playlistId": f"PL{i}", "title": f"T{i}"} for i in range(60)
                     ]
                 }
             ]
@@ -5089,7 +5086,9 @@ def test_search_worker_videos_only_uses_video_search(qapp):
     svc = SimpleNamespace(
         search_videos=lambda q: expected,
         search=lambda q: (_ for _ in ()).throw(AssertionError("music search used")),
-        search_channels=lambda q: (_ for _ in ()).throw(AssertionError("channels used")),
+        search_channels=lambda q: (_ for _ in ()).throw(
+            AssertionError("channels used")
+        ),
     )
     out = []
     worker = main.SearchWorker(svc, "query", videos_only=True)
@@ -5122,3 +5121,63 @@ def test_loudness_hold_wait_blocks_while_set():
     assert done.wait(3.0)
     t.join(timeout=3.0)
     assert not t.is_alive()
+
+
+# ----- простаивающий mpv завершается сам (idle-quit движка) -----
+
+
+def _idle_engine(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    eng = main.MpvEngine.__new__(main.MpvEngine)
+    killed = []
+    proc = SimpleNamespace(poll=lambda: None, terminate=lambda: killed.append(True))
+    eng._process = proc
+    eng._has_media = False
+    eng._idle_quitting = False
+    eng._job = None
+    eng._socket = None
+    eng._idle_timer = SimpleNamespace(stop=lambda: None)
+    return eng, proc, killed
+
+
+def test_mpv_idle_timeout_quits_and_watchdog_stays_silent(monkeypatch):
+    from types import SimpleNamespace
+
+    eng, proc, killed = _idle_engine(monkeypatch)
+    eng._on_idle_timeout()
+    assert killed and eng._idle_quitting is True
+    emitted = []
+    eng.failed = SimpleNamespace(emit=lambda msg: emitted.append(msg))
+    eng._process_watch = SimpleNamespace(stop=lambda: None)
+    eng._poll = SimpleNamespace(stop=lambda: None)
+    proc.poll = lambda: 0
+    eng._check_process()
+    assert emitted == []
+    assert eng._idle_quitting is False
+    assert eng._process is None
+
+
+def test_mpv_idle_timeout_keeps_active_media(monkeypatch):
+    eng, _proc, killed = _idle_engine(monkeypatch)
+    eng._has_media = True
+    eng._on_idle_timeout()
+    assert killed == []
+
+
+def test_mpv_stop_media_arms_idle_timer(monkeypatch):
+    from types import SimpleNamespace
+
+    eng, _proc, _killed = _idle_engine(monkeypatch)
+    sent = []
+    eng._send = lambda cmd, request_id=None: sent.append(cmd)
+    started = []
+    eng._idle_timer = SimpleNamespace(start=lambda: started.append(True))
+    eng._position_ms = 5
+    eng._duration_ms = 9
+    eng._has_media = True
+    eng.stop_media()
+    assert sent == [["stop"]]
+    assert eng._has_media is False
+    assert started == [True]
