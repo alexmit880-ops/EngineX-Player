@@ -9645,6 +9645,7 @@ class MpvEngine(QObject):
         self._audio_gen = 0
         self._audio_retries = 0
         self._audio_verify_gen = -1
+        self._audio_via_option = False
         self._default_user_agent = ""
         self._default_referrer = ""
         self._custom_ua = False
@@ -9957,7 +9958,17 @@ class MpvEngine(QObject):
         self._send(["observe_property", 19, "estimated-frame-count"])
         self._pending_audio = audio_source or ""
         self._current_source = source
+        # HLS-манифест: audio-add по IPC после загрузки может молча не
+        # подцепиться (проверено на логе 09:22/09:36) - там же
+        # --audio-file при загрузке работает. Для прямых URL audio-add.
+        self._audio_via_option = bool(
+            audio_source
+            and not append
+            and ("manifest.googlevideo.com" in source or ".m3u8" in source)
+        )
         command = ["loadfile", source, "append" if append else "replace"]
+        if self._audio_via_option:
+            command += [-1, {"audio-file": audio_source}]
         self._send(command)
 
     def play(self) -> None:
@@ -10233,8 +10244,9 @@ class MpvEngine(QObject):
             if self._pending_audio:
                 # добавляем аудио только после готовности файла, иначе
                 # на первом холодном запуске команда теряется и нет звука
-                log_video("audio-add after file-loaded")
-                self._send(["audio-add", self._pending_audio, "select"])
+                if not getattr(self, "_audio_via_option", False):
+                    log_video("audio-add after file-loaded")
+                    self._send(["audio-add", self._pending_audio, "select"])
                 gen = getattr(self, "_audio_gen", 0)
                 QTimer.singleShot(4000, lambda: self._verify_audio(gen))
             self._send(["get_property", "vo-configured"], request_id=4)
@@ -17171,6 +17183,12 @@ class MusicWidget(QMainWindow):
                 QTimer.singleShot(5000, self._retry_stream_when_online)
             return
         self._network_waits = 0
+        # свежий resolve: закэшированные URL могли быть причиной сбоя
+        # (retry с теми же URL зацикливался на одной ошибке)
+        cache = getattr(self, "_stream_url_cache", None)
+        if cache:
+            for key in [k for k in cache if k[0] == self.current_song.video_id]:
+                cache.pop(key, None)
         self._start_video_download(self.current_song, allow_stream=True)
 
     def _retry_stream_when_online(self) -> None:

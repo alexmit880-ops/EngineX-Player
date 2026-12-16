@@ -5401,3 +5401,70 @@ def test_captions_cooldown_after_429(monkeypatch):
         lambda info: (_ for _ in ()).throw(AssertionError("must not call")),
     )
     assert main._prepare_captions({}, "vid2") == ""
+
+
+# ----- HLS: аудио через опцию loadfile; retry сбрасывает кэш URL -----
+
+
+def _load_engine(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    eng = main.MpvEngine.__new__(main.MpvEngine)
+    sent = []
+    eng._send = lambda cmd, request_id=None: sent.append((cmd, request_id))
+    eng._custom_ua = False
+    eng._custom_referrer = False
+    eng._default_user_agent = ""
+    eng._default_referrer = ""
+    eng._audio_gen = 0
+    eng._audio_retries = 0
+    eng._has_media = False
+    eng._idle_timer = SimpleNamespace(stop=lambda: None)
+    return eng, sent
+
+
+def test_load_hls_uses_audio_file_option(monkeypatch):
+    eng, sent = _load_engine(monkeypatch)
+    eng.load(
+        "https://manifest.googlevideo.com/api/manifest/hls_playlist/x/itag/270/",
+        audio_source="https://audio/x",
+    )
+    load_cmds = [c for c, _r in sent if c and c[0] == "loadfile"]
+    assert load_cmds == [
+        [
+            "loadfile",
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist/x/itag/270/",
+            "replace",
+            -1,
+            {"audio-file": "https://audio/x"},
+        ]
+    ]
+    assert eng._audio_via_option is True
+    sent.clear()
+    eng.load("https://example.com/v.mp4", audio_source="https://audio/y")
+    load_cmds = [c for c, _r in sent if c and c[0] == "loadfile"]
+    assert load_cmds == [["loadfile", "https://example.com/v.mp4", "replace"]]
+    assert eng._audio_via_option is False
+
+
+def test_stream_retry_evicts_cached_urls(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    monkeypatch.setattr(main, "has_network", lambda: True)
+    w = main.MusicWidget.__new__(main.MusicWidget)
+    w.current_song = main.Song(video_id="vid9", title="T", source="youtube")
+    w._stream_url_cache = {
+        ("vid9", 720): ("v", "a", [], "", ""),
+        ("other", 720): ("v2", "a2", [], "", ""),
+    }
+    started = []
+    w._start_video_download = (
+        lambda song, allow_stream=True: started.append(allow_stream)
+    )
+    w.lbl_status = SimpleNamespace(setText=lambda t: None)
+    w._on_video_stream_retry(0)
+    assert ("vid9", 720) not in w._stream_url_cache
+    assert ("other", 720) in w._stream_url_cache
+    assert started == [True]
