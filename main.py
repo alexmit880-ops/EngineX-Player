@@ -3023,6 +3023,28 @@ def fetch_sb_segments(
         return []
 
 
+def sleep_ramp_volume(
+    start_volume: int, remaining_s: float, fade_s: float = 30.0
+) -> int:
+    """Громкость при затухании таймера сна: полная до fade_s секунд, дальше линейно к 0."""
+    start = max(0, int(start_volume))
+    if fade_s <= 0 or remaining_s >= fade_s:
+        return start
+    if remaining_s <= 0:
+        return 0
+    return max(0, round(start * remaining_s / fade_s))
+
+
+def format_sleep_remaining(seconds: float) -> str:
+    """Остаток таймера: «14:32» или «1:05:09» при часе и больше."""
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
 def strip_html(text: str) -> str:
     """Убирает HTML-теги из описаний API."""
     import re
@@ -13781,6 +13803,15 @@ class MusicWidget(QMainWindow):
         self._sb_video_id = ""
         self._sb_skipped: set[float] = set()
         self._sb_queue: queue.Queue = queue.Queue()
+        # таймер сна: обратный отсчёт на монотонных часах + затухание в последние 30 с
+        self._sleep_preset_min = 0
+        self._sleep_deadline = 0.0
+        self._sleep_start_volume = 0
+        self._sleep_warned = False
+        self._sleep_ramped = False
+        self._sleep_timer = QTimer(self)
+        self._sleep_timer.setInterval(1000)
+        self._sleep_timer.timeout.connect(self._on_sleep_tick)
         self._play_event_id = 0
         self._play_log_song: Optional[Song] = None
         self._user_switched = False
@@ -18465,6 +18496,22 @@ class MusicWidget(QMainWindow):
         sb_toggle.setCheckable(True)
         sb_toggle.setChecked(self._sb_enabled())
         sb_toggle.toggled.connect(self._set_sb_enabled)
+        sleep_menu = menu.addMenu("Таймер сна")
+        for mins, label in (
+            (0, "Выкл"),
+            (10, "10 минут"),
+            (20, "20 минут"),
+            (30, "30 минут"),
+            (45, "45 минут"),
+            (60, "1 час"),
+            (90, "1,5 часа"),
+        ):
+            sleep_action = sleep_menu.addAction(label)
+            sleep_action.setCheckable(True)
+            sleep_action.setChecked(self._sleep_preset_min == mins)
+            sleep_action.triggered.connect(
+                lambda _checked=False, m=mins: self._set_sleep_timer(m)
+            )
         menu.addSeparator()
         disliked = menu.addAction("Дизлайки…")
         disliked.triggered.connect(self._show_disliked)
@@ -18530,6 +18577,88 @@ class MusicWidget(QMainWindow):
             self.lbl_status.setText("Синхронизация: папка OneDrive не найдена")
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    # ---------------- таймер сна ----------------
+
+    def _set_sleep_timer(self, minutes: int) -> None:
+        if minutes <= 0:
+            was_ramped = self._sleep_ramped
+            self._sleep_preset_min = 0
+            self._sleep_deadline = 0.0
+            self._sleep_timer.stop()
+            if was_ramped:
+                self._sleep_restore_volume()
+            self.btn_settings.setToolTip("")
+            self.lbl_status.setText("Таймер сна: выключен")
+            return
+        self._sleep_preset_min = int(minutes)
+        self._sleep_deadline = time.monotonic() + minutes * 60
+        self._sleep_start_volume = int(self._volume)
+        self._sleep_warned = False
+        self._sleep_ramped = False
+        self._sleep_timer.start()
+        self.btn_settings.setToolTip(
+            f"Таймер сна: осталось {format_sleep_remaining(minutes * 60)}"
+        )
+        self.lbl_status.setText(f"Таймер сна: {minutes} мин")
+
+    def _sleep_restore_volume(self) -> None:
+        self._sleep_ramped = False
+        if hasattr(self.player, "set_volume"):
+            self.player.set_volume(self._volume)
+        screen = self._lyrics_screen
+        if screen is not None and getattr(screen, "_mpv", None) is not None:
+            screen._mpv.set_property("volume", self._volume)
+
+    def _on_sleep_tick(self) -> None:
+        if self._sleep_preset_min <= 0:
+            return
+        remaining = self._sleep_deadline - time.monotonic()
+        if remaining <= 0:
+            self._expire_sleep_timer()
+            return
+        self.btn_settings.setToolTip(
+            f"Таймер сна: осталось {format_sleep_remaining(remaining)}"
+        )
+        if remaining <= 60.0 and not self._sleep_warned:
+            self._sleep_warned = True
+            self.lbl_status.setText("Таймер сна: осталась минута")
+        if remaining <= 30.0:
+            volume = sleep_ramp_volume(self._sleep_start_volume, remaining)
+            self._sleep_ramped = True
+            if hasattr(self.player, "set_volume"):
+                self.player.set_volume(volume)
+            screen = self._lyrics_screen
+            if screen is not None and getattr(screen, "_mpv", None) is not None:
+                screen._mpv.set_property("volume", volume)
+
+    def _expire_sleep_timer(self) -> None:
+        self._sleep_preset_min = 0
+        self._sleep_deadline = 0.0
+        self._sleep_timer.stop()
+        self.btn_settings.setToolTip("")
+        screen = self._lyrics_screen
+        if (
+            self._video_active
+            and screen is not None
+            and getattr(screen, "_mpv", None) is not None
+        ):
+            screen._mpv.set_property("pause", True)
+        elif (
+            self.current_song is not None
+            and self.current_song.source == "radio"
+            and self.current_song.source_url
+        ):
+            if self.player.is_playing:
+                self._clear_prefetch()
+                self.player.stop()
+                self._finish_play_log()
+        elif self.player.is_playing and not self.player.paused:
+            self.player.toggle_pause()
+        self._set_play_icon(False)
+        if self._sleep_ramped:
+            self._sleep_restore_volume()
+        self.lbl_status.setText("Таймер сна: воспроизведение остановлено")
 
     def _sb_enabled(self) -> bool:
         return str(self.settings.value("sponsorblock", "on") or "on") != "off"

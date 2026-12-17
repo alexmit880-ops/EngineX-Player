@@ -5804,3 +5804,24 @@ def test_lrclib_plain_accept_boundaries():
         _lrclib_item(artistName="Someone Else"), "The Artist", "Song", 182
     )
     assert main._lrclib_plain_accept(_lrclib_item(), "The Artist", "Song", 0)
+
+
+# ---------------- Таймер сна ----------------
+
+
+def test_sleep_ramp_volume():
+    assert main.sleep_ramp_volume(80, 45) == 80
+    assert main.sleep_ramp_volume(80, 30) == 80
+    assert main.sleep_ramp_volume(80, 15) == 40
+    assert main.sleep_ramp_volume(80, 0) == 0
+    assert main.sleep_ramp_volume(80, -5) == 0
+    assert main.sleep_ramp_volume(0, 10) == 0
+    assert main.sleep_ramp_volume(100, 10, fade_s=20) == 50
+
+
+def test_format_sleep_remaining():
+    assert main.format_sleep_remaining(0) == "0:00"
+    assert main.format_sleep_remaining(65) == "1:05"
+    assert main.format_sleep_remaining(872) == "14:32"
+    assert main.format_sleep_remaining(3909) == "1:05:09"
+    assert main.format_sleep_remaining(-3) == "0:00"
