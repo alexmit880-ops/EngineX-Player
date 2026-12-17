@@ -5400,6 +5400,8 @@ def _audio_engine(monkeypatch):
     eng._audio_retries = 0
     eng._audio_ok = False
     eng._audio_refreshes = 0
+    eng._audio_failed_gen = -1
+    eng._audio_verify_last = 0.0
     eng._audio_verify_gen = -1
     sent = []
     eng._send = lambda cmd, request_id=None: sent.append((cmd, request_id))
@@ -5436,9 +5438,11 @@ def test_audio_verify_reply_retries_then_fails(monkeypatch):
     eng._handle(no_audio)
     assert exhausted == [3]
     assert failed == []
-    # refresh-шанс исчерпан без свежего URL: ещё цикл ретраев -> failed
+    # refresh-шанс исчерпан без свежего URL: ещё цикл ретраев -> failed один раз
     for _ in range(5):
         eng._handle(no_audio)
+    assert failed == ["mpv: аудио не загрузилось"]
+    eng._handle(no_audio)
     assert failed == ["mpv: аудио не загрузилось"]
 
 
@@ -5476,6 +5480,8 @@ def test_refresh_audio_resets_and_readds(monkeypatch):
 
 
 def test_ensure_audio_skips_when_ok(monkeypatch):
+    import time
+
     eng, sent, _failed = _audio_engine(monkeypatch)
     eng._audio_ok = True
     eng.ensure_audio()
@@ -5483,6 +5489,10 @@ def test_ensure_audio_skips_when_ok(monkeypatch):
     eng._audio_ok = False
     eng.ensure_audio()
     assert (["get_property", "track-list"], 81) in sent
+    sent.clear()
+    eng._audio_verify_last = time.monotonic()
+    eng.ensure_audio()
+    assert sent == []
 
 
 def test_audio_verify_reply_ok_when_track_present(monkeypatch):

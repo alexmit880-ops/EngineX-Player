@@ -10654,6 +10654,9 @@ class MpvEngine(QObject):
                 pass
             QTimer.singleShot(6000, lambda: self._verify_audio(gen))
             return
+        if getattr(self, "_audio_failed_gen", -1) == gen:
+            return
+        self._audio_failed_gen = gen
         log_video("audio-add failed: no audio track after retries")
         self.failed.emit("mpv: аудио не загрузилось")
 
@@ -10688,6 +10691,8 @@ class MpvEngine(QObject):
         self._audio_retries = 0
         self._audio_ok = False
         self._audio_refreshes = 0
+        self._audio_failed_gen = -1
+        self._audio_verify_last = 0.0
         self._audio_via_option = bool(audio_source and not append)
         header_list = [str(header) for header in (headers or [])]
         has_ua = any(h.lower().startswith("user-agent:") for h in header_list)
@@ -10768,6 +10773,10 @@ class MpvEngine(QObject):
         через _on_audio_verify_reply (ретраи/refresh/failed там же)."""
         if not getattr(self, "_pending_audio", "") or getattr(self, "_audio_ok", False):
             return
+        now = time.monotonic()
+        if now - getattr(self, "_audio_verify_last", 0.0) < 3.0:
+            return
+        self._audio_verify_last = now
         gen = getattr(self, "_audio_gen", 0)
         self._audio_verify_gen = gen
         self._send(["get_property", "track-list"], request_id=81)
@@ -19767,6 +19776,8 @@ class MusicWidget(QMainWindow):
         if cache:
             for key in [k for k in cache if k[0] == song.video_id]:
                 cache.pop(key, None)
+        for key in [k for k in _YT_INFO_CACHE if song.video_id in k]:
+            _YT_INFO_CACHE.pop(key, None)
         max_height, _auto = self._video_quality_params()
         worker = StreamResolveWorker(song.video_id, max_height)
         self._track_worker(worker)
