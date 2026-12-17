@@ -2600,6 +2600,27 @@ class SearchWorker(QThread):
             self.finished.emit((self.query, exc))
 
 
+class PlaylistImportWorker(QThread):
+    """Треки плейлиста по ссылке/ID через ytmusicapi."""
+
+    finished = pyqtSignal(object)  # (playlist_id, list[Song] | Exception)
+
+    def __init__(
+        self, service: YTMusicService, playlist_id: str, limit: int = 200
+    ) -> None:
+        super().__init__()
+        self.service = service
+        self.playlist_id = playlist_id
+        self.limit = limit
+
+    def run(self) -> None:
+        try:
+            songs = self.service.get_playlist_songs(self.playlist_id, limit=self.limit)
+            self.finished.emit((self.playlist_id, songs))
+        except Exception as exc:  # pragma: no cover
+            self.finished.emit((self.playlist_id, exc))
+
+
 class RadioBuildWorker(QThread):
     """Собирает радио-очередь из нескольких затравок (песни/артисты/жанры)."""
 
@@ -3312,6 +3333,27 @@ def lastfm_get_session(
         return parse_lastfm_session(get_json(url))
     except Exception:
         return ""
+
+
+def extract_playlist_id(text: str) -> str:
+    """ID плейлиста из ссылки YouTube/YouTube Music или голого ID; пусто, если не нашлось."""
+    import re
+    from urllib.parse import parse_qs, urlparse
+
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    if re.fullmatch(r"[A-Za-z0-9_-]{10,64}", raw):
+        return raw
+    try:
+        parsed = urlparse(raw if "://" in raw else "https://" + raw)
+    except ValueError:
+        return ""
+    for value in parse_qs(parsed.query).get("list") or []:
+        value = str(value).strip()
+        if value:
+            return value
+    return ""
 
 
 def strip_html(text: str) -> str:
@@ -18878,6 +18920,8 @@ class MusicWidget(QMainWindow):
         lf_action.triggered.connect(self._connect_lastfm)
         stats_action = menu.addAction("Статистика прослушивания…")
         stats_action.triggered.connect(self._show_stats)
+        import_action = menu.addAction("Импортировать плейлист по ссылке…")
+        import_action.triggered.connect(self._import_playlist_by_link)
         menu.addSeparator()
         disliked = menu.addAction("Дизлайки…")
         disliked.triggered.connect(self._show_disliked)
@@ -18886,6 +18930,40 @@ class MusicWidget(QMainWindow):
         about = menu.addAction("О виджете…")
         about.triggered.connect(self._show_settings)
         menu.exec(self.btn_settings.mapToGlobal(self.btn_settings.rect().bottomLeft()))
+
+    def _import_playlist_by_link(self) -> None:
+        from PyQt6.QtWidgets import QInputDialog
+
+        if not self.service.available():
+            self.lbl_status.setText("ytmusicapi не установлен")
+            return
+        text, ok = QInputDialog.getText(
+            self,
+            "Импорт плейлиста",
+            "Ссылка на плейлист YouTube Music или его ID:",
+        )
+        if not ok:
+            return
+        playlist_id = extract_playlist_id(text)
+        if not playlist_id:
+            self.lbl_status.setText("Не удалось найти ID плейлиста в ссылке")
+            return
+        self.lbl_status.setText("Загружаю плейлист…")
+        self._playlist_import_worker = PlaylistImportWorker(self.service, playlist_id)
+        self._playlist_import_worker.finished.connect(self._on_playlist_imported)
+        self._track_worker(self._playlist_import_worker)
+        self._playlist_import_worker.start()
+
+    def _on_playlist_imported(self, result) -> None:
+        playlist_id, payload = result
+        if isinstance(payload, Exception):
+            QMessageBox.critical(self, "Импорт плейлиста", str(payload))
+            return
+        self._set_view("search")
+        self.list_results.clear()
+        for song in payload:
+            self.list_results.add_song(song)
+        self.lbl_status.setText(f"Плейлист {playlist_id}: {len(payload)} треков")
 
     def _show_stats(self) -> None:
         summary = summarize_listening(self._events.listening_rows())

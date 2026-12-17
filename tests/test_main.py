@@ -6005,3 +6005,59 @@ def test_eventlog_listening_rows(tmp_path):
     assert rows[0]["played_ms"] == 61000
     assert rows[0]["action"] == "play"
     assert rows[0]["artist"] == "a"  # artist_norm в журнале - нижний регистр
+
+
+# ---------------- Импорт плейлиста по ссылке ----------------
+
+
+def test_extract_playlist_id():
+    assert (
+        main.extract_playlist_id(
+            "https://music.youtube.com/playlist?list=PLexample123&feature=share"
+        )
+        == "PLexample123"
+    )
+    assert (
+        main.extract_playlist_id(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDAMVMdQw4w9WgXcQ&index=2"
+        )
+        == "RDAMVMdQw4w9WgXcQ"
+    )
+    assert (
+        main.extract_playlist_id("OLAK5uy_extraLongAlbumId123")
+        == "OLAK5uy_extraLongAlbumId123"
+    )
+    assert (
+        main.extract_playlist_id("music.youtube.com/playlist?list=PLnoScheme123")
+        == "PLnoScheme123"
+    )
+    assert (
+        main.extract_playlist_id("https://music.youtube.com/watch?v=dQw4w9WgXcQ") == ""
+    )
+    assert main.extract_playlist_id("") == ""
+    assert main.extract_playlist_id("not a url at all") == ""
+
+
+def test_playlist_import_worker_sync():
+    from types import SimpleNamespace
+
+    payloads = []
+    service = SimpleNamespace(
+        get_playlist_songs=lambda pid, limit=50: [
+            Song(video_id=f"v{i}", title=f"T{i}", source="youtube") for i in range(3)
+        ]
+    )
+    worker = main.PlaylistImportWorker(service, "PLtest123")
+    worker.finished.connect(payloads.append)
+    worker.run()
+    playlist_id, songs = payloads[0]
+    assert playlist_id == "PLtest123"
+    assert [s.video_id for s in songs] == ["v0", "v1", "v2"]
+
+    def boom(_pid, limit=50):
+        raise RuntimeError("404")
+
+    bad = main.PlaylistImportWorker(SimpleNamespace(get_playlist_songs=boom), "PLbad")
+    bad.finished.connect(payloads.append)
+    bad.run()
+    assert isinstance(payloads[1][1], Exception)
