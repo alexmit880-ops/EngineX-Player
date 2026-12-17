@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 import os
+import queue
 import threading
 import time
 import contextlib
@@ -2944,6 +2945,82 @@ def http_get_json(url: str, headers: Optional[dict] = None):
     response = requests.get(url, headers=headers or {}, timeout=(8, 20))
     response.raise_for_status()
     return response.json()
+
+
+# ---------------- SponsorBlock: пропуск рекламных/служебных отрезков ----------------
+
+SB_API_URL = "https://sponsor.ajay.app/api/skipSegments"
+SB_CATEGORIES = (
+    "sponsor",
+    "selfpromo",
+    "interaction",
+    "intro",
+    "outro",
+    "music_offtopic",
+)
+
+
+def sb_segments_url(video_id: str) -> str:
+    from urllib.parse import quote
+
+    cats = json.dumps(list(SB_CATEGORIES), separators=(",", ":"))
+    return f"{SB_API_URL}?videoID={quote(video_id)}&categories={quote(cats)}"
+
+
+def parse_sb_segments(payload) -> list[tuple[float, float]]:
+    """Сегменты из ответа SponsorBlock: только actionType=skip, сортировка, склейка."""
+    if not isinstance(payload, list):
+        return []
+    out: list[tuple[float, float]] = []
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("actionType") or "skip") != "skip":
+            continue
+        seg = item.get("segment")
+        if not (isinstance(seg, (list, tuple)) and len(seg) == 2):
+            continue
+        try:
+            start, end = float(seg[0]), float(seg[1])
+        except (TypeError, ValueError):
+            continue
+        if start < 0 or end <= start:
+            continue
+        out.append((start, end))
+    out.sort()
+    merged: list[tuple[float, float]] = []
+    for start, end in out:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def sb_skip_target(segments, pos: float, skipped=frozenset()) -> Optional[float]:
+    """Конец сегмента, если pos внутри него и этот конец ещё не пропускали."""
+    for start, end in segments:
+        if start <= pos < end and round(end, 3) not in skipped:
+            return end
+    return None
+
+
+def is_youtube_video_id(value: str) -> bool:
+    """11 символов [A-Za-z0-9_-] - формат id видео YouTube."""
+    return len(value or "") == 11 and all(ch.isalnum() or ch in "_-" for ch in value)
+
+
+def fetch_sb_segments(
+    video_id: str, get_json=http_get_json
+) -> list[tuple[float, float]]:
+    """Сегменты для видео; сеть/404/мусор -> пусто (пропуск необязателен)."""
+    vid = str(video_id or "").strip()
+    if not vid:
+        return []
+    try:
+        return parse_sb_segments(get_json(sb_segments_url(vid)))
+    except Exception:
+        return []
 
 
 def strip_html(text: str) -> str:
@@ -13549,6 +13626,11 @@ class MusicWidget(QMainWindow):
         self._sync_debounce.setSingleShot(True)
         self._sync_debounce.setInterval(2000)
         self._sync_debounce.timeout.connect(lambda: self._sync_library(silent=True))
+        # SponsorBlock: сегменты текущего видео + очередь результатов фоновой загрузки
+        self._sb_segments: list[tuple[float, float]] = []
+        self._sb_video_id = ""
+        self._sb_skipped: set[float] = set()
+        self._sb_queue: queue.Queue = queue.Queue()
         self._play_event_id = 0
         self._play_log_song: Optional[Song] = None
         self._user_switched = False
@@ -16891,6 +16973,7 @@ class MusicWidget(QMainWindow):
         self.lbl_now_album.setText(f"В эфире: {title}")
 
     def _check_track_end(self) -> None:
+        self._maybe_skip_sb()
         if self._video_active:
             self._was_playing = False
             return
@@ -18217,6 +18300,10 @@ class MusicWidget(QMainWindow):
         sync_now.triggered.connect(lambda: self._sync_library())
         sync_open = sync_menu.addAction("Открыть папку OneDrive")
         sync_open.triggered.connect(self._open_sync_folder)
+        sb_toggle = menu.addAction("SponsorBlock (пропуск сегментов)")
+        sb_toggle.setCheckable(True)
+        sb_toggle.setChecked(self._sb_enabled())
+        sb_toggle.toggled.connect(self._set_sb_enabled)
         menu.addSeparator()
         disliked = menu.addAction("Дизлайки…")
         disliked.triggered.connect(self._show_disliked)
@@ -18263,6 +18350,16 @@ class MusicWidget(QMainWindow):
             else "Синхронизация OneDrive: выключена"
         )
 
+    def _set_sb_enabled(self, enabled: bool) -> None:
+        self.settings.setValue("sponsorblock", "on" if enabled else "off")
+        if not enabled:
+            self._sb_segments = []
+            self._sb_video_id = ""
+            self._sb_skipped = set()
+        self.lbl_status.setText(
+            "SponsorBlock: включён" if enabled else "SponsorBlock: выключен"
+        )
+
     def _open_sync_folder(self) -> None:
         from PyQt6.QtCore import QUrl
         from PyQt6.QtGui import QDesktopServices
@@ -18272,6 +18369,66 @@ class MusicWidget(QMainWindow):
             self.lbl_status.setText("Синхронизация: папка OneDrive не найдена")
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def _sb_enabled(self) -> bool:
+        return str(self.settings.value("sponsorblock", "on") or "on") != "off"
+
+    def _sb_fetch(self, video_id: str) -> None:
+        """Фоновый поток: сеть только здесь, результат - в очередь."""
+        try:
+            segments = fetch_sb_segments(video_id)
+        except Exception:
+            segments = []
+        self._sb_queue.put((video_id, segments))
+
+    def _maybe_skip_sb(self) -> None:
+        """Ленивая загрузка сегментов текущего YouTube-видео и пропуск отрезков."""
+        if not self._sb_enabled():
+            return
+        song = self.current_song
+        if (
+            not song
+            or not is_youtube_video_id(song.video_id or "")
+            or (song.source == "radio" and song.video_id[:2] != "tv")
+        ):
+            if self._sb_video_id:
+                self._sb_video_id = ""
+                self._sb_segments = []
+                self._sb_skipped = set()
+            return
+        vid = song.video_id
+        while True:
+            try:
+                qvid, qsegs = self._sb_queue.get_nowait()
+            except queue.Empty:
+                break
+            if qvid == vid:
+                self._sb_segments = qsegs
+        if vid != self._sb_video_id:
+            self._sb_video_id = vid
+            self._sb_segments = []
+            self._sb_skipped = set()
+            threading.Thread(target=self._sb_fetch, args=(vid,), daemon=True).start()
+            return
+        if not self._sb_segments:
+            return
+        if self._video_active:
+            screen = self._lyrics_screen
+            if screen is None or screen._mpv is None:
+                return
+            pos_ms = screen._mpv.position_ms()
+            seeker = screen._mpv
+        else:
+            pos_ms = self.player.position_ms()
+            seeker = self.player
+        if pos_ms < 0 or not hasattr(seeker, "seek"):
+            return
+        target = sb_skip_target(self._sb_segments, pos_ms / 1000.0, self._sb_skipped)
+        if target is None:
+            return
+        self._sb_skipped.add(round(target, 3))
+        seeker.seek(float(target))
+        self.lbl_status.setText("SponsorBlock: отрезок пропущен")
 
     def _sync_enabled(self) -> bool:
         return str(self.settings.value("sync_onedrive", "on") or "on") != "off"

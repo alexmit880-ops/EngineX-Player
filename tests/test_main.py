@@ -5619,3 +5619,78 @@ def test_default_sync_dir_uses_env(tmp_path, monkeypatch):
     monkeypatch.delenv("OneDriveConsumer", raising=False)
     monkeypatch.delenv("OneDriveCommercial", raising=False)
     assert main.default_sync_dir() == tmp_path
+
+
+# ---------------- SponsorBlock ----------------
+
+
+def test_parse_sb_segments_valid_sorted_merged():
+    payload = [
+        {"segment": [30, 45], "category": "sponsor", "actionType": "skip"},
+        {"segment": [0, 10], "category": "intro", "actionType": "skip"},
+        {"segment": [40, 50], "category": "sponsor", "actionType": "skip"},
+        {
+            "segment": [60, 60],
+            "category": "poi_highlight",
+            "actionType": "poi_highlight",
+        },
+    ]
+    assert main.parse_sb_segments(payload) == [(0.0, 10.0), (30.0, 50.0)]
+
+
+def test_parse_sb_segments_rejects_garbage():
+    assert main.parse_sb_segments(None) == []
+    assert main.parse_sb_segments({"segment": [1, 2]}) == []
+    assert main.parse_sb_segments("junk") == []
+    bad = [
+        {"segment": [10, 5]},  # конец раньше начала
+        {"segment": [-3, 5]},  # отрицательный старт
+        {"segment": ["x", 5]},  # не числа
+        {"segment": [1]},  # не пара
+        {"nope": [1, 2]},  # нет segment
+        {"segment": [1, 2], "actionType": "poi_highlight"},
+        "не словарь",
+    ]
+    assert main.parse_sb_segments(bad) == []
+
+
+def test_sb_skip_target_boundaries():
+    segs = [(10.0, 20.0), (60.0, 70.0)]
+    assert main.sb_skip_target(segs, 5.0) is None
+    assert main.sb_skip_target(segs, 10.0) == 20.0
+    assert main.sb_skip_target(segs, 15.5) == 20.0
+    assert main.sb_skip_target(segs, 20.0) is None
+    assert main.sb_skip_target(segs, 65.0) == 70.0
+    assert main.sb_skip_target([], 15.0) is None
+    # уже пропущенный конец не пропускаем повторно
+    assert main.sb_skip_target(segs, 15.0, {20.0}) is None
+
+
+def test_sb_segments_url_contains_video_and_categories():
+    url = main.sb_segments_url("dQw4w9WgXcQ")
+    assert "videoID=dQw4w9WgXcQ" in url
+    assert "sponsor" in url and "music_offtopic" in url
+
+
+def test_fetch_sb_segments_with_fake_getter():
+    payload = [{"segment": [1, 9], "actionType": "skip"}]
+    assert main.fetch_sb_segments("dQw4w9WgXcQ", get_json=lambda u: payload) == [
+        (1.0, 9.0)
+    ]
+
+    def boom(_url):
+        raise RuntimeError("404")
+
+    assert main.fetch_sb_segments("dQw4w9WgXcQ", get_json=boom) == []
+    calls = []
+    assert main.fetch_sb_segments("", get_json=lambda u: calls.append(u)) == []
+    assert calls == []
+
+
+def test_is_youtube_video_id():
+    assert main.is_youtube_video_id("dQw4w9WgXcQ")
+    assert main.is_youtube_video_id("aB3-_xY9zQ0")
+    assert not main.is_youtube_video_id("short")
+    assert not main.is_youtube_video_id("dQw4w9WgXcQ!")
+    assert not main.is_youtube_video_id("tv:http://x.y/z")
+    assert not main.is_youtube_video_id("")
