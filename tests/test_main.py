@@ -5424,6 +5424,10 @@ def test_audio_verify_reply_retries_then_fails(monkeypatch):
     eng._handle(no_audio)
     assert eng._audio_retries == 2
     eng._handle(no_audio)
+    assert eng._audio_retries == 3
+    eng._handle(no_audio)
+    assert eng._audio_retries == 4
+    eng._handle(no_audio)
     assert failed == ["mpv: аудио не загрузилось"]
 
 

@@ -10611,12 +10611,12 @@ class MpvEngine(QObject):
             log_video("audio-add verified: audio track present")
             return
         retries = int(getattr(self, "_audio_retries", 0))
-        if retries < 2 and self._pending_audio:
+        if retries < 4 and self._pending_audio:
             self._audio_retries = retries + 1
-            log_video(f"audio-add retry {self._audio_retries}/2 (no audio track)")
+            log_video(f"audio-add retry {self._audio_retries}/4 (no audio track)")
             self._send(["audio-add", self._pending_audio, "select"])
             gen = getattr(self, "_audio_gen", 0)
-            QTimer.singleShot(4000, lambda: self._verify_audio(gen))
+            QTimer.singleShot(3000, lambda: self._verify_audio(gen))
             return
         log_video("audio-add failed: no audio track after retries")
         self.failed.emit("mpv: аудио не загрузилось")
@@ -10716,6 +10716,10 @@ class MpvEngine(QObject):
         # audio-add после file-loaded мог молча не подцепиться, а опции
         # loadfile mpv игнорирует. Проверка _verify_audio — страховочная
         # сетка: retry добавит audio-add, если дорожка не появилась.
+        if append:
+            # свойство применится при загрузке следующего файла плейлиста:
+            # обновляем/чистим, чтобы gapless-переход не подцепил чужое аудио
+            self._send(["set_property", "audio-file", audio_source or ""])
         command = ["loadfile", source, "append" if append else "replace"]
         self._send(command)
 
@@ -10991,12 +10995,14 @@ class MpvEngine(QObject):
             self._ended = False
             if self._pending_audio:
                 # добавляем аудио только после готовности файла, иначе
-                # на первом холодном запуске команда теряется и нет звука
-                if not getattr(self, "_audio_via_option", False):
-                    log_video("audio-add after file-loaded")
-                    self._send(["audio-add", self._pending_audio, "select"])
+                # на первом холодном запуске команда теряется и нет звука.
+                # Страховка поверх audio-file: если свойство не подцепилось
+                # (прямые URL/прокси), audio-add добавляет дорожку явно;
+                # дубль при рабочем свойстве безвреден (select выбирает новый).
+                log_video("audio-add after file-loaded")
+                self._send(["audio-add", self._pending_audio, "select"])
                 gen = getattr(self, "_audio_gen", 0)
-                QTimer.singleShot(4000, lambda: self._verify_audio(gen))
+                QTimer.singleShot(3000, lambda: self._verify_audio(gen))
             self._send(["get_property", "vo-configured"], request_id=4)
             self._send(["get_property", "current-vo"], request_id=5)
             self._send(["get_property", "video-params"], request_id=6)

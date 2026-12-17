@@ -105,3 +105,23 @@ def test_headphones_with_surround_keeps_direct_51() -> None:
 def test_spdif_passthrough_property() -> None:
     props = _apply({"audio_profile": "cinema", "spdif_passthrough": "true"})
     assert props.get("ad-spdif") == "ac3,dts,eac3,truehd"
+
+
+def test_append_updates_audio_file_for_gapless_next_track() -> None:
+    engine, sent = _engine()
+    engine.load("https://x/v1.mp4", "https://x/a1.m4a")
+    sent.clear()
+    engine.load("https://x/v2.mp4", "https://x/a2.m4a", append=True)
+    assert _audio_file_commands(sent) == [
+        ["set_property", "audio-file", "https://x/a2.m4a"]
+    ]
+    set_index = sent.index(["set_property", "audio-file", "https://x/a2.m4a"])
+    assert set_index < _loadfile_index(sent)
+
+
+def test_append_clears_audio_file_for_muxed_next_track() -> None:
+    engine, sent = _engine()
+    engine.load("https://x/v1.m3u8", "https://x/a1.m4a")
+    sent.clear()
+    engine.load("https://x/local.mp4", "", append=True)
+    assert _audio_file_commands(sent) == [["set_property", "audio-file", ""]]
