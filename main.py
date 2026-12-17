@@ -3356,6 +3356,58 @@ def extract_playlist_id(text: str) -> str:
     return ""
 
 
+def format_compact_count(value: int) -> str:
+    """Компактный счётчик: 999 -> «999», 1500 -> «1.5 тыс.», 2.5 млн -> «2.5 млн»."""
+    n = max(0, int(value))
+    if n < 1000:
+        return str(n)
+    if n < 1_000_000:
+        return f"{n / 1000:.1f}".rstrip("0").rstrip(".") + " тыс."
+    return f"{n / 1_000_000:.1f}".rstrip("0").rstrip(".") + " млн"
+
+
+RYD_API_URL = "https://returnyoutubedislikeapi.com/votes"
+
+
+def _nonneg_int(value) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = int(float(value)) if isinstance(value, float) else int(value)
+    except (TypeError, ValueError):
+        return None
+    return max(0, number)
+
+
+def parse_ryd_votes(payload) -> Optional[dict]:
+    """Ответ ReturnYouTubeDislike -> {likes, dislikes, rating} или None."""
+    if not isinstance(payload, dict):
+        return None
+    dislikes = _nonneg_int(payload.get("dislikes"))
+    if dislikes is None:
+        return None
+    try:
+        rating = float(payload.get("rating") or 0.0)
+    except (TypeError, ValueError):
+        rating = 0.0
+    return {
+        "likes": _nonneg_int(payload.get("likes")) or 0,
+        "dislikes": dislikes,
+        "rating": rating,
+    }
+
+
+def fetch_ryd_votes(video_id: str, get_json=http_get_json) -> Optional[dict]:
+    """Счётчики лайков/дизлайков видео; любая ошибка -> None."""
+    vid = str(video_id or "").strip()
+    if not is_youtube_video_id(vid):
+        return None
+    try:
+        return parse_ryd_votes(get_json(f"{RYD_API_URL}?videoId={vid}"))
+    except Exception:
+        return None
+
+
 def strip_html(text: str) -> str:
     """Убирает HTML-теги из описаний API."""
     import re
@@ -14193,6 +14245,9 @@ class MusicWidget(QMainWindow):
         self._sb_video_id = ""
         self._sb_skipped: set[float] = set()
         self._sb_queue: queue.Queue = queue.Queue()
+        # ReturnYouTubeDislike: очередь результатов + кэш «видео -> текст счётчика»
+        self._ryd_queue: queue.Queue = queue.Queue()
+        self._ryd_cache: dict[str, str] = {}
         # таймер сна: обратный отсчёт на монотонных часах + затухание в последние 30 с
         self._sleep_preset_min = 0
         self._sleep_deadline = 0.0
@@ -16731,6 +16786,7 @@ class MusicWidget(QMainWindow):
         )
         self._play_log_song = song
         self._scrobble_now_playing(song)
+        self._maybe_fetch_ryd(song)
 
     def _finish_play_log(self, complete: bool = False) -> None:
         """Закрывает запись журнала: сколько сыграно и чем закончилось."""
@@ -17556,6 +17612,7 @@ class MusicWidget(QMainWindow):
         self.lbl_now_album.setText(f"В эфире: {title}")
 
     def _check_track_end(self) -> None:
+        self._drain_ryd()
         self._maybe_skip_sb()
         if self._video_active:
             self._was_playing = False
@@ -18898,6 +18955,10 @@ class MusicWidget(QMainWindow):
         sb_toggle.setCheckable(True)
         sb_toggle.setChecked(self._sb_enabled())
         sb_toggle.toggled.connect(self._set_sb_enabled)
+        ryd_toggle = menu.addAction("Счётчик дизлайков (RYD)")
+        ryd_toggle.setCheckable(True)
+        ryd_toggle.setChecked(self._ryd_enabled())
+        ryd_toggle.toggled.connect(self._set_ryd_enabled)
         sleep_menu = menu.addMenu("Таймер сна")
         for mins, label in (
             (0, "Выкл"),
@@ -19267,6 +19328,67 @@ class MusicWidget(QMainWindow):
             return
         self.settings.setValue("lastfm_session", session)
         self.lbl_status.setText("Last.fm: подключено, скробблинг включён")
+
+    # ---------------- ReturnYouTubeDislike ----------------
+
+    def _ryd_enabled(self) -> bool:
+        return str(self.settings.value("returnyoutubedislike", "on") or "on") != "off"
+
+    def _set_ryd_enabled(self, enabled: bool) -> None:
+        import re
+
+        self.settings.setValue("returnyoutubedislike", "on" if enabled else "off")
+        if not enabled:
+            text = self.lbl_now_album.text()
+            self.lbl_now_album.setText(re.sub(r"\s*·\s*Дизлайки:.*$", "", text))
+        self.lbl_status.setText(
+            "Счётчик дизлайков: включён" if enabled else "Счётчик дизлайков: выключен"
+        )
+
+    def _ryd_fetch(self, video_id: str) -> None:
+        """Фоновый поток: сеть только здесь, результат - в очередь."""
+        try:
+            data = fetch_ryd_votes(video_id)
+        except Exception:
+            data = None
+        self._ryd_queue.put((video_id, data))
+
+    def _maybe_fetch_ryd(self, song) -> None:
+        if not self._ryd_enabled() or song is None:
+            return
+        vid = song.video_id or ""
+        if not is_youtube_video_id(vid):
+            return
+        cached = self._ryd_cache.get(vid)
+        if cached:
+            self._apply_ryd_text(vid, cached)
+            return
+        threading.Thread(target=self._ryd_fetch, args=(vid,), daemon=True).start()
+
+    def _apply_ryd_text(self, video_id: str, compact_dislikes: str) -> None:
+        if (
+            not self._ryd_enabled()
+            or self.current_song is None
+            or self.current_song.video_id != video_id
+        ):
+            return
+        base = self.lbl_now_album.text()
+        if "Дизлайки:" in base:
+            return
+        suffix = f"Дизлайки: {compact_dislikes}"
+        self.lbl_now_album.setText(f"{base} · {suffix}" if base else suffix)
+
+    def _drain_ryd(self) -> None:
+        while True:
+            try:
+                video_id, data = self._ryd_queue.get_nowait()
+            except queue.Empty:
+                return
+            if not data:
+                continue
+            compact = format_compact_count(int(data.get("dislikes") or 0))
+            self._ryd_cache[video_id] = compact
+            self._apply_ryd_text(video_id, compact)
 
     def _sb_enabled(self) -> bool:
         return str(self.settings.value("sponsorblock", "on") or "on") != "off"

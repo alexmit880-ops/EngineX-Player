@@ -6061,3 +6061,67 @@ def test_playlist_import_worker_sync():
     bad.finished.connect(payloads.append)
     bad.run()
     assert isinstance(payloads[1][1], Exception)
+
+
+# ---------------- ReturnYouTubeDislike ----------------
+
+
+def test_parse_ryd_votes():
+    payload = {"likes": 12000, "dislikes": 340, "rating": 4.8, "viewCount": 99999}
+    assert main.parse_ryd_votes(payload) == {
+        "likes": 12000,
+        "dislikes": 340,
+        "rating": 4.8,
+    }
+    assert main.parse_ryd_votes({"likes": 5}) is None  # нет дизлайков
+    assert main.parse_ryd_votes("junk") is None
+    assert main.parse_ryd_votes({"dislikes": -3})["dislikes"] == 0
+    assert main.parse_ryd_votes({"dislikes": "250"})["dislikes"] == 250
+
+
+def test_format_compact_count():
+    assert main.format_compact_count(0) == "0"
+    assert main.format_compact_count(999) == "999"
+    assert main.format_compact_count(1000) == "1 тыс."
+    assert main.format_compact_count(1500) == "1.5 тыс."
+    assert main.format_compact_count(12345) == "12.3 тыс."
+    assert main.format_compact_count(1000000) == "1 млн"
+    assert main.format_compact_count(2500000) == "2.5 млн"
+
+
+def test_fetch_ryd_votes_fake_getter():
+    getter = lambda _url: {"likes": 10, "dislikes": 12345, "rating": 4.0}
+    assert main.fetch_ryd_votes("dQw4w9WgXcQ", get_json=getter)["dislikes"] == 12345
+
+    def boom(_url):
+        raise RuntimeError("net")
+
+    assert main.fetch_ryd_votes("dQw4w9WgXcQ", get_json=boom) is None
+    calls = []
+    assert main.fetch_ryd_votes("too-short", get_json=lambda u: calls.append(u)) is None
+    assert calls == []
+
+
+def test_ryd_worker_result_roundtrip():
+    w = main.MusicWidget.__new__(main.MusicWidget)
+    import queue as _queue
+
+    w._ryd_queue = _queue.Queue()
+    w._ryd_cache = {}
+    w._ryd_enabled = lambda: True
+    w.current_song = main.Song(video_id="dQw4w9WgXcQ", title="T", source="youtube")
+    original = main.fetch_ryd_votes
+    main.fetch_ryd_votes = lambda _vid: {"likes": 1, "dislikes": 12345, "rating": 4.0}
+    try:
+        w._ryd_fetch("dQw4w9WgXcQ")
+    finally:
+        main.fetch_ryd_votes = original
+    from types import SimpleNamespace
+
+    w.lbl_now_album = SimpleNamespace(
+        _text="My Album",
+        text=lambda: w.lbl_now_album._text,
+        setText=lambda t: setattr(w.lbl_now_album, "_text", t),
+    )
+    w._drain_ryd()
+    assert w.lbl_now_album._text == "My Album · Дизлайки: 12.3 тыс."
