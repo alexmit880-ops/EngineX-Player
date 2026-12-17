@@ -13540,6 +13540,15 @@ class MusicWidget(QMainWindow):
         # общий файл избранного в OneDrive: телефон и компьютер видят одни лайки
         if str(self.settings.value("sync_onedrive", "on") or "on") != "off":
             self._sync_library(silent=True)
+        # периодическая автосинхронизация + debounce после лайков/дизлайков
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setInterval(5 * 60 * 1000)
+        self._sync_timer.timeout.connect(self._on_sync_timer)
+        self._sync_timer.start()
+        self._sync_debounce = QTimer(self)
+        self._sync_debounce.setSingleShot(True)
+        self._sync_debounce.setInterval(2000)
+        self._sync_debounce.timeout.connect(lambda: self._sync_library(silent=True))
         self._play_event_id = 0
         self._play_log_song: Optional[Song] = None
         self._user_switched = False
@@ -16917,6 +16926,7 @@ class MusicWidget(QMainWindow):
             self._liked_songs = set_liked_in_list(self._liked_songs, song, song.liked)
             self._save_liked_songs()
             self._events.add(song, "like" if song.liked else "unlike")
+            self._schedule_library_sync()
             if self.current_song and self.current_song.video_id == song.video_id:
                 self._set_like_icon(song.liked)
                 self.btn_like.setToolTip(
@@ -16966,6 +16976,7 @@ class MusicWidget(QMainWindow):
         self._liked_songs = set_liked_in_list(self._liked_songs, song, song.liked)
         self._save_liked_songs()
         self._events.add(song, "like" if song.liked else "unlike")
+        self._schedule_library_sync()
         self._wave_feedback("like" if song.liked else "unlike")
         self._set_like_icon(song.liked)
         # подпись - в тултип, чтобы не выбиваться из минимализма плеера
@@ -16999,6 +17010,7 @@ class MusicWidget(QMainWindow):
         ]
         self._save_disliked_songs()
         self._events.add(song, "undislike")
+        self._schedule_library_sync()
         self._wave_feedback("undislike")
         self._play_song(song, _push_back=False)
 
@@ -17021,6 +17033,7 @@ class MusicWidget(QMainWindow):
             self._disliked_songs.insert(0, song)
         self._save_disliked_songs()
         self._events.add(song, "dislike" if song.disliked else "undislike")
+        self._schedule_library_sync()
         self._wave_feedback("dislike" if song.disliked else "undislike")
         self.btn_dislike.setChecked(song.disliked)
         self.lbl_status.setText("Больше не рекомендую" if song.disliked else "")
@@ -18260,6 +18273,18 @@ class MusicWidget(QMainWindow):
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
+    def _sync_enabled(self) -> bool:
+        return str(self.settings.value("sync_onedrive", "on") or "on") != "off"
+
+    def _on_sync_timer(self) -> None:
+        if self._sync_enabled():
+            self._sync_library(silent=True)
+
+    def _schedule_library_sync(self) -> None:
+        """Отложенная (debounce) синхронизация после изменения избранного."""
+        if self._sync_enabled():
+            self._sync_debounce.start()
+
     def _sync_library(self, silent: bool = False) -> None:
         """Слияние избранного с общим файлом в OneDrive (побеждает свежее)."""
         result = sync_library_once(self._events)
@@ -18271,6 +18296,8 @@ class MusicWidget(QMainWindow):
             return
         if result.get("merged"):
             self._apply_sync_to_lists(result["merged"])
+            if getattr(self, "_view", None) == "library":
+                self._show_library(self._library_category)
         if not silent:
             self.lbl_status.setText(
                 f"Синхронизация OneDrive: {result['likes']} треков, "
