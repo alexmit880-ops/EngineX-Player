@@ -5482,3 +5482,140 @@ def test_stream_retry_evicts_cached_urls(monkeypatch):
     assert not any("vid9" in k for k in main._YT_INFO_CACHE)
     assert any("other" in k for k in main._YT_INFO_CACHE)
     assert started == [True]
+
+
+# --- Синхронизация библиотеки (OneDrive) ---
+
+
+def _entry(state: str, ts: str, **extra) -> dict:
+    return {"state": state, "ts": ts, **extra}
+
+
+def test_merge_library_prefers_newer_ts():
+    local = {"youtube:a": _entry("like", "2026-01-01T10:00:00")}
+    remote = {"youtube:a": _entry("dislike", "2026-01-02T10:00:00")}
+    merged = main.merge_library(local, remote)
+    assert merged["youtube:a"]["state"] == "dislike"
+
+
+def test_merge_library_tombstone_removes_like():
+    local = {"youtube:a": _entry("like", "2026-01-01T10:00:00")}
+    remote = {"youtube:a": _entry("none", "2026-01-03T10:00:00")}
+    assert main.merge_library(local, remote)["youtube:a"]["state"] == "none"
+
+
+def test_merge_library_local_wins_ties():
+    local = {"youtube:a": _entry("like", "2026-01-01T10:00:00")}
+    remote = {"youtube:a": _entry("none", "2026-01-01T10:00:00")}
+    assert main.merge_library(local, remote)["youtube:a"]["state"] == "like"
+
+
+def test_merge_library_ignores_invalid_entries():
+    merged = main.merge_library(
+        {
+            "youtube:a": {"state": "sus", "ts": "1"},
+            "youtube:b": "not a dict",
+            "youtube:c": _entry("dislike", "2026-01-01T10:00:00"),
+        },
+        {},
+    )
+    assert list(merged) == ["youtube:c"]
+
+
+def test_read_sync_library_missing_and_malformed(tmp_path):
+    assert main.read_sync_library(tmp_path / "nope.json")["likes"] == {}
+    broken = tmp_path / "broken.json"
+    broken.write_text("{not json", encoding="utf-8")
+    assert main.read_sync_library(broken)["likes"] == {}
+    wrong = tmp_path / "wrong.json"
+    wrong.write_text(
+        '{"version": 99, "likes": {"youtube:a": {"state": "like"}}}', encoding="utf-8"
+    )
+    assert main.read_sync_library(wrong)["likes"] == {}
+
+
+def test_write_read_sync_library_roundtrip(tmp_path):
+    path = tmp_path / "onedrive" / main.SYNC_FILE_NAME
+    payload = {
+        "version": 1,
+        "likes": {"youtube:a": _entry("like", "2026-01-01T10:00:00")},
+    }
+    main.write_sync_library(path, payload)
+    assert not (path.parent / (path.name + ".tmp")).exists()
+    loaded = main.read_sync_library(path)["likes"]["youtube:a"]
+    assert (loaded["state"], loaded["ts"]) == ("like", "2026-01-01T10:00:00")
+
+
+def test_library_state_from_db_last_action_wins(tmp_path):
+    events = main.EventLog(tmp_path / "events.db")
+    song = Song(video_id="abc", title="Трек", source="youtube")
+    events.add(song, "like")
+    events.add(song, "unlike")
+    assert main.library_state_from_db(events.path)["youtube:abc"]["state"] == "none"
+    events.add(song, "dislike")
+    assert main.library_state_from_db(events.path)["youtube:abc"]["state"] == "dislike"
+
+
+def test_apply_library_state_writes_changes_only(tmp_path):
+    events = main.EventLog(tmp_path / "events.db")
+    song = Song(video_id="abc", title="Трек", source="youtube")
+    events.add_at(song, "like", "2026-01-01T10:00:00")
+    merged = {
+        "youtube:abc": _entry("like", "2026-01-01T10:00:00"),
+        "youtube:def": _entry("dislike", "2026-01-05T10:00:00", title="Другой"),
+    }
+    assert main.apply_library_state(events, merged) == 1
+    state = main.library_state_from_db(events.path)
+    assert state["youtube:def"]["state"] == "dislike"
+    assert state["youtube:def"]["ts"] == "2026-01-05T10:00:00"
+    # повторное применение ничего не добавляет
+    assert main.apply_library_state(events, merged) == 0
+
+
+def test_sync_library_once_merges_two_devices(tmp_path):
+    sync_dir = tmp_path / "onedrive"
+    sync_dir.mkdir()
+    phone = main.EventLog(tmp_path / "phone.db")
+    desktop = main.EventLog(tmp_path / "desktop.db")
+    phone.add_at(
+        Song(video_id="aaa", title="A", source="youtube"), "like", "2026-01-01T10:00:00"
+    )
+    desktop.add_at(
+        Song(video_id="bbb", title="B", source="youtube"),
+        "dislike",
+        "2026-01-01T10:00:01",
+    )
+
+    first = main.sync_library_once(phone, sync_dir)
+    assert first["ok"] and first["path"].endswith(main.SYNC_FILE_NAME)
+    second = main.sync_library_once(desktop, sync_dir)
+    assert second["applied"] == 1
+    desktop_state = main.library_state_from_db(desktop.path)
+    assert desktop_state["youtube:aaa"]["state"] == "like"
+    assert desktop_state["youtube:bbb"]["state"] == "dislike"
+
+    # телефон догоняет: получает дизлайк с компьютера
+    assert main.sync_library_once(phone, sync_dir)["applied"] == 1
+    assert main.library_state_from_db(phone.path)["youtube:bbb"]["state"] == "dislike"
+
+
+def test_sync_library_once_propagates_tombstone(tmp_path):
+    sync_dir = tmp_path / "onedrive"
+    sync_dir.mkdir()
+    phone = main.EventLog(tmp_path / "phone.db")
+    desktop = main.EventLog(tmp_path / "desktop.db")
+    song = Song(video_id="abc", title="Трек", source="youtube")
+    phone.add_at(song, "like", "2026-01-01T10:00:00")
+    desktop.add_at(song, "unlike", "2026-01-02T10:00:00")
+
+    main.sync_library_once(phone, sync_dir)
+    main.sync_library_once(desktop, sync_dir)
+    main.sync_library_once(phone, sync_dir)
+    assert main.library_state_from_db(phone.path)["youtube:abc"]["state"] == "none"
+
+
+def test_default_sync_dir_uses_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("OneDrive", str(tmp_path))
+    monkeypatch.delenv("OneDriveConsumer", raising=False)
+    monkeypatch.delenv("OneDriveCommercial", raising=False)
+    assert main.default_sync_dir() == tmp_path

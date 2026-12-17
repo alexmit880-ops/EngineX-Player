@@ -583,6 +583,11 @@ class EventLog:
         with self._connect() as db:
             self._insert(db, song, action, played_ms, duration_ms, self.now())
 
+    def add_at(self, song: Song, action: str, created_at: str) -> None:
+        """Событие с явной меткой времени (слияние синхронизации сохраняет порядок)."""
+        with self._connect() as db:
+            self._insert(db, song, action, 0, 0, created_at or self.now())
+
     def counts(self) -> dict[str, int]:
         with self._connect() as db:
             rows = db.execute(
@@ -13312,6 +13317,183 @@ def _liked_from_events_db(db_path) -> tuple[list[Song], list[Song]]:
     )
 
 
+# ---------------- синхронизация библиотеки через OneDrive ----------------
+
+SYNC_FILE_NAME = "enginex_library.json"
+SYNC_VERSION = 1
+SYNC_STATES = ("like", "dislike", "none")
+
+
+def default_sync_dir() -> Optional[Path]:
+    """Папка OneDrive: переменные окружения, затем ~/OneDrive."""
+    import os
+
+    for key in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+        value = os.environ.get(key, "")
+        if value and Path(value).is_dir():
+            return Path(value)
+    fallback = Path.home() / "OneDrive"
+    return fallback if fallback.is_dir() else None
+
+
+def _clean_sync_entry(entry) -> Optional[dict]:
+    """Оставляет только известные поля и валидное состояние."""
+    if not isinstance(entry, dict):
+        return None
+    state = str(entry.get("state") or "")
+    if state not in SYNC_STATES:
+        return None
+    return {
+        "state": state,
+        "ts": str(entry.get("ts") or ""),
+        "title": str(entry.get("title") or ""),
+        "artist": str(entry.get("artist") or ""),
+        "source": str(entry.get("source") or ""),
+        "kind": str(entry.get("kind") or ""),
+        "tags": str(entry.get("tags") or ""),
+    }
+
+
+def read_sync_library(path) -> dict:
+    """Читает файл синхронизации. Нет файла/битый JSON/чужой формат -> пусто."""
+    empty = {"version": SYNC_VERSION, "likes": {}}
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return empty
+    if not isinstance(data, dict) or data.get("version") != SYNC_VERSION:
+        return empty
+    likes = data.get("likes")
+    if not isinstance(likes, dict):
+        return empty
+    cleaned = {}
+    for track_id, entry in likes.items():
+        item = _clean_sync_entry(entry)
+        if item is not None and track_id:
+            cleaned[str(track_id)] = item
+    return {"version": SYNC_VERSION, "likes": cleaned}
+
+
+def write_sync_library(path, payload: dict) -> None:
+    """Атомарная запись: временный файл рядом с целевым + replace."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=1, sort_keys=True),
+        encoding="utf-8",
+    )
+    tmp.replace(path)
+
+
+def library_state_from_db(db_path) -> dict[str, dict]:
+    """Последнее like/dislike-состояние каждого трека из журнала событий."""
+    import sqlite3
+
+    if not Path(db_path).exists():
+        return {}
+    conn = sqlite3.connect(str(db_path))
+    try:
+        rows = conn.execute(
+            "SELECT track_id, source, kind, title, artist, action, tags, created_at "
+            "FROM events WHERE action IN ('like','unlike','dislike','undislike') "
+            "ORDER BY id"
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    finally:
+        conn.close()
+    state: dict[str, dict] = {}
+    for track_id, source, kind, title, artist, action, tags, ts in rows:
+        state[str(track_id)] = {
+            "state": {
+                "like": "like",
+                "dislike": "dislike",
+            }.get(str(action), "none"),
+            "ts": str(ts or ""),
+            "title": str(title or ""),
+            "artist": str(artist or ""),
+            "source": str(source or ""),
+            "kind": str(kind or ""),
+            "tags": str(tags or ""),
+        }
+    return state
+
+
+def merge_library(local: dict, remote: dict) -> dict[str, dict]:
+    """Слияние по времени записи (LWW): побеждает более свежее состояние.
+
+    При равных метках времени побеждает локальное — результат стабилен
+    на каждом устройстве.
+    """
+    merged: dict[str, dict] = {}
+    for entries in (remote, local):
+        for track_id, raw in entries.items():
+            item = _clean_sync_entry(raw)
+            if item is None or not track_id:
+                continue
+            old = merged.get(str(track_id))
+            if old is None or item["ts"] >= old["ts"]:
+                merged[str(track_id)] = item
+    return merged
+
+
+def _song_from_sync_entry(track_id: str, entry: dict) -> Song:
+    source = str(entry.get("source") or "")
+    if ":" in track_id:
+        src, video_id = track_id.split(":", 1)
+        source = source or src
+    else:
+        video_id = track_id
+    return Song(
+        video_id=video_id,
+        title=str(entry.get("title") or ""),
+        artists=str(entry.get("artist") or ""),
+        source=source or "youtube",
+        kind_hint="video" if entry.get("kind") == "video" else "",
+    )
+
+
+def apply_library_state(events: "EventLog", merged: dict[str, dict]) -> int:
+    """Пишет в журнал недостающие like/dislike-события. Возвращает число записей."""
+    current = library_state_from_db(events.path)
+    applied = 0
+    for track_id, entry in merged.items():
+        if current.get(track_id, {}).get("state") == entry["state"]:
+            continue
+        action = {"like": "like", "dislike": "dislike"}.get(entry["state"], "unlike")
+        events.add_at(_song_from_sync_entry(track_id, entry), action, entry["ts"])
+        applied += 1
+    return applied
+
+
+def sync_library_once(events: "EventLog", sync_dir=None) -> dict:
+    """Сливает локальное избранное с общим файлом в папке OneDrive."""
+    folder = Path(sync_dir) if sync_dir else default_sync_dir()
+    if folder is None:
+        return {"ok": False, "reason": "onedrive не найден", "applied": 0, "likes": 0}
+    path = folder / SYNC_FILE_NAME
+    remote = read_sync_library(path)
+    local = library_state_from_db(events.path)
+    merged = merge_library(local, remote["likes"])
+    applied = apply_library_state(events, merged)
+    write_sync_library(
+        path,
+        {
+            "version": SYNC_VERSION,
+            "updated_at": EventLog.now(),
+            "likes": merged,
+        },
+    )
+    return {
+        "ok": True,
+        "path": str(path),
+        "applied": applied,
+        "likes": len(merged),
+        "merged": merged,
+    }
+
+
 class MusicWidget(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -13355,6 +13537,9 @@ class MusicWidget(QMainWindow):
         # журнал прослушиваний (SQLite): сигналы для будущей «Моей волны»
         self._events = EventLog(_app_data_dir() / "events.db")
         self._events.import_seed(self._liked_songs, self._play_history)
+        # общий файл избранного в OneDrive: телефон и компьютер видят одни лайки
+        if str(self.settings.value("sync_onedrive", "on") or "on") != "off":
+            self._sync_library(silent=True)
         self._play_event_id = 0
         self._play_log_song: Optional[Song] = None
         self._user_switched = False
@@ -18008,6 +18193,18 @@ class MusicWidget(QMainWindow):
                 lambda _checked=False, k=key: self._set_youtube_cookies(k)
             )
         menu.addSeparator()
+        sync_menu = menu.addMenu("Синхронизация OneDrive")
+        sync_toggle = sync_menu.addAction("Включена (при старте и вручную)")
+        sync_toggle.setCheckable(True)
+        sync_toggle.setChecked(
+            str(self.settings.value("sync_onedrive", "on") or "on") != "off"
+        )
+        sync_toggle.toggled.connect(self._set_sync_enabled)
+        sync_now = sync_menu.addAction("Синхронизировать сейчас")
+        sync_now.triggered.connect(lambda: self._sync_library())
+        sync_open = sync_menu.addAction("Открыть папку OneDrive")
+        sync_open.triggered.connect(self._open_sync_folder)
+        menu.addSeparator()
         disliked = menu.addAction("Дизлайки…")
         disliked.triggered.connect(self._show_disliked)
         shortcuts = menu.addAction("Горячие клавиши…")
@@ -18044,6 +18241,66 @@ class MusicWidget(QMainWindow):
         self.lbl_status.setText(
             f"YouTube куки: {labels.get(mode, mode)} — со следующего трека"
         )
+
+    def _set_sync_enabled(self, enabled: bool) -> None:
+        self.settings.setValue("sync_onedrive", "on" if enabled else "off")
+        self.lbl_status.setText(
+            "Синхронизация OneDrive: включена"
+            if enabled
+            else "Синхронизация OneDrive: выключена"
+        )
+
+    def _open_sync_folder(self) -> None:
+        from PyQt6.QtCore import QUrl
+        from PyQt6.QtGui import QDesktopServices
+
+        folder = default_sync_dir()
+        if folder is None:
+            self.lbl_status.setText("Синхронизация: папка OneDrive не найдена")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def _sync_library(self, silent: bool = False) -> None:
+        """Слияние избранного с общим файлом в OneDrive (побеждает свежее)."""
+        result = sync_library_once(self._events)
+        if not result.get("ok"):
+            if not silent:
+                self.lbl_status.setText(
+                    f"Синхронизация: {result.get('reason', 'ошибка')}"
+                )
+            return
+        if result.get("merged"):
+            self._apply_sync_to_lists(result["merged"])
+        if not silent:
+            self.lbl_status.setText(
+                f"Синхронизация OneDrive: {result['likes']} треков, "
+                f"применено {result['applied']}"
+            )
+
+    def _apply_sync_to_lists(self, merged: dict) -> None:
+        """Слитое состояние -> списки избранного/дизлайков (и сохранить их)."""
+        liked = {s.video_id: s for s in self._liked_songs}
+        disliked = {s.video_id: s for s in self._disliked_songs}
+        for track_id, entry in merged.items():
+            song = _song_from_sync_entry(track_id, entry)
+            state = entry.get("state")
+            if state == "like":
+                disliked.pop(song.video_id, None)
+                if song.video_id not in liked:
+                    song.liked = True
+                    liked[song.video_id] = song
+            elif state == "dislike":
+                liked.pop(song.video_id, None)
+                if song.video_id not in disliked:
+                    song.disliked = True
+                    disliked[song.video_id] = song
+            else:
+                liked.pop(song.video_id, None)
+                disliked.pop(song.video_id, None)
+        self._liked_songs = list(liked.values())
+        self._disliked_songs = list(disliked.values())
+        self._save_liked_songs()
+        self._save_disliked_songs()
 
     def _set_stream_video(self, enabled: bool) -> None:
         self._stream_video = enabled
