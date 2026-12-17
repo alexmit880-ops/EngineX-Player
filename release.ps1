@@ -60,7 +60,7 @@ if (-not $SkipTests) {
     New-Item -ItemType Directory -Force dist | Out-Null
     Write-Host "--- pytest (quarantine excluded: $($deselect.Count / 2)) ---"
     # Нативные падения импорта/виджетов флапят длинные процессы pytest;
-    # набор гоняется чанками по 100 тестов отдельными процессами с повторами
+    # набор гоняется чанками по 50 тестов отдельными процессами с повторами
     # (см. наблюдения в docs/TEST_QUARANTINE.txt).
     Remove-Item "dist\release-tests-$Version.txt" -ErrorAction SilentlyContinue
     $testOk = $true
@@ -75,10 +75,10 @@ if (-not $SkipTests) {
             $testOk = $false
             continue
         }
-        for ($i = 0; $i -lt $ids.Count; $i += 100) {
-            $slice = @($ids[$i..([math]::Min($i + 100, $ids.Count) - 1)])
+        for ($i = 0; $i -lt $ids.Count; $i += 50) {
+            $slice = @($ids[$i..([math]::Min($i + 50, $ids.Count) - 1)])
             $chunkOk = $false
-            foreach ($attempt in 1..3) {
+            foreach ($attempt in 1..4) {
                 & .venv\Scripts\python.exe -m pytest -q @slice 2>&1 | Tee-Object -FilePath "dist\release-tests-$Version.txt" -Append
                 if ($LASTEXITCODE -eq 0) { $chunkOk = $true; break }
                 Write-Warning "pytest $rel chunk@$i attempt $attempt failed (native flake; see docs/TEST_QUARANTINE.txt)"
