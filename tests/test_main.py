@@ -5925,3 +5925,83 @@ def test_lastfm_auth_url_and_token_fetch():
 
     assert main.lastfm_get_token("KEY", "SECRET", get_json=getter) == "tok123"
     assert "auth.getToken" in seen[0] and "api_sig=" in seen[0]
+
+
+# ---------------- Статистика прослушивания ----------------
+
+
+def test_summarize_listening_windows_and_totals():
+    import datetime
+
+    def row(ts, ms, artist="A", title="T", action="play"):
+        return {
+            "created_at": ts,
+            "played_ms": ms,
+            "artist": artist,
+            "title": title,
+            "track_id": "x",
+            "source": "youtube",
+            "action": action,
+        }
+
+    now = datetime.datetime(2026, 1, 8, 12, 0, 0)
+    rows = [
+        row("2026-01-08T10:00:00", 120000, action="complete"),
+        row("2026-01-02T09:00:00", 60000),
+        row("2026-01-01T11:00:00", 30000),  # раньше границы 7 дней, внутри 30
+        row("2025-12-01T08:00:00", 10000, action="skip"),  # старше 30 дней
+        row("garbage", 999999),  # нечитаемая дата - пропуск
+    ]
+    summary = main.summarize_listening(rows, now=now)
+    assert summary["plays"] == 4
+    assert summary["total_ms"] == 220000
+    assert summary["last7_plays"] == 2
+    assert summary["last7_ms"] == 180000
+    assert summary["last30_plays"] == 3
+    assert summary["last30_ms"] == 210000
+    assert summary["completions"] == {"complete": 1, "skip": 1, "play": 2}
+    assert summary["by_hour_ms"][10] == 120000
+    assert summary["by_hour_ms"][9] == 60000
+    thu = datetime.datetime(2026, 1, 8).weekday()
+    fri = datetime.datetime(2026, 1, 2).weekday()
+    assert summary["by_weekday_ms"][thu] == 150000  # 8 и 1 января - оба четверги
+    assert summary["by_weekday_ms"][fri] == 60000
+    assert main.summarize_listening([])["plays"] == 0
+
+
+def test_summarize_listening_top_artists_order():
+    def row(artist, ms):
+        return {
+            "created_at": "2026-01-08T10:00:00",
+            "played_ms": ms,
+            "artist": artist,
+            "title": "T",
+            "track_id": artist,
+            "source": "youtube",
+            "action": "play",
+        }
+
+    rows = [row("B", 10000)] * 3 + [row("A", 500000)]
+    summary = main.summarize_listening(rows)
+    assert summary["top_artists"][0][0] == "B"  # по числу прослушиваний
+    assert summary["top_artists_by_time"][0][0] == "A"  # по времени
+    assert summary["top_tracks"][0][1] == "B"
+
+
+def test_format_listening_minutes():
+    assert main.format_listening_minutes(0) == "0 с"
+    assert main.format_listening_minutes(45000) == "45 с"
+    assert main.format_listening_minutes(90000) == "1 мин"
+    assert main.format_listening_minutes(75 * 60000) == "1 ч 15 мин"
+
+
+def test_eventlog_listening_rows(tmp_path):
+    log = main.EventLog(tmp_path / "events.db")
+    song = Song(video_id="v1", title="T", artists="A", source="youtube")
+    log.add(song, "play", played_ms=61000)
+    log.add(song, "like")
+    rows = log.listening_rows()
+    assert len(rows) == 1
+    assert rows[0]["played_ms"] == 61000
+    assert rows[0]["action"] == "play"
+    assert rows[0]["artist"] == "a"  # artist_norm в журнале - нижний регистр

@@ -464,6 +464,104 @@ def song_from_wave_candidate(candidate) -> Optional[Song]:
     return song
 
 
+def format_listening_minutes(played_ms: int) -> str:
+    """Миллисекунды прослушивания -> «45 с», «1 мин», «1 ч 15 мин»."""
+    total_seconds = max(0, int(played_ms)) // 1000
+    if total_seconds < 60:
+        return f"{total_seconds} с"
+    total_minutes = total_seconds // 60
+    if total_minutes < 60:
+        return f"{total_minutes} мин"
+    hours, minutes = divmod(total_minutes, 60)
+    return f"{hours} ч {minutes} мин"
+
+
+def summarize_listening(rows, now=None) -> dict:
+    """Агрегаты по прослушиваниям: итоги, окна 7/30 дней, топы, распределение по часу/дню недели.
+
+    rows: dict с created_at (ISO), played_ms, artist, title, track_id, source, action.
+    Строки с нечитаемым created_at пропускаются.
+    """
+    import datetime
+
+    if now is None:
+        now = datetime.datetime.now()
+    plays = 0
+    total_ms = 0
+    window7_ms = 0
+    window7_plays = 0
+    window30_ms = 0
+    window30_plays = 0
+    by_hour_ms = [0] * 24
+    by_weekday_ms = [0] * 7
+    completions = {"complete": 0, "skip": 0, "play": 0}
+    artists: dict[str, list[int]] = {}
+    tracks: dict[tuple[str, str], list[int]] = {}
+    sources: dict[str, int] = {}
+    start7 = now - datetime.timedelta(days=7)
+    start30 = now - datetime.timedelta(days=30)
+    for row in rows or []:
+        try:
+            moment = datetime.datetime.fromisoformat(str(row.get("created_at") or ""))
+        except ValueError:
+            continue
+        played_ms = max(0, int(row.get("played_ms") or 0))
+        plays += 1
+        total_ms += played_ms
+        if moment >= start7:
+            window7_plays += 1
+            window7_ms += played_ms
+        if moment >= start30:
+            window30_plays += 1
+            window30_ms += played_ms
+        by_hour_ms[moment.hour] += played_ms
+        by_weekday_ms[moment.weekday()] += played_ms
+        action = str(row.get("action") or "play")
+        if action in completions:
+            completions[action] += 1
+        artist = str(row.get("artist") or "").strip() or "—"
+        title = str(row.get("title") or "").strip() or str(row.get("track_id") or "—")
+        agg = artists.setdefault(artist, [0, 0])
+        agg[0] += 1
+        agg[1] += played_ms
+        tagg = tracks.setdefault((title, artist), [0, 0])
+        tagg[0] += 1
+        tagg[1] += played_ms
+        source = str(row.get("source") or "")
+        if source:
+            sources[source] = sources.get(source, 0) + 1
+    top_artists = sorted(
+        ((name, counts[0], counts[1]) for name, counts in artists.items()),
+        key=lambda item: (-item[1], -item[2], item[0]),
+    )[:10]
+    top_artists_by_time = sorted(
+        ((name, counts[0], counts[1]) for name, counts in artists.items()),
+        key=lambda item: (-item[2], -item[1], item[0]),
+    )[:10]
+    top_tracks = sorted(
+        (
+            (title, artist, counts[0], counts[1])
+            for (title, artist), counts in tracks.items()
+        ),
+        key=lambda item: (-item[2], -item[3], item[0], item[1]),
+    )[:10]
+    return {
+        "plays": plays,
+        "total_ms": total_ms,
+        "last7_plays": window7_plays,
+        "last7_ms": window7_ms,
+        "last30_plays": window30_plays,
+        "last30_ms": window30_ms,
+        "completions": completions,
+        "top_artists": top_artists,
+        "top_artists_by_time": top_artists_by_time,
+        "top_tracks": top_tracks,
+        "by_hour_ms": by_hour_ms,
+        "by_weekday_ms": by_weekday_ms,
+        "sources": sources,
+    }
+
+
 class EventLog:
     """Журнал прослушиваний в SQLite: сигналы для «Моей волны»."""
 
@@ -595,6 +693,19 @@ class EventLog:
                 "SELECT action, COUNT(*) AS n FROM events GROUP BY action"
             ).fetchall()
         return {str(row["action"]): int(row["n"]) for row in rows}
+
+    def listening_rows(self) -> list[dict]:
+        """Сырые прослушивания (play/complete/skip) для аналитики."""
+        with self._connect() as db:
+            rows = db.execute(
+                """
+                SELECT track_id, source, title, artist, action, played_ms, created_at
+                FROM events
+                WHERE action IN ('play', 'complete', 'skip')
+                ORDER BY created_at
+                """
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def import_seed(self, liked: list[Song], history: list[Song]) -> int:
         """Один раз переносит старые лайки и историю в журнал."""
@@ -13551,6 +13662,85 @@ class IptvDialog(QDialog):
         )
 
 
+class StatsDialog(QDialog):
+    """Статистика прослушиваний из журнала events.db."""
+
+    def __init__(self, summary: dict, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Статистика прослушивания")
+        self.resize(560, 640)
+        from PyQt6.QtWidgets import (
+            QHeaderView,
+            QLabel,
+            QTableWidget,
+            QTableWidgetItem,
+            QVBoxLayout,
+        )
+
+        layout = QVBoxLayout(self)
+        completions = summary.get("completions", {})
+        layout.addWidget(
+            QLabel(
+                f"Всего прослушиваний: {summary.get('plays', 0)}"
+                f" · Время: {format_listening_minutes(summary.get('total_ms', 0))}\n"
+                f"За 7 дней: {summary.get('last7_plays', 0)}"
+                f" · {format_listening_minutes(summary.get('last7_ms', 0))}"
+                f"   За 30 дней: {summary.get('last30_plays', 0)}"
+                f" · {format_listening_minutes(summary.get('last30_ms', 0))}\n"
+                f"Полностью: {completions.get('complete', 0)}"
+                f" · Частично: {completions.get('play', 0)}"
+                f" · Пропущено: {completions.get('skip', 0)}"
+            )
+        )
+
+        def table(title, headers, data_rows):
+            layout.addWidget(QLabel(title))
+            widget = QTableWidget(len(data_rows), len(headers))
+            widget.setHorizontalHeaderLabels(headers)
+            widget.verticalHeader().setVisible(False)
+            for r, row in enumerate(data_rows):
+                for c, value in enumerate(row):
+                    widget.setItem(r, c, QTableWidgetItem(str(value)))
+            widget.horizontalHeader().setSectionResizeMode(
+                QHeaderView.ResizeMode.Stretch
+            )
+            widget.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+            layout.addWidget(widget)
+
+        table(
+            "Топ артистов по времени",
+            ["Артист", "Прослушиваний", "Время"],
+            [
+                (name, plays, format_listening_minutes(ms))
+                for name, plays, ms in summary.get("top_artists_by_time", [])
+            ],
+        )
+        table(
+            "Топ треков",
+            ["Трек", "Артист", "Прослушиваний", "Время"],
+            [
+                (title, artist, plays, format_listening_minutes(ms))
+                for title, artist, plays, ms in summary.get("top_tracks", [])
+            ],
+        )
+
+        weekday_names = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+        weekday_text = " · ".join(
+            f"{name} {format_listening_minutes(ms)}"
+            for name, ms in zip(weekday_names, summary.get("by_weekday_ms", []))
+        )
+        layout.addWidget(QLabel(f"По дням недели: {weekday_text}"))
+        by_hour = summary.get("by_hour_ms", [])
+        if by_hour and max(by_hour) > 0:
+            peak = max(range(24), key=lambda h: by_hour[h])
+            layout.addWidget(
+                QLabel(
+                    f"Чаще всего слушаете в {peak:02d}:00"
+                    f" ({format_listening_minutes(by_hour[peak])})"
+                )
+            )
+
+
 class MpvCalibrationDialog(QDialog):
     """Калибровка 5.1: расстояния до колонок, уровни, центр и DRC."""
 
@@ -18686,6 +18876,8 @@ class MusicWidget(QMainWindow):
         lb_action.triggered.connect(self._prompt_lb_token)
         lf_action = menu.addAction("Скробблинг Last.fm… (подключить)")
         lf_action.triggered.connect(self._connect_lastfm)
+        stats_action = menu.addAction("Статистика прослушивания…")
+        stats_action.triggered.connect(self._show_stats)
         menu.addSeparator()
         disliked = menu.addAction("Дизлайки…")
         disliked.triggered.connect(self._show_disliked)
@@ -18694,6 +18886,10 @@ class MusicWidget(QMainWindow):
         about = menu.addAction("О виджете…")
         about.triggered.connect(self._show_settings)
         menu.exec(self.btn_settings.mapToGlobal(self.btn_settings.rect().bottomLeft()))
+
+    def _show_stats(self) -> None:
+        summary = summarize_listening(self._events.listening_rows())
+        StatsDialog(summary, self).exec()
 
     def _show_disliked(self) -> None:
         self._set_view("library")
