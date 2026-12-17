@@ -12,7 +12,6 @@ build/
 dist/
 # EngineX Player.spec в репозитории (воспроизводимая сборка), прочие spec — нет
 /*.spec
-!/EngineX Player.spec
 
 # Логи и временные файлы
 *.log
