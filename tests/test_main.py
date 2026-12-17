@@ -5398,6 +5398,8 @@ def _audio_engine(monkeypatch):
     eng._pending_audio = "http://audio/x"
     eng._audio_gen = 3
     eng._audio_retries = 0
+    eng._audio_ok = False
+    eng._audio_refreshes = 0
     eng._audio_verify_gen = -1
     sent = []
     eng._send = lambda cmd, request_id=None: sent.append((cmd, request_id))
@@ -5415,6 +5417,8 @@ def test_audio_verify_stale_gen_no_send(monkeypatch):
 
 
 def test_audio_verify_reply_retries_then_fails(monkeypatch):
+    from types import SimpleNamespace
+
     eng, sent, failed = _audio_engine(monkeypatch)
     eng._audio_verify_gen = 3
     no_audio = {"request_id": 81, "data": [{"type": "video", "id": 1}]}
@@ -5427,14 +5431,72 @@ def test_audio_verify_reply_retries_then_fails(monkeypatch):
     assert eng._audio_retries == 3
     eng._handle(no_audio)
     assert eng._audio_retries == 4
+    exhausted = []
+    eng.audio_exhausted = SimpleNamespace(emit=exhausted.append)
     eng._handle(no_audio)
+    assert exhausted == [3]
+    assert failed == []
+    # refresh-шанс исчерпан без свежего URL: ещё цикл ретраев -> failed
+    for _ in range(5):
+        eng._handle(no_audio)
     assert failed == ["mpv: аудио не загрузилось"]
+
+
+def test_audio_verify_reply_selects_unselected_track(monkeypatch):
+    eng, sent, failed = _audio_engine(monkeypatch)
+    eng._audio_verify_gen = 3
+    eng._handle(
+        {
+            "request_id": 81,
+            "data": [
+                {"type": "video", "id": 1},
+                {"type": "audio", "id": 2, "selected": False},
+            ],
+        }
+    )
+    assert (["set_property", "aid", 2], None) in sent
+    assert eng._audio_ok is True
+    assert failed == []
+
+
+def test_refresh_audio_resets_and_readds(monkeypatch):
+    eng, sent, failed = _audio_engine(monkeypatch)
+    eng._audio_retries = 4
+    eng.refresh_audio("http://audio/fresh")
+    assert eng._pending_audio == "http://audio/fresh"
+    assert eng._audio_retries == 0
+    assert eng._audio_ok is False
+    assert (["audio-add", "http://audio/fresh", "select"], None) in sent
+    eng._audio_verify_gen = eng._audio_gen
+    eng._handle(
+        {"request_id": 81, "data": [{"type": "audio", "id": 1, "selected": True}]}
+    )
+    assert eng._audio_ok is True
+    assert failed == []
+
+
+def test_ensure_audio_skips_when_ok(monkeypatch):
+    eng, sent, _failed = _audio_engine(monkeypatch)
+    eng._audio_ok = True
+    eng.ensure_audio()
+    assert sent == []
+    eng._audio_ok = False
+    eng.ensure_audio()
+    assert (["get_property", "track-list"], 81) in sent
 
 
 def test_audio_verify_reply_ok_when_track_present(monkeypatch):
     eng, sent, failed = _audio_engine(monkeypatch)
     eng._audio_verify_gen = 3
-    eng._handle({"request_id": 81, "data": [{"type": "video"}, {"type": "audio"}]})
+    eng._handle(
+        {
+            "request_id": 81,
+            "data": [
+                {"type": "video", "id": 1},
+                {"type": "audio", "id": 2, "selected": True},
+            ],
+        }
+    )
     assert failed == []
     assert sent == []
 

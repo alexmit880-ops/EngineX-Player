@@ -9313,6 +9313,7 @@ class MpvAudioPlayer(QObject):
 
     metadata_changed = pyqtSignal(str)
     track_started = pyqtSignal(int)  # индекс файла в плейлисте mpv
+    audio_exhausted = pyqtSignal(int)  # gen движка: нужен свежий аудиопоток
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -9343,10 +9344,19 @@ class MpvAudioPlayer(QObject):
             self._engine.audio_params_changed.connect(self._on_channels)
             self._engine.failed.connect(self._on_failed)
             self._engine.metadata_changed.connect(self.metadata_changed.emit)
+            self._engine.audio_exhausted.connect(self.audio_exhausted.emit)
             self._engine.playlist_pos_changed.connect(self._on_playlist_pos)
         if not self._engine.start():
             return None
         return self._engine
+
+    def ensure_audio(self) -> None:
+        if self._engine is not None:
+            self._engine.ensure_audio()
+
+    def refresh_audio(self, url: str) -> None:
+        if self._engine is not None:
+            self._engine.refresh_audio(url)
 
     def _on_position(self, _ms: int) -> None:
         pass
@@ -10364,6 +10374,7 @@ class MpvEngine(QObject):
     surround_unavailable = pyqtSignal(int)  # устройство не дало 6 каналов
     playlist_pos_changed = pyqtSignal(int)  # какой файл плейлиста играет
     buffering_changed = pyqtSignal(bool)  # mpv ждёт данных (paused-for-cache)
+    audio_exhausted = pyqtSignal(int)  # gen: аудиопоток мёртв, нужен свежий URL
 
     _PIPE_COUNTER = 0
 
@@ -10607,16 +10618,41 @@ class MpvEngine(QObject):
     def _on_audio_verify_reply(self, tracks: list) -> None:
         if getattr(self, "_audio_verify_gen", -1) != getattr(self, "_audio_gen", 0):
             return  # ответ прошлой загрузки
-        if any(isinstance(t, dict) and t.get("type") == "audio" for t in tracks):
+        audios = [t for t in tracks if isinstance(t, dict) and t.get("type") == "audio"]
+        if any(t.get("selected") for t in audios):
+            self._audio_ok = True
             log_video("audio-add verified: audio track present")
             return
+        if audios and audios[0].get("id") is not None:
+            # дорожка есть, но не выбрана: mpv мог не сделать её выбранной
+            log_video("audio track present but not selected: set aid")
+            self._send(["set_property", "aid", audios[0].get("id")])
+            self._audio_ok = True
+            return
+        if not self._pending_audio:
+            return
         retries = int(getattr(self, "_audio_retries", 0))
-        if retries < 4 and self._pending_audio:
+        if retries < 4:
             self._audio_retries = retries + 1
             log_video(f"audio-add retry {self._audio_retries}/4 (no audio track)")
             self._send(["audio-add", self._pending_audio, "select"])
             gen = getattr(self, "_audio_gen", 0)
             QTimer.singleShot(3000, lambda: self._verify_audio(gen))
+            return
+        # URL мог протухнуть (подпись/429): один шанс на свежий аудиопоток
+        refreshes = int(getattr(self, "_audio_refreshes", 0))
+        gen = getattr(self, "_audio_gen", 0)
+        if refreshes < 1:
+            self._audio_refreshes = refreshes + 1
+            self._audio_retries = 0
+            log_video("audio-add exhausted: requesting fresh audio URL")
+            try:
+                sig = getattr(self, "audio_exhausted", None)
+                if sig is not None:
+                    sig.emit(gen)
+            except Exception:
+                pass
+            QTimer.singleShot(6000, lambda: self._verify_audio(gen))
             return
         log_video("audio-add failed: no audio track after retries")
         self.failed.emit("mpv: аудио не загрузилось")
@@ -10650,6 +10686,8 @@ class MpvEngine(QObject):
             idle_timer.stop()
         self._audio_gen = getattr(self, "_audio_gen", 0) + 1
         self._audio_retries = 0
+        self._audio_ok = False
+        self._audio_refreshes = 0
         self._audio_via_option = bool(audio_source and not append)
         header_list = [str(header) for header in (headers or [])]
         has_ua = any(h.lower().startswith("user-agent:") for h in header_list)
@@ -10722,6 +10760,30 @@ class MpvEngine(QObject):
             self._send(["set_property", "audio-file", audio_source or ""])
         command = ["loadfile", source, "append" if append else "replace"]
         self._send(command)
+
+    def ensure_audio(self) -> None:
+        """Watchdog: пока подтверждённой аудио-дорожки нет — перепроверяем.
+
+        Вызывается из центрального тика раз в 5 с; ответ track-list идёт
+        через _on_audio_verify_reply (ретраи/refresh/failed там же)."""
+        if not getattr(self, "_pending_audio", "") or getattr(self, "_audio_ok", False):
+            return
+        gen = getattr(self, "_audio_gen", 0)
+        self._audio_verify_gen = gen
+        self._send(["get_property", "track-list"], request_id=81)
+
+    def refresh_audio(self, url: str) -> None:
+        """Свежий аудиопоток без перезапуска файла: audio-add + проверка."""
+        if not url:
+            return
+        log_video("audio-add refresh with fresh URL")
+        self._pending_audio = url
+        self._audio_retries = 0
+        self._audio_ok = False
+        self._audio_gen = getattr(self, "_audio_gen", 0) + 1
+        self._send(["audio-add", url, "select"])
+        gen = self._audio_gen
+        QTimer.singleShot(3000, lambda: self._verify_audio(gen))
 
     def play(self) -> None:
         self._send(["set_property", "pause", False])
@@ -11904,6 +11966,7 @@ class LyricsScreen(QWidget):
         self._mpv.loaded.connect(self._on_mpv_loaded)
         self._mpv.finished.connect(self._on_mpv_finished)
         self._mpv.failed.connect(self._on_mpv_failed)
+        self._mpv.audio_exhausted.connect(self._on_mpv_audio_exhausted)
         self._mpv.audio_params_changed.connect(self._on_audio_params)
         self._mpv.surround_unavailable.connect(self._on_surround_unavailable)
         self._mpv.buffering_changed.connect(self._on_buffering)
@@ -12206,6 +12269,12 @@ class LyricsScreen(QWidget):
             self.stream_retry.emit(0)
             return
         self.video_finished.emit()
+
+    def _on_mpv_audio_exhausted(self, _gen: int) -> None:
+        """Аудиопоток мёртв: виджет резолвит свежую ссылку только на аудио."""
+        handler = getattr(self.window(), "_refresh_video_audio", None)
+        if handler is not None:
+            handler()
 
     def _on_mpv_failed(self, message: str) -> None:
         log_video(f"mpv failed: {message}")
@@ -14636,6 +14705,8 @@ class MusicWidget(QMainWindow):
             self.player.metadata_changed.connect(self._on_stream_metadata)
         if hasattr(self.player, "track_started"):
             self.player.track_started.connect(self._on_mpv_track_started)
+        if hasattr(self.player, "audio_exhausted"):
+            self.player.audio_exhausted.connect(self._refresh_player_audio)
         self._lyrics_screen.slider_vol.setValue(self._volume)
         self._theme_mode = str(
             self.settings.value("theme_mode", "auto") or "auto"
@@ -17869,6 +17940,7 @@ class MusicWidget(QMainWindow):
         self._drain_ryd()
         self._maybe_skip_sb()
         self._guard_foreign_audio()
+        self._ensure_selected_audio()
         if self._video_active:
             self._was_playing = False
             return
@@ -19670,6 +19742,65 @@ class MusicWidget(QMainWindow):
             compact = format_compact_count(int(data.get("dislikes") or 0))
             self._ryd_cache[video_id] = compact
             self._apply_ryd_text(video_id, compact)
+
+    def _ensure_selected_audio(self) -> None:
+        """Раз в 5 с: у активного движка должна быть выбрана аудио-дорожка."""
+        now = time.monotonic()
+        if now - getattr(self, "_ensure_audio_last", 0.0) < 5.0:
+            return
+        self._ensure_audio_last = now
+        try:
+            if (
+                self._video_active
+                and self._lyrics_screen is not None
+                and self._lyrics_screen._mpv is not None
+            ):
+                self._lyrics_screen._mpv.ensure_audio()
+            elif hasattr(self.player, "ensure_audio"):
+                self.player.ensure_audio()
+        except Exception:
+            pass
+
+    def _resolve_fresh_audio(self, song, apply_url) -> None:
+        """Свежие ссылки потока; применяем только аудио (видео не трогаем)."""
+        cache = self.__dict__.get("_stream_url_cache")
+        if cache:
+            for key in [k for k in cache if k[0] == song.video_id]:
+                cache.pop(key, None)
+        max_height, _auto = self._video_quality_params()
+        worker = StreamResolveWorker(song.video_id, max_height)
+        self._track_worker(worker)
+
+        def _done(result, _song_id=song.video_id, _apply=apply_url):
+            _vid, _video_url, audio_url, _headers, error, _caps = result
+            if error or not audio_url:
+                return
+            if not self.current_song or self.current_song.video_id != _song_id:
+                return
+            _apply(audio_url)
+
+        worker.finished.connect(_done)
+        worker.start()
+
+    def _refresh_video_audio(self) -> None:
+        """Видео-движок исчерпал аудио-ретраи: свежий аудиопоток без перезапуска."""
+        song = self.current_song
+        ls = self._lyrics_screen
+        if (
+            not song
+            or ls is None
+            or ls._mpv is None
+            or not is_youtube_video_id(song.video_id or "")
+        ):
+            return
+        self._resolve_fresh_audio(song, ls._mpv.refresh_audio)
+
+    def _refresh_player_audio(self, _gen: int = 0) -> None:
+        """Аудио-движок исчерпал аудио-ретраи: свежий аудиопоток без рестарта трека."""
+        song = self.current_song
+        if not song or not is_youtube_video_id(song.video_id or ""):
+            return
+        self._resolve_fresh_audio(song, self.player.refresh_audio)
 
     def _guard_foreign_audio(self) -> None:
         """Защита от «фоновой песни»: пока мы играем, глушим чужие mpv-движки
