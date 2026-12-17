@@ -59,19 +59,32 @@ if (-not $SkipTests) {
     }
     New-Item -ItemType Directory -Force dist | Out-Null
     Write-Host "--- pytest (quarantine excluded: $($deselect.Count / 2)) ---"
-    # Нативные падения при импорте/в виджетах флапят весь процесс pytest;
-    # каждый тест-файл гоняется отдельным процессом, до 4 попыток на файл
+    # Нативные падения импорта/виджетов флапят длинные процессы pytest;
+    # набор гоняется чанками по 100 тестов отдельными процессами с повторами
     # (см. наблюдения в docs/TEST_QUARANTINE.txt).
     Remove-Item "dist\release-tests-$Version.txt" -ErrorAction SilentlyContinue
     $testOk = $true
     foreach ($tf in (Get-ChildItem tests\test_*.py | Select-Object -ExpandProperty FullName)) {
-        $fileOk = $false
-        foreach ($attempt in 1..4) {
-            & .venv\Scripts\python.exe -m pytest -q @deselect $tf 2>&1 | Tee-Object -FilePath "dist\release-tests-$Version.txt" -Append
-            if ($LASTEXITCODE -eq 0) { $fileOk = $true; break }
-            Write-Warning "pytest $tf attempt $attempt failed (native flake; see docs/TEST_QUARANTINE.txt)"
+        $rel = $tf.Replace((Get-Location).Path + "\", "")
+        $ids = @()
+        for ($try = 1; $try -le 3 -and $ids.Count -eq 0; $try++) {
+            $ids = @(& .venv\Scripts\python.exe -m pytest --collect-only -q @deselect $rel 2>$null | Where-Object { $_ -match '^tests/' })
         }
-        if (-not $fileOk) { $testOk = $false }
+        if ($ids.Count -eq 0) {
+            Write-Warning "pytest collect failed: $rel"
+            $testOk = $false
+            continue
+        }
+        for ($i = 0; $i -lt $ids.Count; $i += 100) {
+            $slice = @($ids[$i..([math]::Min($i + 100, $ids.Count) - 1)])
+            $chunkOk = $false
+            foreach ($attempt in 1..3) {
+                & .venv\Scripts\python.exe -m pytest -q @slice 2>&1 | Tee-Object -FilePath "dist\release-tests-$Version.txt" -Append
+                if ($LASTEXITCODE -eq 0) { $chunkOk = $true; break }
+                Write-Warning "pytest $rel chunk@$i attempt $attempt failed (native flake; see docs/TEST_QUARANTINE.txt)"
+            }
+            if (-not $chunkOk) { $testOk = $false }
+        }
     }
     if (-not $testOk) { throw "Tests failed - see dist\release-tests-$Version.txt" }
 } else {
