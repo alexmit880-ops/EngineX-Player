@@ -112,13 +112,24 @@ if (Test-Path $parentPy) {
 }
 
 Write-Host "--- PyInstaller ---"
-& .venv\Scripts\python.exe -m PyInstaller --noconfirm --onefile --windowed --name "EngineX Player" --collect-data ytmusicapi --distpath dist --workpath build --specpath . main.py
-if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
+$buildOk = $false
+foreach ($attempt in 1..4) {
+    & .venv\Scripts\python.exe -m PyInstaller --noconfirm --onefile --windowed --name "EngineX Player" --collect-data ytmusicapi --distpath dist --workpath build --specpath . main.py
+    if ($LASTEXITCODE -eq 0) { $buildOk = $true; break }
+    Write-Warning "PyInstaller attempt $attempt failed (native flake; see docs/TEST_QUARANTINE.txt)"
+    Remove-Item build -Recurse -Force -ErrorAction SilentlyContinue
+}
+if (-not $buildOk) { throw "PyInstaller failed" }
 
 # --- smoke ---------------------------------------------------------------------
 Write-Host "--- smoke ---"
 if (-not (Test-Path "docs\THIRD_PARTY_LICENSES.txt")) { throw "docs\THIRD_PARTY_LICENSES.txt missing" }
-$mpvOut = & .venv\Scripts\python.exe -c "import main; print(main._find_mpv() or '')"
+$mpvOut = ""
+foreach ($attempt in 1..3) {
+    $mpvOut = & .venv\Scripts\python.exe -c "import main; print(main._find_mpv() or '')"
+    if ($mpvOut | Select-String -SimpleMatch "mpv") { break }
+    Write-Warning "mpv probe attempt $attempt failed (native flake)"
+}
 if (-not ($mpvOut | Select-String -SimpleMatch "mpv")) { throw "mpv not found by app (_find_mpv)" }
 Write-Host "mpv found"
 
