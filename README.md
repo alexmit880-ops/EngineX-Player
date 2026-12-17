@@ -1,13 +1,27 @@
+<div align="center">
+
+<img src="docs/banner.png" alt="EngineX Player" width="100%">
+
 # EngineX Player
 
-Медиаплеер для Windows на PyQt6 + mpv: музыка, видео, радио, IPTV и 5.1-звук
-в одном тёмном окне.
+**Медиаплеер для Windows: музыка, видео, радио, IPTV и 5.1-звук в одном тёмном окне.**
+
+[![Release](https://img.shields.io/github/v/release/alexmit880-ops/EngineX-Player?label=release&color=f43f5e)](https://github.com/alexmit880-ops/EngineX-Player/releases)
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-f43f5e)](LICENSE)
+[![Platform: Windows 10+](https://img.shields.io/badge/platform-Windows%2010%2B-0078d4)](#требования)
+[![Python: 3.11](https://img.shields.io/badge/python-3.11-3776ab)](https://www.python.org/)
+
+[Скачать](#скачать) · [Возможности](#возможности) · [Тесты](#тесты) · [Сборка](#сборка) · [Ограничения](#ограничения)
+
+</div>
+
+---
 
 ## Возможности
 
 **Видео**
 - mpv (gpu-next, d3d11va, HDR→SDR tone mapping) с запасным путём на QtMultimedia;
-- YouTube, локальные файлы, ссылки любых сервисов, которые умеет `yt-dlp`;
+- YouTube, локальные файлы и ссылки любых сервисов, которые умеет `yt-dlp`;
 - мгновенный старт потоком (без ожидания полной загрузки), качество до максимального;
 - арт-обложки YouTube Music автоматически заменяются настоящим клипом;
 - полный экран без рамок, плавающее управление с автоскрытием и курсором.
@@ -41,9 +55,35 @@
 - сохранение геометрии окна и пропорций списков;
 - компактный режим, системный трей, один экземпляр приложения.
 
+## Скачать
+
+Готовые сборки публикуются в [Releases](https://github.com/alexmit880-ops/EngineX-Player/releases):
+
+1. откройте последний релиз и скачайте установщик (`EngineX-Player-Setup.exe`);
+2. сверьте SHA-256 с значением из описания релиза:
+   ```powershell
+   certutil -hashfile EngineX-Player-Setup.exe SHA256
+   ```
+3. запустите установщик.
+
+> Исполняемый файл не подписан цифровой подписью, поэтому Windows SmartScreen
+> при первом запуске покажет предупреждение: «Подробнее» → «Выполнить в любом случае».
+> Хэш из описания релиза позволяет отличить настоящий файл от подменённого.
+
+### Из исходников
+
+```powershell
+git clone https://github.com/alexmit880-ops/EngineX-Player.git
+cd EngineX-Player
+uv venv --python 3.11
+uv pip install -r requirements.txt
+.venv\Scripts\python main.py
+```
+
 ## Требования
 
-Windows 10+, для сборки — Python 3.11 (рекомендуется `uv`).
+- Windows 10+.
+- Для запуска из исходников: Python 3.11 (рекомендуется [`uv`](https://docs.astral.sh/uv/)).
 
 Внешние программы (ищутся в `PATH` и типичных местах установки):
 - **ffmpeg** (например, `C:\ffmpeg\bin`);
@@ -56,15 +96,6 @@ winget install Gyan.FFmpeg
 # mpv: официальный установщик со страницы https://mpv.io/installation/
 ```
 
-## Установка и запуск
-
-```powershell
-cd C:\Users\btc\youtube_music_widget
-uv venv --python 3.11
-uv pip install -r requirements.txt
-.venv\Scripts\python main.py
-```
-
 ## Тесты
 
 ```powershell
@@ -72,8 +103,8 @@ uv pip install -r requirements.txt
 ```
 
 Набор покрывает модель трека, журнал событий, кэши, 5.1-цепочки, gapless и
-«Мою волну» (`wave_engine.py` + `tests/test_wave.py`). Виджетные тесты без дисплея
-пропускаются.
+«Мою волну» (`wave_engine.py` + `tests/test_wave.py`). Виджетные тесты без
+дисплея пропускаются.
 
 ## Сборка
 
@@ -97,15 +128,19 @@ Inno Setup из `installer.iss`:
 ## Структура
 
 ```
-youtube_music_widget/
-├── main.py          # приложение: UI, движки, сервисы (PyQt6)
-├── wave_engine.py   # «Моя волна»: профиль вкуса и ранжирование (без Qt)
+EngineX-Player/
+├── main.py            # приложение: UI, движки, сервисы (PyQt6)
+├── wave_engine.py     # «Моя волна»: профиль вкуса и ранжирование (без Qt)
 ├── tests/
-│   ├── conftest.py     # offscreen-платформа Qt для тестов без дисплея
-│   ├── test_main.py    # приложение и сервисы
-│   └── test_wave.py    # волна
+│   ├── conftest.py        # offscreen-платформа Qt для тестов без дисплея
+│   ├── test_main.py       # приложение и сервисы
+│   └── test_wave.py       # волна
+├── docs/
+│   ├── banner.png         # баннер README
+│   ├── make_banner.py     # генератор баннера
+│   └── THIRD_PARTY_LICENSES.txt
 ├── requirements.txt
-├── installer.iss    # установщик Inno Setup
+├── installer.iss      # установщик Inno Setup
 └── README.md
 ```
 
@@ -126,25 +161,27 @@ youtube_music_widget/
 
 ## Ограничения
 
-- Исполняемый файл не подписан цифровой подписью (сертификата нет), поэтому
-  Windows SmartScreen ожидаемо покажет предупреждение при первом запуске
-  установщика: нажмите «Подробнее» → «Выполнить в любом случае». Целостность
-  проверяйте по SHA-256 в описании GitHub-релиза текущей версии
-  (`certutil -hashfile EngineX-Player-Setup.exe SHA256` должен совпасть со
-  значением из описания релиза) — так вы отличаете настоящий файл от
-  подменённого при скачивании не с GitHub.
 - Подборки Rutube (категории) и SoundCloud (официальные сеты) читаются из
   неофициальных интерфейсов; при их сбое приложение отдаёт last-good кэш.
 - YouTube может блокировать запросы по IP (bot-wall): приложение само
-  пробует cookies из браузера и запасной Invidious-инстанс.
+  пробует cookies из браузера (Chrome/Firefox/Edge, выбор в меню) и запасной
+  Invidious-инстанс.
+- DRM-сервисы (Spotify, Netflix и подобные) не поддерживаются.
 
 ## Лицензии и приватность
 
 Приложение распространяется под **GNU GPL-3.0** (см. файл `LICENSE`):
 это требование сборки на PyQt6 (GPL-3.0), исходный код — в этом репозитории.
 Сторонние компоненты и внешние инструменты (mpv, ffmpeg, yt-dlp и др.) —
-в `docs/THIRD_PARTY_LICENSES.txt` (также вкладывается в установщик).
+в [`docs/THIRD_PARTY_LICENSES.txt`](docs/THIRD_PARTY_LICENSES.txt) (также
+вкладывается в установщик).
 
 Приложение не требует входа в аккаунты и работает с открытыми данными сервисов.
 Пользуйтесь им для личного прослушивания, соблюдая условия сервисов и авторские
-права. DRM-сервисы (Spotify, Netflix и подобные) не поддерживаются.
+права.
+
+<div align="center">
+
+Сделано для личного использования · [SubQ / EngineX](https://github.com/alexmit880-ops)
+
+</div>
