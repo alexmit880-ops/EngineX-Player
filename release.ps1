@@ -97,6 +97,10 @@ if (-not ($mpvOut | Select-String -SimpleMatch "mpv")) { throw "mpv not found by
 Write-Host "mpv found"
 
 $exePath = (Resolve-Path "dist\EngineX Player.exe").Path
+$existing = Get-CimInstance Win32_Process -Filter "Name='EngineX Player.exe'" -ErrorAction SilentlyContinue
+if ($existing) {
+    throw "Another EngineX Player instance is running (pids: $($existing.ProcessId -join ', ')). Close it before smoke (single-instance mutex blocks the second copy)."
+}
 Start-Process $exePath | Out-Null
 Start-Sleep -Seconds 12
 $wins = Get-CimInstance Win32_Process -Filter "Name='EngineX Player.exe'" |
