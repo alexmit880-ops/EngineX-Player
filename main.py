@@ -3045,6 +3045,164 @@ def format_sleep_remaining(seconds: float) -> str:
     return f"{minutes}:{secs:02d}"
 
 
+# ---------------- Скробблинг: ListenBrainz + Last.fm ----------------
+
+LB_API_URL = "https://api.listenbrainz.org/1/submit-listens"
+LASTFM_API_URL = "https://ws.audioscrobbler.com/2.0/"
+
+
+def scrobble_eligible(played_s: float, duration_s: float) -> bool:
+    """Правило скробблинга: сыграно >30 с и (≥50% длительности или ≥240 с)."""
+    if played_s <= 30 or duration_s <= 0:
+        return False
+    return played_s >= duration_s * 0.5 or played_s >= 240
+
+
+def build_lb_listen(
+    event: str,
+    artist: str,
+    title: str,
+    duration_s: int = 0,
+    album: str = "",
+    listened_at: Optional[int] = None,
+) -> dict:
+    """Тело запроса submit-listens (playing_now или single)."""
+    metadata = {"track_name": title, "artist_name": artist}
+    if album:
+        metadata["release_name"] = album
+    if duration_s and int(duration_s) > 0:
+        metadata["additional_info"] = {"duration": int(duration_s)}
+    listen = {"track_metadata": metadata}
+    if event != "playing_now" and listened_at:
+        listen["listened_at"] = int(listened_at)
+    return {"listen_type": event, "payload": [listen]}
+
+
+def submit_lb_listen(token: str, payload: dict, post_json=None) -> bool:
+    """POST submit-listens; ошибки глушим (скробблинг необязателен)."""
+    if not token:
+        return False
+    if post_json is None:
+
+        def post_json(url, body, headers):
+            return requests.post(url, json=body, headers=headers, timeout=(5, 20))
+
+    try:
+        response = post_json(
+            LB_API_URL,
+            payload,
+            {"Authorization": f"Token {token}", "Content-Type": "application/json"},
+        )
+        return bool(getattr(response, "ok", True))
+    except Exception:
+        return False
+
+
+def lastfm_sign(params: dict, secret: str) -> str:
+    """Подпись Last.fm: md5 от сортированных k+v (без api_sig/format/callback) + secret."""
+    import hashlib
+
+    raw = "".join(
+        f"{key}{params[key]}"
+        for key in sorted(params)
+        if key not in ("api_sig", "format", "callback")
+    ) + str(secret)
+    return hashlib.md5(raw.encode("utf-8")).hexdigest()
+
+
+def build_lastfm_params(
+    method: str,
+    api_key: str,
+    session_key: str,
+    artist: str,
+    title: str,
+    secret: str,
+    duration_s: int = 0,
+    timestamp: Optional[int] = None,
+) -> dict:
+    """Подписанные параметры track.scrobble / track.updateNowPlaying."""
+    params = {"method": method, "api_key": api_key}
+    if session_key:
+        params["sk"] = session_key
+    params.update({"artist": artist, "track": title})
+    if timestamp is not None:
+        params["timestamp"] = str(int(timestamp))
+    if duration_s and int(duration_s) > 0:
+        params["duration"] = str(int(duration_s))
+    params["api_sig"] = lastfm_sign(params, secret)
+    params["format"] = "json"
+    return params
+
+
+def submit_lastfm_call(params: dict, post_form=None) -> bool:
+    """POST в Last.fm API; ошибки глушим."""
+    if post_form is None:
+
+        def post_form(url, data):
+            return requests.post(url, data=data, timeout=(5, 20))
+
+    try:
+        response = post_form(LASTFM_API_URL, params)
+        return bool(getattr(response, "ok", True))
+    except Exception:
+        return False
+
+
+def parse_lastfm_token(payload) -> str:
+    if isinstance(payload, dict):
+        return str(payload.get("token") or "")
+    import re
+
+    match = re.search(r"<token>([^<]+)</token>", str(payload or ""))
+    return match.group(1) if match else ""
+
+
+def parse_lastfm_session(payload) -> str:
+    if isinstance(payload, dict):
+        session = payload.get("session") or {}
+        return str(session.get("key") or "") if isinstance(session, dict) else ""
+    import re
+
+    match = re.search(r"<key>([^<]+)</key>", str(payload or ""))
+    return match.group(1) if match else ""
+
+
+def lastfm_auth_url(api_key: str, token: str) -> str:
+    from urllib.parse import quote
+
+    return (
+        f"https://www.last.fm/api/auth/?api_key={quote(api_key)}&token={quote(token)}"
+    )
+
+
+def lastfm_get_token(api_key: str, secret: str, get_json=http_get_json) -> str:
+    """auth.getToken (подписанный запрос); пусто при ошибке."""
+    from urllib.parse import urlencode
+
+    params = {"method": "auth.getToken", "api_key": api_key}
+    params["api_sig"] = lastfm_sign(params, secret)
+    url = LASTFM_API_URL + "?" + urlencode(params) + "&format=json"
+    try:
+        return parse_lastfm_token(get_json(url))
+    except Exception:
+        return ""
+
+
+def lastfm_get_session(
+    api_key: str, secret: str, token: str, get_json=http_get_json
+) -> str:
+    """auth.getSession после подтверждения пользователем; пусто при ошибке."""
+    from urllib.parse import urlencode
+
+    params = {"method": "auth.getSession", "api_key": api_key, "token": token}
+    params["api_sig"] = lastfm_sign(params, secret)
+    url = LASTFM_API_URL + "?" + urlencode(params) + "&format=json"
+    try:
+        return parse_lastfm_session(get_json(url))
+    except Exception:
+        return ""
+
+
 def strip_html(text: str) -> str:
     """Убирает HTML-теги из описаний API."""
     import re
@@ -16340,17 +16498,22 @@ class MusicWidget(QMainWindow):
             song, duration_to_ms(song.duration), via=via
         )
         self._play_log_song = song
+        self._scrobble_now_playing(song)
 
     def _finish_play_log(self, complete: bool = False) -> None:
         """Закрывает запись журнала: сколько сыграно и чем закончилось."""
         if not self._play_event_id:
             return
+        played_ms = 0
+        duration_ms_total = 0
         if complete:
             duration = (
                 duration_to_ms(self._play_log_song.duration)
                 if self._play_log_song
                 else 0
             )
+            duration_ms_total = duration
+            played_ms = duration
             self._events.finish(self._play_event_id, duration, "complete")
             self._wave_feedback("complete")
         else:
@@ -16366,12 +16529,19 @@ class MusicWidget(QMainWindow):
                     played = max(0, self.player.position_ms())
             except Exception:
                 played = 0
+            played_ms = played
+            if self._play_log_song:
+                duration_ms_total = duration_to_ms(self._play_log_song.duration)
             self._events.finish(self._play_event_id, played)
             # пропуск засчитываем только по явной кнопке «Следующий/Назад»
             if self._user_switched and played < 30000:
                 self._wave_feedback("skip")
             elif played >= 30000:
                 self._wave_feedback("complete")
+        if self._play_log_song is not None:
+            self._maybe_scrobble_listen(
+                self._play_log_song, played_ms / 1000.0, duration_ms_total / 1000.0
+            )
         self._user_switched = False
         self._play_event_id = 0
         self._play_log_song = None
@@ -18512,6 +18682,10 @@ class MusicWidget(QMainWindow):
             sleep_action.triggered.connect(
                 lambda _checked=False, m=mins: self._set_sleep_timer(m)
             )
+        lb_action = menu.addAction("Скробблинг ListenBrainz… (токен)")
+        lb_action.triggered.connect(self._prompt_lb_token)
+        lf_action = menu.addAction("Скробблинг Last.fm… (подключить)")
+        lf_action.triggered.connect(self._connect_lastfm)
         menu.addSeparator()
         disliked = menu.addAction("Дизлайки…")
         disliked.triggered.connect(self._show_disliked)
@@ -18659,6 +18833,166 @@ class MusicWidget(QMainWindow):
         if self._sleep_ramped:
             self._sleep_restore_volume()
         self.lbl_status.setText("Таймер сна: воспроизведение остановлено")
+
+    # ---------------- скробблинг (ListenBrainz / Last.fm) ----------------
+
+    def _setting_or_env(self, key: str, env_name: str) -> str:
+        value = str(self.settings.value(key, "") or "").strip()
+        return value or str(os.environ.get(env_name, "") or "").strip()
+
+    def _lb_token(self) -> str:
+        return self._setting_or_env("lb_token", "LISTENBRAINZ_TOKEN")
+
+    def _lastfm_settings(self) -> tuple[str, str, str]:
+        return (
+            self._setting_or_env("lastfm_api_key", "LASTFM_API_KEY"),
+            self._setting_or_env("lastfm_secret", "LASTFM_SECRET"),
+            self._setting_or_env("lastfm_session", "LASTFM_SESSION_KEY"),
+        )
+
+    def _lastfm_configured(self) -> bool:
+        api_key, secret, session = self._lastfm_settings()
+        return bool(api_key and secret and session)
+
+    def _scrobblable(self, song) -> bool:
+        return bool(
+            song is not None and song.artists and song.title and song.source != "radio"
+        )
+
+    def _scrobble_now_playing(self, song: Song) -> None:
+        if not self._scrobblable(song):
+            return
+        if not (self._lb_token() or self._lastfm_configured()):
+            return
+        duration_s = duration_to_ms(song.duration) // 1000
+        threading.Thread(
+            target=self._scrobble_worker,
+            args=(
+                "playing_now",
+                song.artists,
+                song.title,
+                getattr(song, "album", "") or "",
+                duration_s,
+                None,
+            ),
+            daemon=True,
+        ).start()
+
+    def _maybe_scrobble_listen(
+        self, song: Song, played_s: float, duration_s: float
+    ) -> None:
+        if not self._scrobblable(song):
+            return
+        if not scrobble_eligible(played_s, duration_s):
+            return
+        if not (self._lb_token() or self._lastfm_configured()):
+            return
+        listened_at = int(time.time()) - int(played_s)
+        threading.Thread(
+            target=self._scrobble_worker,
+            args=(
+                "single",
+                song.artists,
+                song.title,
+                getattr(song, "album", "") or "",
+                int(duration_s),
+                listened_at,
+            ),
+            daemon=True,
+        ).start()
+
+    def _scrobble_worker(
+        self, event, artist, title, album, duration_s, listened_at
+    ) -> None:
+        """Фоновый поток: сеть только здесь."""
+        token = self._lb_token()
+        if token:
+            submit_lb_listen(
+                token,
+                build_lb_listen(event, artist, title, duration_s, album, listened_at),
+            )
+        api_key, secret, session = self._lastfm_settings()
+        if api_key and secret and session:
+            if event == "playing_now":
+                params = build_lastfm_params(
+                    "track.updateNowPlaying",
+                    api_key,
+                    session,
+                    artist,
+                    title,
+                    secret,
+                    duration_s=duration_s,
+                )
+            else:
+                params = build_lastfm_params(
+                    "track.scrobble",
+                    api_key,
+                    session,
+                    artist,
+                    title,
+                    secret,
+                    duration_s=duration_s,
+                    timestamp=listened_at,
+                )
+            submit_lastfm_call(params)
+
+    def _prompt_lb_token(self) -> None:
+        from PyQt6.QtWidgets import QInputDialog, QLineEdit
+
+        text, ok = QInputDialog.getText(
+            self,
+            "ListenBrainz",
+            "Токен (listenbrainz.org → Settings → API):",
+            QLineEdit.EchoMode.Password,
+            self._lb_token(),
+        )
+        if not ok:
+            return
+        self.settings.setValue("lb_token", text.strip())
+        self.lbl_status.setText(
+            "ListenBrainz: токен сохранён"
+            if text.strip()
+            else "ListenBrainz: токен удалён"
+        )
+
+    def _connect_lastfm(self) -> None:
+        from PyQt6.QtCore import QUrl
+        from PyQt6.QtGui import QDesktopServices
+        from PyQt6.QtWidgets import QInputDialog, QLineEdit, QMessageBox
+
+        api_key, secret, _session = self._lastfm_settings()
+        text, ok = QInputDialog.getText(self, "Last.fm", "API key:", text=api_key)
+        if not ok or not text.strip():
+            return
+        api_key = text.strip()
+        text, ok = QInputDialog.getText(
+            self, "Last.fm", "API secret:", QLineEdit.EchoMode.Password, secret
+        )
+        if not ok or not text.strip():
+            return
+        secret = text.strip()
+        self.settings.setValue("lastfm_api_key", api_key)
+        self.settings.setValue("lastfm_secret", secret)
+        self.settings.remove("lastfm_session")
+        self.lbl_status.setText("Last.fm: получаю токен…")
+        token = lastfm_get_token(api_key, secret)
+        if not token:
+            self.lbl_status.setText(
+                "Last.fm: не удалось получить токен (проверьте ключи)"
+            )
+            return
+        QDesktopServices.openUrl(QUrl(lastfm_auth_url(api_key, token)))
+        QMessageBox.information(
+            self,
+            "Last.fm",
+            "В открывшемся браузере разрешите доступ приложению, затем нажмите OK.",
+        )
+        session = lastfm_get_session(api_key, secret, token)
+        if not session:
+            self.lbl_status.setText("Last.fm: доступ не подтверждён")
+            return
+        self.settings.setValue("lastfm_session", session)
+        self.lbl_status.setText("Last.fm: подключено, скробблинг включён")
 
     def _sb_enabled(self) -> bool:
         return str(self.settings.value("sponsorblock", "on") or "on") != "off"

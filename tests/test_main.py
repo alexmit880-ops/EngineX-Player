@@ -5825,3 +5825,103 @@ def test_format_sleep_remaining():
     assert main.format_sleep_remaining(872) == "14:32"
     assert main.format_sleep_remaining(3909) == "1:05:09"
     assert main.format_sleep_remaining(-3) == "0:00"
+
+
+# ---------------- Скробблинг ----------------
+
+
+def test_scrobble_eligible_rules():
+    assert not main.scrobble_eligible(30, 200)
+    assert not main.scrobble_eligible(31, 200)  # 15% и <240 с
+    assert main.scrobble_eligible(120, 200)  # 60%
+    assert main.scrobble_eligible(250, 1000)  # ≥240 с
+    assert not main.scrobble_eligible(200, 1000)
+    assert not main.scrobble_eligible(100, 0)
+    assert not main.scrobble_eligible(0, 0)
+
+
+def test_build_lb_listen_payloads():
+    now_playing = main.build_lb_listen(
+        "playing_now", "A", "T", 180, "Alb", listened_at=123
+    )
+    assert now_playing["listen_type"] == "playing_now"
+    listen = now_playing["payload"][0]
+    assert "listened_at" not in listen
+    assert listen["track_metadata"]["release_name"] == "Alb"
+    assert listen["track_metadata"]["additional_info"] == {"duration": 180}
+
+    single = main.build_lb_listen("single", "A", "T", 0, "", listened_at=456)
+    listen = single["payload"][0]
+    assert listen["listened_at"] == 456
+    assert "release_name" not in listen["track_metadata"]
+    assert "additional_info" not in listen["track_metadata"]
+
+
+def test_submit_lb_listen_fake_post():
+    captured = {}
+
+    class Resp:
+        ok = True
+
+    def post(url, body, headers):
+        captured.update(url=url, body=body, headers=headers)
+        return Resp()
+
+    assert main.submit_lb_listen("tok", {"x": 1}, post_json=post)
+    assert captured["url"] == main.LB_API_URL
+    assert captured["headers"]["Authorization"] == "Token tok"
+    assert main.submit_lb_listen("", {"x": 1}, post_json=post) is False
+
+    def boom(*_a):
+        raise RuntimeError("net")
+
+    assert main.submit_lb_listen("tok", {"x": 1}, post_json=boom) is False
+
+
+def test_lastfm_sign_and_params():
+    import hashlib
+
+    params = {"method": "track.scrobble", "api_key": "K", "artist": "A", "track": "T"}
+    # сортировка ключей: api_key, artist, method, track
+    expected_raw = "api_keyK" + "artistA" + "methodtrack.scrobble" + "trackT" + "SECRET"
+    expected = hashlib.md5(expected_raw.encode("utf-8")).hexdigest()
+    assert main.lastfm_sign(params, "SECRET") == expected
+
+    built = main.build_lastfm_params(
+        "track.scrobble",
+        "K",
+        "SK",
+        "A",
+        "T",
+        "SECRET",
+        duration_s=180,
+        timestamp=1700000000,
+    )
+    assert built["method"] == "track.scrobble"
+    assert built["sk"] == "SK"
+    assert built["timestamp"] == "1700000000"
+    assert built["duration"] == "180"
+    assert built["format"] == "json"
+    # подпись не зависит от format (он добавляется после подписи)
+    assert main.lastfm_sign(built, "SECRET") == built["api_sig"]
+
+
+def test_parse_lastfm_token_and_session():
+    assert main.parse_lastfm_token({"token": "abc"}) == "abc"
+    assert main.parse_lastfm_token("<token>xyz</token>") == "xyz"
+    assert main.parse_lastfm_session({"session": {"key": "sess1"}}) == "sess1"
+    assert main.parse_lastfm_session("<session><key>sess2</key></session>") == "sess2"
+    assert main.parse_lastfm_session({"error": 9}) == ""
+
+
+def test_lastfm_auth_url_and_token_fetch():
+    url = main.lastfm_auth_url("KEY", "TOK")
+    assert url.startswith("https://www.last.fm/api/auth/?api_key=KEY&token=TOK")
+    seen = []
+
+    def getter(u):
+        seen.append(u)
+        return {"token": "tok123"}
+
+    assert main.lastfm_get_token("KEY", "SECRET", get_json=getter) == "tok123"
+    assert "auth.getToken" in seen[0] and "api_sig=" in seen[0]
