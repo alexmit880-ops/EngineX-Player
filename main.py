@@ -9579,15 +9579,18 @@ class SongListWidget(NoChainList):
         """Убирает виджеты строк перед очисткой: QListWidget.clear() виджеты из
         setItemWidget не удаляет — каждый rebuild (фильтр/сортировка) иначе
         оставляет сирот-детей во вьюпорте (bench: +320 объектов и +2.3 МБ
-        за цикл переключения фильтра). Удаление отложенное (deleteLater):
-        немедленный sip.delete мог застать виджет в paint/hover-событии."""
+        за цикл переключения фильтра). Удаление немедленное (sip.delete)
+        после blockSignals: отложенное deleteLater в тестах без event loop
+        копит висячие виджеты и дестабилизирует процесс к середине набора."""
+        from PyQt6 import sip
+
         for index in range(self.count()):
             widget = self.itemWidget(self.item(index))
             if widget is not None:
                 widget.blockSignals(True)
                 widget.hide()
                 widget.setParent(None)
-                widget.deleteLater()
+                sip.delete(widget)
 
     def clear(self) -> None:  # type: ignore[override]
         self._songs = []
@@ -9842,13 +9845,15 @@ class SeedListWidget(QListWidget):
     """Список выбранных затравок радио."""
 
     def set_seeds(self, seeds: list[RadioSeed]) -> None:
+        from PyQt6 import sip
+
         for index in range(self.count()):
             widget = self.itemWidget(self.item(index))
             if widget is not None:
                 widget.blockSignals(True)
                 widget.hide()
                 widget.setParent(None)
-                widget.deleteLater()
+                sip.delete(widget)
         self.clear()
         for seed in seeds:
             kind = {
