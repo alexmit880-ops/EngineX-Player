@@ -14104,13 +14104,14 @@ def default_sync_dir() -> Optional[Path]:
 
 
 def _clean_sync_entry(entry) -> Optional[dict]:
-    """Оставляет только известные поля и валидное состояние."""
+    """Известные поля + валидное состояние; неизвестные скалярные поля сохраняем
+    (старая версия приложения не должна стирать поля будущих версий)."""
     if not isinstance(entry, dict):
         return None
     state = str(entry.get("state") or "")
     if state not in SYNC_STATES:
         return None
-    return {
+    cleaned = {
         "state": state,
         "ts": str(entry.get("ts") or ""),
         "title": str(entry.get("title") or ""),
@@ -14119,20 +14120,26 @@ def _clean_sync_entry(entry) -> Optional[dict]:
         "kind": str(entry.get("kind") or ""),
         "tags": str(entry.get("tags") or ""),
     }
+    for key, value in entry.items():
+        if key not in cleaned and isinstance(value, (str, int, float, bool)):
+            cleaned[str(key)] = value
+    return cleaned
 
 
-def read_sync_library(path) -> dict:
-    """Читает файл синхронизации. Нет файла/битый JSON/чужой формат -> пусто."""
-    empty = {"version": SYNC_VERSION, "likes": {}}
+SYNC_BACKUP_NAME = SYNC_FILE_NAME + ".bak"
+
+
+def _read_sync_file(path) -> Optional[dict]:
+    """Очищенное содержимое файла синхронизации или None, если файл негоден."""
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return empty
+        return None
     if not isinstance(data, dict) or data.get("version") != SYNC_VERSION:
-        return empty
+        return None
     likes = data.get("likes")
     if not isinstance(likes, dict):
-        return empty
+        return None
     cleaned = {}
     for track_id, entry in likes.items():
         item = _clean_sync_entry(entry)
@@ -14141,10 +14148,33 @@ def read_sync_library(path) -> dict:
     return {"version": SYNC_VERSION, "likes": cleaned}
 
 
+def read_sync_library(path) -> dict:
+    """Читает файл синхронизации. Нет файла/битый JSON/чужой формат -> пробуем
+    резервную копию .bak; если и её нет - пусто."""
+    empty = {"version": SYNC_VERSION, "likes": {}}
+    data = _read_sync_file(path)
+    if data is not None:
+        return data
+    backup = Path(path).with_name(SYNC_BACKUP_NAME)
+    if str(path) != str(backup):
+        data = _read_sync_file(backup)
+        if data is not None:
+            return data
+    return empty
+
+
 def write_sync_library(path, payload: dict) -> None:
-    """Атомарная запись: временный файл рядом с целевым + replace."""
+    """Атомарная запись: временный файл рядом с целевым + replace.
+
+    Перед заменой годный текущий файл копируется в .bak (страховка от порчи).
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    if _read_sync_file(path) is not None:
+        try:
+            shutil.copy2(path, path.with_name(SYNC_BACKUP_NAME))
+        except OSError:
+            pass
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(
         json.dumps(payload, ensure_ascii=False, indent=1, sort_keys=True),
@@ -14187,22 +14217,64 @@ def library_state_from_db(db_path) -> dict[str, dict]:
     return state
 
 
+def _clamp_future_ts(ts: str, now_dt) -> str:
+    """Метку из далёкого будущего (сильно рассинхронизированные часы) поджимаем к now,
+    иначе одно skew-устройство навсегда выигрывало бы все слияния."""
+    import datetime
+
+    try:
+        moment = datetime.datetime.fromisoformat(str(ts or ""))
+    except ValueError:
+        return ts
+    if moment > now_dt + datetime.timedelta(days=1):
+        return now_dt.isoformat(timespec="seconds")
+    return ts
+
+
 def merge_library(local: dict, remote: dict) -> dict[str, dict]:
     """Слияние по времени записи (LWW): побеждает более свежее состояние.
 
     При равных метках времени побеждает локальное — результат стабилен
     на каждом устройстве.
     """
+    import datetime
+
+    now_dt = datetime.datetime.now()
     merged: dict[str, dict] = {}
     for entries in (remote, local):
         for track_id, raw in entries.items():
             item = _clean_sync_entry(raw)
             if item is None or not track_id:
                 continue
+            item["ts"] = _clamp_future_ts(item["ts"], now_dt)
             old = merged.get(str(track_id))
             if old is None or item["ts"] >= old["ts"]:
                 merged[str(track_id)] = item
     return merged
+
+
+def read_sync_conflicts(folder) -> tuple[dict, int]:
+    """Конфликтные копии OneDrive рядом с основным файлом: сливаем все.
+
+    OneDrive создаёт файлы вида «enginex_library-DESKTOP-XXXX.json» или
+    «enginex_library (1).json» при одновременной правке с двух устройств.
+    Возвращает (слитые likes, число учтённых копий). Основной файл и .bak не трогаем.
+    """
+    folder = Path(folder)
+    merged: dict = {}
+    count = 0
+    try:
+        candidates = sorted(folder.glob("enginex_library*.json"))
+    except OSError:
+        return {}, 0
+    for candidate in candidates:
+        if candidate.name in (SYNC_FILE_NAME, SYNC_BACKUP_NAME):
+            continue
+        likes = read_sync_library(candidate)["likes"]
+        if likes:
+            merged = merge_library(merged, likes)
+            count += 1
+    return merged, count
 
 
 def _song_from_sync_entry(track_id: str, entry: dict) -> Song:
@@ -14241,6 +14313,12 @@ def sync_library_once(events: "EventLog", sync_dir=None) -> dict:
         return {"ok": False, "reason": "onedrive не найден", "applied": 0, "likes": 0}
     path = folder / SYNC_FILE_NAME
     remote = read_sync_library(path)
+    conflict_likes, conflict_count = read_sync_conflicts(folder)
+    if conflict_likes:
+        remote = {
+            "version": SYNC_VERSION,
+            "likes": merge_library(remote["likes"], conflict_likes),
+        }
     local = library_state_from_db(events.path)
     merged = merge_library(local, remote["likes"])
     applied = apply_library_state(events, merged)
@@ -14258,6 +14336,7 @@ def sync_library_once(events: "EventLog", sync_dir=None) -> dict:
         "applied": applied,
         "likes": len(merged),
         "merged": merged,
+        "conflicts": conflict_count,
     }
 
 

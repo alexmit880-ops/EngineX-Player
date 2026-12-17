@@ -5680,6 +5680,111 @@ def test_default_sync_dir_uses_env(tmp_path, monkeypatch):
     assert main.default_sync_dir() == tmp_path
 
 
+def test_sync_preserves_unknown_fields(tmp_path):
+    path = tmp_path / main.SYNC_FILE_NAME
+    entry = {**_entry("like", "2026-01-01T10:00:00"), "custom": "x", "future_num": 3}
+    main.write_sync_library(path, {"version": 1, "likes": {"youtube:a": entry}})
+    loaded = main.read_sync_library(path)["likes"]["youtube:a"]
+    assert loaded["custom"] == "x"
+    assert loaded["future_num"] == 3
+    merged = main.merge_library({}, {"youtube:a": loaded})
+    assert merged["youtube:a"]["custom"] == "x"
+
+
+def test_write_backup_and_corrupt_recovery(tmp_path):
+    path = tmp_path / main.SYNC_FILE_NAME
+    first = {
+        "version": 1,
+        "likes": {"youtube:a": _entry("like", "2026-01-01T10:00:00")},
+    }
+    second = {
+        "version": 1,
+        "likes": {"youtube:b": _entry("like", "2026-01-02T10:00:00")},
+    }
+    main.write_sync_library(path, first)
+    main.write_sync_library(path, second)
+    assert (tmp_path / main.SYNC_BACKUP_NAME).exists()
+    path.write_text("{ испорчено", encoding="utf-8")
+    assert set(main.read_sync_library(path)["likes"]) == {"youtube:a"}
+
+
+def test_merge_clamps_far_future_ts():
+    local = {"youtube:a": _entry("like", "2000-01-01T00:00:00")}
+    remote = {"youtube:a": _entry("dislike", "2999-01-01T00:00:00")}
+    merged = main.merge_library(local, remote)
+    assert merged["youtube:a"]["state"] == "dislike"
+    assert not merged["youtube:a"]["ts"].startswith("2999")
+
+
+def test_sync_merges_onedrive_conflict_copies(tmp_path):
+    sync_dir = tmp_path / "onedrive"
+    sync_dir.mkdir()
+    main.write_sync_library(
+        sync_dir / main.SYNC_FILE_NAME,
+        {"version": 1, "likes": {"youtube:a": _entry("like", "2026-01-01T10:00:00")}},
+    )
+    main.write_sync_library(
+        sync_dir / "enginex_library-DESKTOP-AB12.json",
+        {"version": 1, "likes": {"youtube:b": _entry("like", "2026-01-02T10:00:00")}},
+    )
+    desktop = main.EventLog(tmp_path / "desktop.db")
+    result = main.sync_library_once(desktop, sync_dir)
+    assert result["conflicts"] == 1
+    assert set(result["merged"]) == {"youtube:a", "youtube:b"}
+
+
+def test_sync_tombstone_dislike_propagates(tmp_path):
+    sync_dir = tmp_path / "onedrive"
+    sync_dir.mkdir()
+    phone = main.EventLog(tmp_path / "phone.db")
+    desktop = main.EventLog(tmp_path / "desktop.db")
+    song = Song(video_id="abc", title="Трек", source="youtube")
+    phone.add_at(song, "dislike", "2026-01-01T10:00:00")
+    desktop.add_at(song, "undislike", "2026-01-02T10:00:00")
+    main.sync_library_once(phone, sync_dir)
+    main.sync_library_once(desktop, sync_dir)
+    main.sync_library_once(phone, sync_dir)
+    assert main.library_state_from_db(phone.path)["youtube:abc"]["state"] == "none"
+
+
+def test_sync_simultaneous_edits_converge(tmp_path):
+    sync_dir = tmp_path / "onedrive"
+    sync_dir.mkdir()
+    a_log = main.EventLog(tmp_path / "a.db")
+    b_log = main.EventLog(tmp_path / "b.db")
+    song_x = Song(video_id="x1", title="X", source="youtube")
+    song_y = Song(video_id="y1", title="Y", source="youtube")
+    song_z = Song(video_id="z1", title="Z", source="youtube")
+    a_log.add_at(song_x, "like", "2026-01-01T10:00:00")
+    a_log.add_at(song_z, "dislike", "2026-01-03T10:00:00")
+    b_log.add_at(song_y, "like", "2026-01-02T10:00:00")
+    b_log.add_at(song_z, "like", "2026-01-02T12:00:00")
+    main.sync_library_once(a_log, sync_dir)
+    main.sync_library_once(b_log, sync_dir)
+    main.sync_library_once(a_log, sync_dir)
+    for log in (a_log, b_log):
+        state = main.library_state_from_db(log.path)
+        assert state["youtube:x1"]["state"] == "like"
+        assert state["youtube:y1"]["state"] == "like"
+        assert state["youtube:z1"]["state"] == "dislike"
+
+
+def test_library_contract_sample():
+    import pathlib
+
+    contract = (
+        pathlib.Path(__file__).resolve().parents[1]
+        / "contracts"
+        / "enginex_library.sample.json"
+    )
+    likes = main.read_sync_library(contract)["likes"]
+    assert likes["youtube:contract001"]["state"] == "like"
+    assert likes["youtube:contract002"]["state"] == "dislike"
+    assert likes["youtube:contract003"]["state"] == "none"
+    local = {"youtube:contract003": _entry("like", "2026-01-01T09:00:00")}
+    assert main.merge_library(local, likes)["youtube:contract003"]["state"] == "none"
+
+
 # ---------------- SponsorBlock ----------------
 
 

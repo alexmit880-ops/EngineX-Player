@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "updated_at": "2026-01-03T10:00:00",
+  "likes": {
+    "youtube:contract001": {
+      "state": "like",
+      "ts": "2026-01-01T10:00:00",
+      "title": "Contract Song",
+      "artist": "Contract Artist",
+      "source": "youtube",
+      "kind": "music",
+      "tags": ""
+    },
+    "youtube:contract002": {
+      "state": "dislike",
+      "ts": "2026-01-02T10:00:00",
+      "title": "Disliked Song",
+      "artist": "Contract Artist",
+      "source": "youtube",
+      "kind": "music",
+      "tags": ""
+    },
+    "youtube:contract003": {
+      "state": "none",
+      "ts": "2026-01-03T10:00:00",
+      "title": "Removed Song",
+      "artist": "Contract Artist",
+      "source": "youtube",
+      "kind": "music",
+      "tags": ""
+    }
+  }
+}
