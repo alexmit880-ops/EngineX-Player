@@ -53,3 +53,55 @@ def test_audio_file_updated_between_separate_audio_clips() -> None:
         ["set_property", "audio-file", "https://x/a1.m4a"],
         ["set_property", "audio-file", "https://x/a2.m4a"],
     ]
+
+
+class _FakeSettings:
+    def __init__(self, values):
+        self._values = values
+
+    def value(self, key, default=None):
+        return self._values.get(key, default)
+
+
+class _FakeEngine:
+    def __init__(self):
+        self.props = {}
+
+    def set_property(self, name, value):
+        self.props[name] = value
+
+    def audio_codec(self):
+        return "aac"
+
+    def set_audio_filter(self, _chain):
+        pass
+
+    def set_audio_channels(self, _channels):
+        pass
+
+
+def _apply(values):
+    engine = _FakeEngine()
+    main.apply_mpv_audio(engine, _FakeSettings(values), 2)
+    return engine.props
+
+
+def test_headphones_profile_uses_binaural_downmix() -> None:
+    props = _apply({"audio_profile": "headphones"})
+    assert props.get("audio-normalize-downmix") == "binaural"
+    assert props.get("ad-spdif") == ""
+
+
+def test_stereo_profile_no_binaural_downmix() -> None:
+    props = _apply({"audio_profile": "stereo"})
+    assert props.get("audio-normalize-downmix") == "no"
+
+
+def test_headphones_with_surround_keeps_direct_51() -> None:
+    props = _apply({"audio_profile": "headphones", "mpv_51": "true"})
+    assert props.get("audio-normalize-downmix") == "no"
+
+
+def test_spdif_passthrough_property() -> None:
+    props = _apply({"audio_profile": "cinema", "spdif_passthrough": "true"})
+    assert props.get("ad-spdif") == "ac3,dts,eac3,truehd"

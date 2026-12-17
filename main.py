@@ -4311,6 +4311,15 @@ def apply_mpv_audio(
     drc = str(settings.value("ac3_drc", "movie") or "movie")
     drc_scale = {"off": 0.0, "movie": 0.5, "night": 1.0}.get(drc, 0.5)
     engine.set_property("ad-lavc-o", f"drc_scale={drc_scale}")
+    # бинауральный даунмикс: 5.1-источник в наушниках без surround-режима
+    # сводится в стерео с HRTF вместо плоского — объём «как в кино» в наушниках
+    engine.set_property(
+        "audio-normalize-downmix",
+        "binaural" if profile == "headphones" and not surround else "no",
+    )
+    # pass-through битстрима на ресивер (HDMI/SPDIF): AC3/DTS/TrueHD без декодирования
+    spdif = str(settings.value("spdif_passthrough", "false")).lower() == "true"
+    engine.set_property("ad-spdif", "ac3,dts,eac3,truehd" if spdif else "")
     codec = ""
     try:
         codec = str(engine.audio_codec() or "").lower()
@@ -19088,6 +19097,12 @@ class MusicWidget(QMainWindow):
             str(self.settings.value("mpv_51", "false")).lower() == "true"
         )
         surround.triggered.connect(self._toggle_mpv_51)
+        spdif = audio.addAction("Pass-through на ресивер (AC3/DTS, HDMI/SPDIF)")
+        spdif.setCheckable(True)
+        spdif.setChecked(
+            str(self.settings.value("spdif_passthrough", "false")).lower() == "true"
+        )
+        spdif.triggered.connect(self._toggle_spdif)
         upmix_menu = audio.addMenu("Апмикс стерео в 5.1")
         current_upmix = str(self.settings.value("upmix_mode", "auto") or "auto")
         for key, label in (
@@ -19872,6 +19887,15 @@ class MusicWidget(QMainWindow):
             return
         self.lbl_status.setText(
             "Звук видео: 5.1" if checked else "Звук видео: как в системе"
+        )
+
+    def _toggle_spdif(self, checked: bool) -> None:
+        self.settings.setValue("spdif_passthrough", "true" if checked else "false")
+        self._refresh_mpv_audio()
+        self.lbl_status.setText(
+            "Звук: pass-through на ресивер (обработка — у ресивера)"
+            if checked
+            else "Звук: pass-through выключен"
         )
 
     def _show_shortcuts(self) -> None:
