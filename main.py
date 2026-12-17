@@ -3182,6 +3182,35 @@ def format_sleep_remaining(seconds: float) -> str:
 LB_API_URL = "https://api.listenbrainz.org/1/submit-listens"
 LASTFM_API_URL = "https://ws.audioscrobbler.com/2.0/"
 
+_KEYRING_SERVICE = "EngineX Player"
+
+
+def _keyring_get(key: str) -> str:
+    """Секрет из Credential Manager (keyring); пусто при недоступности."""
+    try:
+        import keyring
+
+        return str(keyring.get_password(_KEYRING_SERVICE, key) or "")
+    except Exception:
+        return ""
+
+
+def _keyring_set(key: str, value: str) -> bool:
+    """Секрет в Credential Manager; пустое значение удаляет запись."""
+    try:
+        import keyring
+
+        if value:
+            keyring.set_password(_KEYRING_SERVICE, key, value)
+        else:
+            try:
+                keyring.delete_password(_KEYRING_SERVICE, key)
+            except Exception:
+                pass
+        return True
+    except Exception:
+        return False
+
 
 def scrobble_eligible(played_s: float, duration_s: float) -> bool:
     """Правило скробблинга: сыграно >30 с и (≥50% длительности или ≥240 с)."""
@@ -19371,14 +19400,30 @@ class MusicWidget(QMainWindow):
         value = str(self.settings.value(key, "") or "").strip()
         return value or str(os.environ.get(env_name, "") or "").strip()
 
+    def _secret_setting(self, key: str, env_name: str) -> str:
+        """Секрет: сначала Credential Manager, затем миграция легаси из реестра, затем env.
+
+        Токены больше не храним в реестре открытым текстом: при первом чтении
+        легаси-значение переносится в keyring и удаляется из настроек.
+        """
+        stored = _keyring_get(key)
+        if stored:
+            return stored
+        legacy = str(self.settings.value(key, "") or "").strip()
+        if legacy:
+            if _keyring_set(key, legacy):
+                self.settings.remove(key)
+            return legacy
+        return str(os.environ.get(env_name, "") or "").strip()
+
     def _lb_token(self) -> str:
-        return self._setting_or_env("lb_token", "LISTENBRAINZ_TOKEN")
+        return self._secret_setting("lb_token", "LISTENBRAINZ_TOKEN")
 
     def _lastfm_settings(self) -> tuple[str, str, str]:
         return (
             self._setting_or_env("lastfm_api_key", "LASTFM_API_KEY"),
-            self._setting_or_env("lastfm_secret", "LASTFM_SECRET"),
-            self._setting_or_env("lastfm_session", "LASTFM_SESSION_KEY"),
+            self._secret_setting("lastfm_secret", "LASTFM_SECRET"),
+            self._secret_setting("lastfm_session", "LASTFM_SESSION_KEY"),
         )
 
     def _lastfm_configured(self) -> bool:
@@ -19479,7 +19524,8 @@ class MusicWidget(QMainWindow):
         )
         if not ok:
             return
-        self.settings.setValue("lb_token", text.strip())
+        _keyring_set("lb_token", text.strip())
+        self.settings.remove("lb_token")
         self.lbl_status.setText(
             "ListenBrainz: токен сохранён"
             if text.strip()
@@ -19503,7 +19549,9 @@ class MusicWidget(QMainWindow):
             return
         secret = text.strip()
         self.settings.setValue("lastfm_api_key", api_key)
-        self.settings.setValue("lastfm_secret", secret)
+        _keyring_set("lastfm_secret", secret)
+        self.settings.remove("lastfm_secret")
+        _keyring_set("lastfm_session", "")
         self.settings.remove("lastfm_session")
         self.lbl_status.setText("Last.fm: получаю токен…")
         token = lastfm_get_token(api_key, secret)
@@ -19522,7 +19570,8 @@ class MusicWidget(QMainWindow):
         if not session:
             self.lbl_status.setText("Last.fm: доступ не подтверждён")
             return
-        self.settings.setValue("lastfm_session", session)
+        _keyring_set("lastfm_session", session)
+        self.settings.remove("lastfm_session")
         self.lbl_status.setText("Last.fm: подключено, скробблинг включён")
 
     # ---------------- ReturnYouTubeDislike ----------------

@@ -536,3 +536,62 @@ def test_candidate_from_song():
     assert (
         c.source == "youtube" and c.artist_norm == "a" and c.tags == ("rock", "music")
     )
+
+
+# ---------------- Контракт волны по свойствам (общий образец contracts/wave_events.sample.json) ----------------
+
+
+def _contract_profile():
+    import json
+    import pathlib
+
+    sample = json.loads(
+        (
+            pathlib.Path(__file__).resolve().parents[1]
+            / "contracts"
+            / "wave_events.sample.json"
+        ).read_text(encoding="utf-8")
+    )
+    rows = [(r[0], r[1], r[2], r[3], r[4]) for r in sample["rows"]]
+    return TasteProfile.from_rows(rows, now=sample["now"]), sample["now"]
+
+
+def test_wave_contract_bans():
+    profile, now = _contract_profile()
+    assert profile.is_banned("wave:c1", norm_artist("Gamma"), now=now)
+    assert profile.is_banned("wave:other", norm_artist("BadGuy"), now=now)
+    assert not profile.is_banned("wave:a1", norm_artist("Alpha"), now=now)
+    # снятие дизлайка снимает бан трека (порог исполнителя не достигнут)
+    profile.apply("wave:c1", "Gamma", "", "undislike", ts=now)
+    assert not profile.is_banned("wave:c1", norm_artist("Gamma"), now=now)
+
+
+def test_wave_contract_artist_weights_exact():
+    profile, now = _contract_profile()
+
+    def decay(days):
+        return 0.5 ** (days / W.HALF_LIFE_DAYS)
+
+    expected_alpha = W.ACTION_WEIGHT["like"] * (decay(1) + decay(2) + decay(3))
+    assert profile.artists[norm_artist("Alpha")] == pytest.approx(expected_alpha)
+    assert profile.artists[norm_artist("Beta")] == pytest.approx(
+        W.ACTION_WEIGHT["complete"] * decay(1)
+    )
+    assert profile.artists[norm_artist("Skipper")] == pytest.approx(
+        W.ACTION_WEIGHT["skip"] * decay(1)
+    )
+
+
+def test_wave_contract_seeds_and_tags():
+    profile, _now = _contract_profile()
+    seeds = profile.seeds()
+    assert seeds.artists[0] == norm_artist("Alpha")
+    assert "rock" in profile.tags
+    assert "jazz" not in profile.tags  # один трек - finalize_tags опускает тег
+    assert set(seeds.track_ids) == {"wave:a1", "wave:a2", "wave:a3"}
+
+
+def test_wave_contract_empty_profile():
+    profile = TasteProfile(now=1_800_000_000.0)
+    seeds = profile.seeds()
+    assert seeds.artists == [] and seeds.tags == [] and seeds.track_ids == []

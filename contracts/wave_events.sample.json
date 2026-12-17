@@ -1,0 +1,13 @@
+{
+  "now": 1767225600,
+  "rows": [
+    ["wave:a1", "Alpha", "rock", "like", 1767139200],
+    ["wave:a2", "Alpha", "rock", "like", 1767052800],
+    ["wave:a3", "Alpha", "rock", "like", 1766966400],
+    ["wave:b1", "Beta", "pop", "complete", 1767139200],
+    ["wave:c1", "Gamma", "jazz", "dislike", 1767139200],
+    ["wave:g1", "BadGuy", "", "dislike", 1767139200],
+    ["wave:g2", "BadGuy", "", "dislike", 1767139200],
+    ["wave:s1", "Skipper", "", "skip", 1767139200]
+  ]
+}

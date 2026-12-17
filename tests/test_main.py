@@ -6120,6 +6120,46 @@ def test_lastfm_auth_url_and_token_fetch():
     assert "auth.getToken" in seen[0] and "api_sig=" in seen[0]
 
 
+def test_secret_setting_migrates_to_keyring(monkeypatch):
+    store = {}
+    monkeypatch.setattr(main, "_keyring_get", lambda k: store.get(k, ""))
+
+    def fake_set(k, v):
+        if v:
+            store[k] = v
+        else:
+            store.pop(k, None)
+        return True
+
+    monkeypatch.setattr(main, "_keyring_set", fake_set)
+
+    class FakeSettings:
+        def __init__(self):
+            self.data = {"lb_token": "legacy-secret"}
+
+        def value(self, key, default=""):
+            return self.data.get(key, default)
+
+        def remove(self, key):
+            self.data.pop(key, None)
+
+        def setValue(self, key, val):
+            self.data[key] = val
+
+    monkeypatch.delenv("LISTENBRAINZ_TOKEN", raising=False)
+    w = main.MusicWidget.__new__(main.MusicWidget)
+    w.settings = FakeSettings()
+    assert w._lb_token() == "legacy-secret"  # миграция при первом чтении
+    assert store["lb_token"] == "legacy-secret"  # теперь в Credential Manager
+    assert "lb_token" not in w.settings.data  # из реестра удалён
+    w.settings.data["lb_token"] = "other"  # keyring в приоритете
+    assert w._lb_token() == "legacy-secret"
+    store.clear()
+    w.settings.data.clear()
+    monkeypatch.setenv("LISTENBRAINZ_TOKEN", "env-token")
+    assert w._lb_token() == "env-token"  # фолбэк на env
+
+
 # ---------------- Статистика прослушивания ----------------
 
 
