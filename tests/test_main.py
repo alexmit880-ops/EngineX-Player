@@ -4185,6 +4185,65 @@ def test_orphan_mpv_pids_logic():
     assert main._orphan_mpv_pids(procs, {5, 10, 11}, 4242) == [10]
 
 
+def test_orphan_mpv_pids_probe_marker():
+    probe = r"--input-ipc-server=\\.\pipe\engx_probe_hlsadd"
+    procs = [
+        {"pid": 20, "ppid": 999, "name": "mpv.exe", "cmdline": probe},
+        {"pid": 21, "ppid": 5, "name": "mpv.exe", "cmdline": probe},
+    ]
+    assert main._orphan_mpv_pids(procs, {5, 20, 21}, 4242) == [20]
+
+
+def test_foreign_mpv_pids_logic():
+    own = r"--input-ipc-server=\\.\pipe\ytmw_mpv_777_1"
+    procs = [
+        {
+            "pid": 30,
+            "ppid": 5,
+            "name": "mpv.exe",
+            "cmdline": own,
+        },  # живой чужой родитель
+        {"pid": 31, "ppid": 4242, "name": "mpv.exe", "cmdline": own},  # мы сами
+        {
+            "pid": 32,
+            "ppid": 999,
+            "name": "mpv.exe",
+            "cmdline": own,
+        },  # мёртв: территория orphan
+        {
+            "pid": 33,
+            "ppid": 5,
+            "name": "mpv.exe",
+            "cmdline": "movie.mkv",
+        },  # чужой mpv без маркера
+        {"pid": 34, "ppid": 5, "name": "ffmpeg.exe", "cmdline": own},
+    ]
+    assert main._foreign_mpv_pids(procs, {5, 30, 31, 33, 34}, 4242) == [30]
+
+
+def test_foreign_app_pids_logic():
+    rows = [
+        {
+            "pid": 50,
+            "name": "EngineX Player.exe",
+            "exe": r"C:\Program Files\EngineX Player\EngineX Player.exe",
+        },
+        {
+            "pid": 51,
+            "name": "python.exe",
+            "exe": r"C:\Users\btc\youtube_music_widget\.venv\Scripts\python.exe",
+        },
+        {"pid": 52, "name": "python.exe", "exe": r"C:\other\python.exe"},
+        {
+            "pid": 53,
+            "name": "EngineX Player.exe",
+            "exe": r"C:\Program Files\EngineX Player\EngineX Player.exe",
+        },
+    ]
+    # pid=53 - наш родитель (bootloader), исключаем его и самих себя (100)
+    assert main._foreign_app_pids(rows, 100, 53) == [50, 51]
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Job Object: только Windows")
 def test_job_object_kills_child_on_close():
     import subprocess as sp

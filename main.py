@@ -5216,6 +5216,7 @@ def _list_processes() -> list[dict]:
 
 
 _OWN_MPV_MARKER = "ytmw_mpv_"
+_OWN_MPV_MARKERS = ("ytmw_mpv_", "engx_")
 _SWEEP_STATS: dict = {}
 
 
@@ -5290,7 +5291,8 @@ def _orphan_mpv_pids(processes, alive_pids, own_pid: int) -> list[int]:
     for proc in processes:
         if str(proc.get("name", "")).lower() != "mpv.exe":
             continue
-        if _OWN_MPV_MARKER not in str(proc.get("cmdline") or ""):
+        cmdline = str(proc.get("cmdline") or "")
+        if not any(marker in cmdline for marker in _OWN_MPV_MARKERS):
             continue
         ppid = int(proc.get("ppid") or 0)
         if not ppid or ppid == own_pid:
@@ -5298,6 +5300,80 @@ def _orphan_mpv_pids(processes, alive_pids, own_pid: int) -> list[int]:
         if _parent_is_dead(proc, by_pid, alive_pids):
             out.append(int(proc["pid"]))
     return out
+
+
+def _foreign_mpv_pids(processes, alive_pids, own_pid: int) -> list[int]:
+    """mpv наших движков чужих экземпляров: IPC-маркер есть, родитель жив и не мы.
+
+    Мёртвый родитель - территория _orphan_mpv_pids; здесь только живые чужие
+    экземпляры (например, старый процесс в трее), чтобы их звук не мешал нашему.
+    """
+    out = []
+    for proc in processes:
+        if str(proc.get("name", "")).lower() != "mpv.exe":
+            continue
+        ppid = int(proc.get("ppid") or 0)
+        if not ppid or ppid == own_pid or ppid not in alive_pids:
+            continue
+        cmdline = str(proc.get("cmdline") or "")
+        if not any(marker in cmdline for marker in _OWN_MPV_MARKERS):
+            continue
+        out.append(int(proc["pid"]))
+    return out
+
+
+def _foreign_app_pids(rows, own_pid: int, own_ppid: int) -> list[int]:
+    """PID чужих экземпляров приложения: exe или python из папки репозитория.
+
+    Свои pid и родитель (PyInstaller-bootloader) исключаем.
+    """
+    own = {int(own_pid), int(own_ppid or 0)} - {0}
+    out = []
+    for row in rows or []:
+        pid = int(row.get("pid") or 0)
+        if not pid or pid in own:
+            continue
+        name = str(row.get("name") or "").lower()
+        exe = str(row.get("exe") or "").lower()
+        if name == "enginex player.exe" or (
+            name in ("python.exe", "pythonw.exe") and "youtube_music_widget" in exe
+        ):
+            out.append(pid)
+    return out
+
+
+def _app_instance_rows() -> list[dict]:
+    """Процессы экземпляров приложения через CIM: [{pid, name, exe}]."""
+    try:
+        r = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "Get-CimInstance Win32_Process -Filter "
+                "\"Name='EngineX Player.exe' OR Name='python.exe' OR Name='pythonw.exe'\" "
+                "| Select-Object ProcessId,Name,ExecutablePath | ConvertTo-Json -Compress",
+            ],
+            capture_output=True,
+            timeout=20,
+        )
+        raw = r.stdout.decode("utf-8", "replace").strip()
+        if not raw:
+            return []
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            data = [data]
+        return [
+            {
+                "pid": int(d["ProcessId"]),
+                "name": str(d.get("Name") or ""),
+                "exe": str(d.get("ExecutablePath") or ""),
+            }
+            for d in data
+            if d.get("ProcessId") is not None
+        ]
+    except Exception:
+        return []
 
 
 def _mpv_command_lines(pids) -> dict:
@@ -5369,7 +5445,7 @@ def sweep_orphan_mpv() -> int:
         "skipped_foreign": sum(
             1
             for p in candidates
-            if p.get("cmdline") and _OWN_MPV_MARKER not in p["cmdline"]
+            if p.get("cmdline") and not any(m in p["cmdline"] for m in _OWN_MPV_MARKERS)
         ),
     }
     killed = 0
@@ -14248,6 +14324,7 @@ class MusicWidget(QMainWindow):
         # ReturnYouTubeDislike: очередь результатов + кэш «видео -> текст счётчика»
         self._ryd_queue: queue.Queue = queue.Queue()
         self._ryd_cache: dict[str, str] = {}
+        self._foreign_guard_last = 0.0
         # таймер сна: обратный отсчёт на монотонных часах + затухание в последние 30 с
         self._sleep_preset_min = 0
         self._sleep_deadline = 0.0
@@ -17614,6 +17691,7 @@ class MusicWidget(QMainWindow):
     def _check_track_end(self) -> None:
         self._drain_ryd()
         self._maybe_skip_sb()
+        self._guard_foreign_audio()
         if self._video_active:
             self._was_playing = False
             return
@@ -19389,6 +19467,64 @@ class MusicWidget(QMainWindow):
             compact = format_compact_count(int(data.get("dislikes") or 0))
             self._ryd_cache[video_id] = compact
             self._apply_ryd_text(video_id, compact)
+
+    def _guard_foreign_audio(self) -> None:
+        """Защита от «фоновой песни»: пока мы играем, глушим чужие mpv-движки,
+        осиротевшие mpv (в т.ч. probe) и чужие экземпляры приложения.
+
+        Проверка не чаще раза в 5 с и только во время нашего воспроизведения.
+        """
+        now = time.monotonic()
+        if now - self._foreign_guard_last < 5.0:
+            return
+        self._foreign_guard_last = now
+        try:
+            playing = self.player.is_playing or self._video_active
+        except Exception:
+            playing = False
+        if not playing:
+            return
+        own_pid = os.getpid()
+        try:
+            procs = _list_processes()
+        except Exception:
+            return
+        if not procs:
+            return
+        alive = {int(p["pid"]) for p in procs if p.get("pid") is not None}
+        cand = [
+            p
+            for p in procs
+            if str(p.get("name", "")).lower() == "mpv.exe"
+            and int(p.get("ppid") or 0) not in (0, own_pid)
+        ]
+        if cand:
+            cmds = _mpv_command_lines({int(p["pid"]) for p in cand})
+            for p in cand:
+                p["cmdline"] = cmds.get(int(p["pid"]), "")
+        victims = set(_orphan_mpv_pids(procs, alive, own_pid)) | set(
+            _foreign_mpv_pids(procs, alive, own_pid)
+        )
+        for pid in sorted(victims):
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/F"],
+                    capture_output=True,
+                    timeout=10,
+                )
+                log_video(f"foreign guard: killed mpv pid={pid}")
+            except Exception:
+                pass
+        for pid in _foreign_app_pids(_app_instance_rows(), own_pid, os.getppid()):
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/F"],
+                    capture_output=True,
+                    timeout=10,
+                )
+                log_video(f"foreign guard: killed app instance pid={pid}")
+            except Exception:
+                pass
 
     def _sb_enabled(self) -> bool:
         return str(self.settings.value("sponsorblock", "on") or "on") != "off"
