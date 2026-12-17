@@ -91,6 +91,13 @@ if (-not $SkipTests) {
     Write-Warning "Tests skipped"
 }
 
+# Закрываем запущенный плеер и его mpv: они мешают сборке (изолированные
+# дочерние процессы PyInstaller умирают при живом плеере, проверено 17.12.2026).
+Get-CimInstance Win32_Process -Filter "Name='EngineX Player.exe' OR Name='mpv.exe'" | ForEach-Object {
+    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+}
+Start-Sleep -Seconds 1
+
 # --- чистая сборка -------------------------------------------------------------
 Remove-Item build -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item "dist\EngineX Player.exe", "dist\EngineX-Player-Setup.exe" -Force -ErrorAction SilentlyContinue
@@ -112,9 +119,14 @@ if (Test-Path $parentPy) {
 }
 
 Write-Host "--- PyInstaller ---"
+# Предпочитаем .venv-build (стандартный venv, настоящий python.exe, патч не нужен);
+# fallback — .venv с патчем isolated-spawn выше.
+$buildPy = ".venv\Scripts\python.exe"
+if (Test-Path ".venv-build\Scripts\python.exe") { $buildPy = ".venv-build\Scripts\python.exe" }
+Write-Host "build python: $buildPy"
 $buildOk = $false
 foreach ($attempt in 1..4) {
-    & .venv\Scripts\python.exe -m PyInstaller --noconfirm --onefile --windowed --name "EngineX Player" --collect-data ytmusicapi --distpath dist --workpath build --specpath . main.py
+    & $buildPy -m PyInstaller --noconfirm --onefile --windowed --name "EngineX Player" --collect-data ytmusicapi --distpath dist --workpath build --specpath . main.py
     if ($LASTEXITCODE -eq 0) { $buildOk = $true; break }
     Write-Warning "PyInstaller attempt $attempt failed (native flake; see docs/TEST_QUARANTINE.txt)"
     Remove-Item build -Recurse -Force -ErrorAction SilentlyContinue
