@@ -3429,7 +3429,7 @@ def _lrclib_accept(item: dict, artist: str, title: str, duration_s: int) -> floa
     return 1.0
 
 
-def lookup_lrclib(artist: str, title: str, duration_s: int = 0) -> list:
+def lookup_lrclib(artist: str, title: str, duration_s: int = 0, get_json=None) -> list:
     """Синхронизированный текст из LRCLIB: [(секунды, строка)].
 
     Принимается только элемент с совпадающими артистом/названием и длительностью
@@ -3437,6 +3437,16 @@ def lookup_lrclib(artist: str, title: str, duration_s: int = 0) -> list:
     """
     if not artist or not title:
         return []
+    # сначала точный хит /api/get - меньше запросов и точнее поиск
+    exact = _lrclib_get_exact(artist, title, duration_s, get_json or _lrclib_json)
+    exact_synced = exact.get("syncedLyrics") if exact else None
+    if exact_synced:
+        scale = _lrclib_accept(exact, artist, title, int(duration_s or 0))
+        if scale > 0:
+            lines = parse_lrc(exact_synced)
+            if scale != 1.0:
+                lines = [(moment * scale, text) for moment, text in lines]
+            return lines
     queries: list[dict] = []
     params = {"artist_name": artist, "track_name": title}
     if duration_s > 0:
@@ -3468,6 +3478,126 @@ def lookup_lrclib(artist: str, title: str, duration_s: int = 0) -> list:
                     lines = [(moment * scale, text) for moment, text in lines]
                 return lines
     return []
+
+
+def clean_lyrics_title(title: str) -> str:
+    """Название для поисковых запросов: без скобочных уточнений и хвостов типа «- Official Audio»."""
+    import re
+
+    text = re.sub(r"[\(\[].*?[\)\]]", " ", str(title or ""))
+    text = re.sub(
+        r"\s*-\s*(official.*|music video.*|lyric(s)? video.*|hd|4k.*)$",
+        "",
+        text.strip(),
+        flags=re.I,
+    )
+    return " ".join(text.split()).strip(" -–—|")
+
+
+def _lrclib_json(url: str):
+    return http_get_json(url, headers={"User-Agent": INFO_USER_AGENT})
+
+
+def _lrclib_get_exact(
+    artist: str, title: str, duration_s: int = 0, get_json=None
+) -> Optional[dict]:
+    """LRCLIB /api/get: запись, точно совпадающая по метаданным (или None)."""
+    from urllib.parse import urlencode
+
+    params = {
+        "artist_name": artist,
+        "track_name": clean_lyrics_title(title) or title,
+    }
+    if duration_s > 0:
+        params["duration"] = int(duration_s)
+    try:
+        item = (get_json or _lrclib_json)(
+            "https://lrclib.net/api/get?" + urlencode(params)
+        )
+    except Exception:
+        return None
+    return item if isinstance(item, dict) else None
+
+
+def _lrclib_plain_accept(item: dict, artist: str, title: str, duration_s: int) -> bool:
+    """Принимаем ли plain-текст: артист и название совпали, длительность ±5 с."""
+    wanted_artist = _norm_track_name(artist)
+    got_artist = _norm_track_name(item.get("artistName") or "")
+    if not got_artist or not (
+        wanted_artist == got_artist
+        or wanted_artist in got_artist
+        or got_artist in wanted_artist
+    ):
+        return False
+    if not _titles_match(item.get("trackName") or "", title):
+        return False
+    try:
+        item_duration = float(item.get("duration") or 0)
+    except (TypeError, ValueError):
+        item_duration = 0.0
+    if duration_s > 0 and item_duration > 0 and abs(item_duration - duration_s) > 5.0:
+        return False
+    return True
+
+
+def lookup_lrclib_plain(
+    artist: str, title: str, duration_s: int = 0, get_json=None
+) -> str:
+    """Обычный (несинхронизированный) текст из LRCLIB; пусто, если не нашлось."""
+    from urllib.parse import urlencode
+
+    if not artist or not title:
+        return ""
+    getter = get_json or _lrclib_json
+    exact = _lrclib_get_exact(artist, title, duration_s, getter)
+    if exact and _lrclib_plain_accept(exact, artist, title, int(duration_s or 0)):
+        plain = str(exact.get("plainLyrics") or "").strip()
+        if plain:
+            return plain
+    qtitle = clean_lyrics_title(title) or title
+    for params in (
+        {"artist_name": artist, "track_name": qtitle},
+        {"q": qtitle},
+    ):
+        try:
+            items = getter("https://lrclib.net/api/search?" + urlencode(params)) or []
+        except Exception:
+            continue
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if isinstance(item, dict) and _lrclib_plain_accept(
+                item, artist, title, int(duration_s or 0)
+            ):
+                plain = str(item.get("plainLyrics") or "").strip()
+                if plain:
+                    return plain
+    return ""
+
+
+LYRICS_OVH_URL = "https://api.lyrics.ovh/v1"
+
+
+def parse_lyrics_ovh(payload) -> str:
+    """Текст из ответа lyrics.ovh (или пусто при ошибке формата)."""
+    if not isinstance(payload, dict):
+        return ""
+    return str(payload.get("lyrics") or "").strip()
+
+
+def lookup_lyrics_ovh(artist: str, title: str, get_json=http_get_json) -> str:
+    """Последний фолбэк: plain-текст с lyrics.ovh по артисту и очищенному названию."""
+    from urllib.parse import quote
+
+    artist = str(artist or "").strip()
+    title = clean_lyrics_title(title or "")
+    if not artist or not title:
+        return ""
+    url = f"{LYRICS_OVH_URL}/{quote(artist)}/{quote(title)}"
+    try:
+        return parse_lyrics_ovh(get_json(url))
+    except Exception:
+        return ""
 
 
 def has_network(timeout: float = 1.5) -> bool:
@@ -8241,21 +8371,41 @@ class WaveSourceWrapper:
 class LrcLibWorker(QThread):
     """Ищет синхронизированный текст в LRCLIB."""
 
-    finished = pyqtSignal(object)  # (video_id, list[(сек, строка)])
+    finished = pyqtSignal(object)  # (video_id, timed_lines, plain_text)
 
-    def __init__(self, video_id: str, artist: str, title: str, duration_s: int) -> None:
+    def __init__(
+        self,
+        video_id: str,
+        artist: str,
+        title: str,
+        duration_s: int,
+        allow_plain: bool = False,
+    ) -> None:
         super().__init__()
         self.video_id = video_id
         self.artist = artist
         self.title = title
         self.duration_s = duration_s
+        self.allow_plain = allow_plain
 
     def run(self) -> None:
+        lines: list = []
+        plain = ""
         try:
             lines = lookup_lrclib(self.artist, self.title, self.duration_s)
         except Exception:
             lines = []
-        self.finished.emit((self.video_id, lines))
+        if not lines and self.allow_plain:
+            try:
+                plain = lookup_lrclib_plain(self.artist, self.title, self.duration_s)
+            except Exception:
+                plain = ""
+            if not plain:
+                try:
+                    plain = lookup_lyrics_ovh(self.artist, self.title)
+                except Exception:
+                    plain = ""
+        self.finished.emit((self.video_id, lines, plain))
 
 
 class WaveWorker(QThread):
@@ -17973,13 +18123,20 @@ class MusicWidget(QMainWindow):
     def _load_lyrics(self, video_id: str) -> None:
         if self._lyrics_screen is None:
             return
-        if not video_id:
-            self._lyrics_screen.set_lyrics(
-                "", [], message="Текст доступен только для YouTube Music"
-            )
-            return
-        if not self.service.available():
-            self._lyrics_screen.set_lyrics("", [], message="ytmusicapi не установлен")
+        if not video_id or not self.service.available():
+            # не-YouTube трек или нет ytmusicapi: LRCLIB/lyrics.ovh по метаданным
+            song = self.current_song
+            if song is not None and song.artists and song.title:
+                self._lyrics_screen.set_lyrics("", [], message="Загрузка текста…")
+                self._start_lrclib(song, allow_plain=True)
+            elif not video_id:
+                self._lyrics_screen.set_lyrics(
+                    "", [], message="Текст доступен только для YouTube Music"
+                )
+            else:
+                self._lyrics_screen.set_lyrics(
+                    "", [], message="ytmusicapi не установлен"
+                )
             return
         self._lyrics_worker = LyricsWorker(self.service, video_id)
         self._lyrics_worker.finished.connect(self._on_lyrics_loaded)
@@ -17994,7 +18151,7 @@ class MusicWidget(QMainWindow):
             return
         if isinstance(data, Exception) or data is None:
             self._lyrics_screen.set_lyrics("", [], message="Текст не найден")
-            self._start_lrclib(self.current_song)
+            self._start_lrclib(self.current_song, allow_plain=True)
             return
         timed = data.get("timed", [])
         self._lyrics_screen.set_lyrics(data.get("plain", ""), timed)
@@ -18002,29 +18159,33 @@ class MusicWidget(QMainWindow):
             # нет таймингов - ищем синхронизированный текст в LRCLIB
             self._start_lrclib(self.current_song)
 
-    def _start_lrclib(self, song: Song) -> None:
+    def _start_lrclib(self, song: Song, allow_plain: bool = False) -> None:
         if not song.artists or not song.title:
             return
         duration_s = duration_to_ms(song.duration) // 1000
         self._lrclib_worker = LrcLibWorker(
-            song.video_id, song.artists, song.title, duration_s
+            song.video_id, song.artists, song.title, duration_s, allow_plain=allow_plain
         )
         self._lrclib_worker.finished.connect(self._on_lrclib_loaded)
         self._track_worker(self._lrclib_worker)
         self._lrclib_worker.start()
 
     def _on_lrclib_loaded(self, result) -> None:
-        video_id, lines = result
+        video_id, lines = result[0], result[1]
+        plain_fallback = result[2] if len(result) > 2 else ""
         if (
-            not lines
-            or self.current_song is None
+            self.current_song is None
             or self.current_song.video_id != video_id
             or self._lyrics_screen is None
         ):
             return
-        plain = "\n".join(text for _, text in lines)
-        self._lyrics_screen.set_lyrics(plain, lines)
-        log_video(f"lrclib synced lyrics: {len(lines)} lines")
+        if lines:
+            plain = "\n".join(text for _, text in lines)
+            self._lyrics_screen.set_lyrics(plain, lines)
+            log_video(f"lrclib synced lyrics: {len(lines)} lines")
+        elif plain_fallback:
+            self._lyrics_screen.set_lyrics(plain_fallback, [])
+            log_video("lyrics plain fallback shown")
 
     def _start_envelope(self, video_id: str, path: str) -> None:
         if self._lyrics_screen is None:

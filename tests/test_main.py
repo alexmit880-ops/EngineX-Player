@@ -5694,3 +5694,113 @@ def test_is_youtube_video_id():
     assert not main.is_youtube_video_id("dQw4w9WgXcQ!")
     assert not main.is_youtube_video_id("tv:http://x.y/z")
     assert not main.is_youtube_video_id("")
+
+
+# ---------------- Фолбэки текста: LRCLIB plain + lyrics.ovh ----------------
+
+
+def test_clean_lyrics_title():
+    assert main.clean_lyrics_title("Song (Official Music Video)") == "Song"
+    assert main.clean_lyrics_title("Song [HD]") == "Song"
+    assert main.clean_lyrics_title("Song - Official Audio") == "Song"
+    assert main.clean_lyrics_title("Video Games") == "Video Games"
+    assert main.clean_lyrics_title("") == ""
+
+
+def test_parse_lyrics_ovh():
+    assert main.parse_lyrics_ovh({"lyrics": "la\nla"}) == "la\nla"
+    assert main.parse_lyrics_ovh({"error": "No lyrics found"}) == ""
+    assert main.parse_lyrics_ovh([1, 2]) == ""
+    assert main.parse_lyrics_ovh(None) == ""
+
+
+def test_lookup_lyrics_ovh_fake_getter():
+    seen = []
+
+    def getter(url):
+        seen.append(url)
+        return {"lyrics": "hello"}
+
+    assert (
+        main.lookup_lyrics_ovh("The Artist", "Song (Official Video)", get_json=getter)
+        == "hello"
+    )
+    assert "The%20Artist" in seen[0] and "Song" in seen[0]
+
+    def boom(_url):
+        raise RuntimeError("404")
+
+    assert main.lookup_lyrics_ovh("A", "T", get_json=boom) == ""
+    calls = []
+    assert main.lookup_lyrics_ovh("", "T", get_json=lambda u: calls.append(u)) == ""
+    assert calls == []
+
+
+def _lrclib_item(**over):
+    item = {
+        "artistName": "The Artist",
+        "trackName": "Song",
+        "duration": 182,
+        "syncedLyrics": "[00:01.00] timed line",
+        "plainLyrics": "plain line one\nplain line two",
+    }
+    item.update(over)
+    return item
+
+
+def test_lookup_lrclib_plain_exact_and_mismatch():
+    getter = lambda _url: _lrclib_item()
+    assert main.lookup_lrclib_plain("The Artist", "Song", 180, get_json=getter) == (
+        "plain line one\nplain line two"
+    )
+    # чужое название - отказ; поиск (тоже getter) вернёт тот же чужой элемент
+    getter_bad = lambda _url: _lrclib_item(trackName="Other")
+    assert (
+        main.lookup_lrclib_plain("The Artist", "Song", 180, get_json=getter_bad) == ""
+    )
+    # длительность далеко за пределами ±5 с - отказ
+    getter_dur = lambda _url: _lrclib_item(duration=300)
+    assert (
+        main.lookup_lrclib_plain("The Artist", "Song", 180, get_json=getter_dur) == ""
+    )
+
+    def boom(_url):
+        raise RuntimeError("net")
+
+    assert main.lookup_lrclib_plain("The Artist", "Song", 180, get_json=boom) == ""
+
+
+def test_lookup_lrclib_plain_search_fallback():
+    def getter(url):
+        if "/api/get?" in url:
+            raise RuntimeError("404")
+        return [_lrclib_item()]
+
+    assert main.lookup_lrclib_plain("The Artist", "Song", 182, get_json=getter) == (
+        "plain line one\nplain line two"
+    )
+
+
+def test_lookup_lrclib_exact_synced_hit():
+    getter = lambda _url: _lrclib_item()
+    lines = main.lookup_lrclib("The Artist", "Song", 182, get_json=getter)
+    assert lines == [(1.0, "timed line")]
+
+
+def test_lrclib_plain_accept_boundaries():
+    assert main._lrclib_plain_accept(
+        _lrclib_item(), "The Artist", "Song (Official Video)", 180
+    )
+    assert main._lrclib_plain_accept(
+        _lrclib_item(duration=186), "The Artist", "Song", 182
+    )
+    assert main._lrclib_plain_accept(
+        _lrclib_item(duration=187), "The Artist", "Song", 182
+    )
+    assert not main._lrclib_plain_accept(
+        _lrclib_item(duration=188), "The Artist", "Song", 182
+    )
+    assert not main._lrclib_plain_accept(
+        _lrclib_item(artistName="Someone Else"), "The Artist", "Song", 182
+    )
+    assert main._lrclib_plain_accept(_lrclib_item(), "The Artist", "Song", 0)
