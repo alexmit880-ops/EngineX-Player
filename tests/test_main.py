@@ -5506,9 +5506,14 @@ def test_load_hls_uses_audio_file_option(monkeypatch):
     assert eng._audio_via_option is True
     sent.clear()
     eng.load("https://example.com/v.mp4", audio_source="https://audio/y")
-    load_cmds = [c for c, _r in sent if c and c[0] == "loadfile"]
+    cmds = [c for c, _r in sent]
+    load_cmds = [c for c in cmds if c and c[0] == "loadfile"]
     assert load_cmds == [["loadfile", "https://example.com/v.mp4", "replace"]]
-    assert eng._audio_via_option is False
+    # прямые URL — так же через audio-file до loadfile (без гонки audio-add)
+    assert eng._audio_via_option is True
+    assert cmds.index(["set_property", "audio-file", "https://audio/y"]) < cmds.index(
+        load_cmds[0]
+    )
 
 
 def test_stream_retry_evicts_cached_urls(monkeypatch):

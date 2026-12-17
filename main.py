@@ -9567,18 +9567,18 @@ class SongListWidget(NoChainList):
         return list(self._songs)
 
     def _delete_rows(self) -> None:
-        """Удаляет виджеты строк перед очисткой: QListWidget.clear() виджеты из
+        """Убирает виджеты строк перед очисткой: QListWidget.clear() виджеты из
         setItemWidget не удаляет — каждый rebuild (фильтр/сортировка) иначе
         оставляет сирот-детей во вьюпорте (bench: +320 объектов и +2.3 МБ
-        за цикл переключения фильтра)."""
-        from PyQt6 import sip
-
+        за цикл переключения фильтра). Удаление отложенное (deleteLater):
+        немедленный sip.delete мог застать виджет в paint/hover-событии."""
         for index in range(self.count()):
             widget = self.itemWidget(self.item(index))
             if widget is not None:
+                widget.blockSignals(True)
                 widget.hide()
                 widget.setParent(None)
-                sip.delete(widget)
+                widget.deleteLater()
 
     def clear(self) -> None:  # type: ignore[override]
         self._songs = []
@@ -9833,6 +9833,13 @@ class SeedListWidget(QListWidget):
     """Список выбранных затравок радио."""
 
     def set_seeds(self, seeds: list[RadioSeed]) -> None:
+        for index in range(self.count()):
+            widget = self.itemWidget(self.item(index))
+            if widget is not None:
+                widget.blockSignals(True)
+                widget.hide()
+                widget.setParent(None)
+                widget.deleteLater()
         self.clear()
         for seed in seeds:
             kind = {
@@ -10629,6 +10636,7 @@ class MpvEngine(QObject):
             idle_timer.stop()
         self._audio_gen = getattr(self, "_audio_gen", 0) + 1
         self._audio_retries = 0
+        self._audio_via_option = bool(audio_source and not append)
         header_list = [str(header) for header in (headers or [])]
         has_ua = any(h.lower().startswith("user-agent:") for h in header_list)
         has_ref = any(
@@ -10642,6 +10650,15 @@ class MpvEngine(QObject):
             if not has_ref and self._custom_referrer:
                 self._send(["set_property", "referrer", self._default_referrer])
                 self._custom_referrer = False
+            # глобальное audio-file не должно переезжать на следующий файл:
+            # иначе mpv подцепит чужой (уже мёртвый) внешний аудиопоток
+            self._send(
+                [
+                    "set_property",
+                    "audio-file",
+                    audio_source if self._audio_via_option else "",
+                ]
+            )
         if header_list:
             extra = []
             for header in header_list:
@@ -10680,18 +10697,11 @@ class MpvEngine(QObject):
         self._send(["observe_property", 19, "estimated-frame-count"])
         self._pending_audio = audio_source or ""
         self._current_source = source
-        # HLS-манифест: audio-add по IPC после загрузки может молча не
-        # подцепиться (проверено на логе 09:22/09:36), а опции loadfile
-        # mpv игнорирует. Работает глобальное свойство audio-file,
-        # выставленное ДО loadfile (как --audio-file в CLI). Для прямых
-        # URL остаётся audio-add после file-loaded.
-        self._audio_via_option = bool(
-            audio_source
-            and not append
-            and ("manifest.googlevideo.com" in source or ".m3u8" in source)
-        )
-        if self._audio_via_option:
-            self._send(["set_property", "audio-file", audio_source])
+        # Аудио отдельным потоком всегда идёт через глобальное свойство
+        # audio-file, выставленное ДО loadfile (как --audio-file в CLI):
+        # audio-add после file-loaded мог молча не подцепиться, а опции
+        # loadfile mpv игнорирует. Проверка _verify_audio — страховочная
+        # сетка: retry добавит audio-add, если дорожка не появилась.
         command = ["loadfile", source, "append" if append else "replace"]
         self._send(command)
 
@@ -19636,8 +19646,12 @@ class MusicWidget(QMainWindow):
             self._apply_ryd_text(video_id, compact)
 
     def _guard_foreign_audio(self) -> None:
-        """Защита от «фоновой песни»: пока мы играем, глушим чужие mpv-движки,
-        осиротевшие mpv (в т.ч. probe) и чужие экземпляры приложения.
+        """Защита от «фоновой песни»: пока мы играем, глушим чужие mpv-движки
+        и осиротевшие mpv (в т.ч. probe).
+
+        Чужие экземпляры приложения целиком не убиваем: второй экземпляр
+        (установленный и из dist) сам разберётся с одинарным запуском, а
+        глушить нужно именно его mpv, что и делает проверка выше.
 
         Проверка не чаще раза в 5 с и только во время нашего воспроизведения.
         """
@@ -19680,16 +19694,6 @@ class MusicWidget(QMainWindow):
                     timeout=10,
                 )
                 log_video(f"foreign guard: killed mpv pid={pid}")
-            except Exception:
-                pass
-        for pid in _foreign_app_pids(_app_instance_rows(), own_pid, os.getppid()):
-            try:
-                subprocess.run(
-                    ["taskkill", "/PID", str(pid), "/F"],
-                    capture_output=True,
-                    timeout=10,
-                )
-                log_video(f"foreign guard: killed app instance pid={pid}")
             except Exception:
                 pass
 

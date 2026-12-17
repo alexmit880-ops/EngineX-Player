@@ -10,3 +10,8 @@ if str(PROJECT_ROOT) not in sys.path:
 
 # Используем offscreen-платформу Qt, чтобы тесты работали без дисплея
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+# Нативный краш виджет-теста должен давать читаемый стек, а не немой exit.
+import faulthandler
+
+faulthandler.enable()
