@@ -5564,9 +5564,12 @@ def test_merge_library_tombstone_removes_like():
 
 
 def test_merge_library_local_wins_ties():
+    # равенство меток: решает детерминированный ранг (like > dislike > none),
+    # одинаково с обеих сторон - копии устройств не расходятся
     local = {"youtube:a": _entry("like", "2026-01-01T10:00:00")}
     remote = {"youtube:a": _entry("none", "2026-01-01T10:00:00")}
     assert main.merge_library(local, remote)["youtube:a"]["state"] == "like"
+    assert main.merge_library(remote, local)["youtube:a"]["state"] == "like"
 
 
 def test_merge_library_ignores_invalid_entries():
@@ -5783,6 +5786,32 @@ def test_library_contract_sample():
     assert likes["youtube:contract003"]["state"] == "none"
     local = {"youtube:contract003": _entry("like", "2026-01-01T09:00:00")}
     assert main.merge_library(local, likes)["youtube:contract003"]["state"] == "none"
+
+
+def test_sync_refuses_future_version_file(tmp_path):
+    sync_dir = tmp_path / "onedrive"
+    sync_dir.mkdir()
+    path = sync_dir / main.SYNC_FILE_NAME
+    path.write_text(
+        '{"version": 2, "likes": {"youtube:a": {"state": "like", "ts": "2026-01-01T10:00:00"}}}',
+        encoding="utf-8",
+    )
+    before = path.read_bytes()
+    desktop = main.EventLog(tmp_path / "desktop.db")
+    result = main.sync_library_once(desktop, sync_dir)
+    assert result["ok"] is False
+    assert "версии 2" in result["reason"]
+    assert path.read_bytes() == before  # файл не перезаписан
+    assert main.library_state_from_db(desktop.path) == {}
+
+
+def test_merge_clamp_logs_future_ts(monkeypatch):
+    logged = []
+    monkeypatch.setattr(main, "log_video", logged.append)
+    local = {"youtube:a": _entry("like", "2000-01-01T00:00:00")}
+    remote = {"youtube:a": _entry("dislike", "2999-01-01T00:00:00")}
+    main.merge_library(local, remote)
+    assert any("clamped future ts" in line for line in logged)
 
 
 # ---------------- SponsorBlock ----------------

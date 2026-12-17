@@ -1,0 +1,133 @@
+<#
+.SYNOPSIS
+    Релиз EngineX Player: тесты -> сборка -> smoke -> установщик -> SHA-256 -> (опц.) публикация.
+
+.DESCRIPTION
+    Один скрипт выпуска. По умолчанию только собирает и проверяет; публикация на GitHub -
+    только с флагом -Publish. См. BUILD.md.
+
+.PARAMETER Version
+    Версия релиза. По умолчанию берётся из installer.iss (#define AppVersion).
+
+.PARAMETER Publish
+    Создать GitHub-релиз v<Version> с установщиком (gh CLI).
+
+.PARAMETER SkipTests
+    Пропустить pytest (не рекомендуется: гейт релиза).
+
+.PARAMETER AllowDirty
+    Не падать на грязном рабочем дереве git.
+
+.EXAMPLE
+    .\release.ps1
+    .\release.ps1 -Publish
+#>
+param(
+    [string]$Version,
+    [switch]$Publish,
+    [switch]$SkipTests,
+    [switch]$AllowDirty
+)
+$ErrorActionPreference = "Stop"
+Set-Location $PSScriptRoot
+
+if (-not $Version) {
+    $iss = Get-Content installer.iss -Raw
+    if ($iss -match '#define AppVersion "([^"]+)"') { $Version = $Matches[1] }
+    else { throw "AppVersion not found in installer.iss" }
+}
+Write-Host "=== EngineX Player release $Version ==="
+
+# --- чистое дерево -------------------------------------------------------------
+$dirty = git status --porcelain
+if ($dirty -and -not $AllowDirty) {
+    Write-Host $dirty
+    throw "Working tree is dirty (commit/stash, or use -AllowDirty)"
+}
+
+# --- тесты ---------------------------------------------------------------------
+if (-not $SkipTests) {
+    $deselect = @()
+    $qfile = "docs\TEST_QUARANTINE.txt"
+    if (Test-Path $qfile) {
+        foreach ($line in Get-Content $qfile) {
+            $t = $line.Trim()
+            if ($t -and -not $t.StartsWith("#")) {
+                $deselect += @("--deselect", $t.Split("|")[0].Trim())
+            }
+        }
+    }
+    New-Item -ItemType Directory -Force dist | Out-Null
+    Write-Host "--- pytest (quarantine excluded: $($deselect.Count / 2)) ---"
+    & .venv\Scripts\python.exe -m pytest -q @deselect 2>&1 | Tee-Object -FilePath "dist\release-tests-$Version.txt"
+    if ($LASTEXITCODE -ne 0) { throw "Tests failed - see dist\release-tests-$Version.txt" }
+} else {
+    Write-Warning "Tests skipped"
+}
+
+# --- чистая сборка -------------------------------------------------------------
+Remove-Item build -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item "dist\EngineX Player.exe", "dist\EngineX-Player-Setup.exe" -Force -ErrorAction SilentlyContinue
+
+# PyInstaller isolated-spawn workaround для uv-trampoline venv (см. BUILD.md).
+# Идемпотентно: применяем, только если ветка handle_list ещё на месте.
+$parentPy = ".venv\Lib\site-packages\PyInstaller\isolated\_parent.py"
+if (Test-Path $parentPy) {
+    $src = Get-Content $parentPy -Raw
+    if ($src -match "if os\.name != 'nt':") {
+        Copy-Item $parentPy "$parentPy.bak" -Force
+        $src = $src.Replace(
+            "if os.name != 'nt':",
+            "if True:  # patched for uv-trampoline venv (see BUILD.md)"
+        )
+        Set-Content $parentPy $src -Encoding utf8 -NoNewline
+        Write-Host "applied PyInstaller isolated-spawn patch (venv-local, .bak saved)"
+    }
+}
+
+Write-Host "--- PyInstaller ---"
+& .venv\Scripts\python.exe -m PyInstaller --noconfirm --onefile --windowed --name "EngineX Player" --collect-data ytmusicapi --distpath dist --workpath build --specpath . main.py
+if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
+
+# --- smoke ---------------------------------------------------------------------
+Write-Host "--- smoke ---"
+if (-not (Test-Path "docs\THIRD_PARTY_LICENSES.txt")) { throw "docs\THIRD_PARTY_LICENSES.txt missing" }
+$mpvOut = & .venv\Scripts\python.exe -c "import main; print(main._find_mpv() or '')"
+if (-not ($mpvOut | Select-String -SimpleMatch "mpv")) { throw "mpv not found by app (_find_mpv)" }
+Write-Host "mpv found"
+
+$exePath = (Resolve-Path "dist\EngineX Player.exe").Path
+Start-Process $exePath | Out-Null
+Start-Sleep -Seconds 12
+$wins = Get-CimInstance Win32_Process -Filter "Name='EngineX Player.exe'" |
+    Where-Object ExecutablePath -EQ $exePath
+$ok = $false
+foreach ($w in $wins) {
+    $g = Get-Process -Id $w.ProcessId -ErrorAction SilentlyContinue
+    if ($g -and $g.MainWindowTitle -eq "EngineX Player" -and $g.Responding) { $ok = $true }
+}
+$wins | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+if (-not $ok) { throw "Smoke failed: app window did not come up healthy" }
+Write-Host "smoke OK (window up, responding)"
+
+# --- установщик + хэш ----------------------------------------------------------
+Write-Host "--- Inno Setup ---"
+& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer.iss
+if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+$hash = (Get-FileHash "dist\EngineX-Player-Setup.exe" -Algorithm SHA256).Hash
+Write-Host "SHA256: $hash"
+
+if ($Publish) {
+    $notes = "dist\release-notes-$Version.md"
+    @"
+## EngineX Player $Version
+
+SHA-256: ``$hash``
+
+Проверка в PowerShell: ``certutil -hashfile EngineX-Player-Setup.exe SHA256``
+"@ | Set-Content $notes -Encoding utf8
+    gh release create "v$Version" "dist\EngineX-Player-Setup.exe" --title "EngineX Player $Version" --notes-file $notes
+    if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+    Write-Host "published v$Version"
+}
+Write-Host "=== done: dist\EngineX-Player-Setup.exe ($hash) ==="

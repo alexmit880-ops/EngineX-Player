@@ -14219,7 +14219,7 @@ def library_state_from_db(db_path) -> dict[str, dict]:
 
 def _clamp_future_ts(ts: str, now_dt) -> str:
     """Метку из далёкого будущего (сильно рассинхронизированные часы) поджимаем к now,
-    иначе одно skew-устройство навсегда выигрывало бы все слияния."""
+    иначе одно skew-устройство навсегда выигрывало бы все слияния. Срабатывание логируем."""
     import datetime
 
     try:
@@ -14227,15 +14227,33 @@ def _clamp_future_ts(ts: str, now_dt) -> str:
     except ValueError:
         return ts
     if moment > now_dt + datetime.timedelta(days=1):
-        return now_dt.isoformat(timespec="seconds")
+        clamped = now_dt.isoformat(timespec="seconds")
+        log_video(f"sync: clamped future ts {ts} -> {clamped}")
+        return clamped
     return ts
+
+
+def _sync_entry_rank(entry: dict) -> tuple:
+    """Детерминированный ранг записи для ничьих по времени: кортеж не зависит
+    от того, локальная запись или удалённая, поэтому оба устройства выберут
+    одинаковую запись при равных метках."""
+    rank = {"none": 0, "dislike": 1, "like": 2}.get(str(entry.get("state") or ""), 0)
+    return (
+        str(entry.get("ts") or ""),
+        rank,
+        str(entry.get("title") or ""),
+        str(entry.get("artist") or ""),
+        str(entry.get("source") or ""),
+        str(entry.get("kind") or ""),
+        str(entry.get("tags") or ""),
+    )
 
 
 def merge_library(local: dict, remote: dict) -> dict[str, dict]:
     """Слияние по времени записи (LWW): побеждает более свежее состояние.
 
-    При равных метках времени побеждает локальное — результат стабилен
-    на каждом устройстве.
+    При равных метках времени решает детерминированный ранг записи
+    (_sync_entry_rank), одинаковый на всех устройствах, — без расхождений копий.
     """
     import datetime
 
@@ -14248,7 +14266,7 @@ def merge_library(local: dict, remote: dict) -> dict[str, dict]:
                 continue
             item["ts"] = _clamp_future_ts(item["ts"], now_dt)
             old = merged.get(str(track_id))
-            if old is None or item["ts"] >= old["ts"]:
+            if old is None or _sync_entry_rank(item) >= _sync_entry_rank(old):
                 merged[str(track_id)] = item
     return merged
 
@@ -14306,12 +14324,33 @@ def apply_library_state(events: "EventLog", merged: dict[str, dict]) -> int:
     return applied
 
 
+def _sync_file_version(path) -> Optional[int]:
+    """Версия формата в файле синхронизации (None - файла нет или он не читается)."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, dict) and isinstance(data.get("version"), int):
+        return int(data["version"])
+    return None
+
+
 def sync_library_once(events: "EventLog", sync_dir=None) -> dict:
     """Сливает локальное избранное с общим файлом в папке OneDrive."""
     folder = Path(sync_dir) if sync_dir else default_sync_dir()
     if folder is None:
         return {"ok": False, "reason": "onedrive не найден", "applied": 0, "likes": 0}
     path = folder / SYNC_FILE_NAME
+    # Файл будущей версии формата не трогаем вообще: ни чтения слиянием, ни перезаписи.
+    future_version = _sync_file_version(path)
+    if future_version is not None and future_version > SYNC_VERSION:
+        return {
+            "ok": False,
+            "reason": f"файл синхронизации версии {future_version}: обновите приложение",
+            "applied": 0,
+            "likes": 0,
+            "conflicts": 0,
+        }
     remote = read_sync_library(path)
     conflict_likes, conflict_count = read_sync_conflicts(folder)
     if conflict_likes:
