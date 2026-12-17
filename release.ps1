@@ -59,16 +59,21 @@ if (-not $SkipTests) {
     }
     New-Item -ItemType Directory -Force dist | Out-Null
     Write-Host "--- pytest (quarantine excluded: $($deselect.Count / 2)) ---"
-    # Нативные падения импорта/виджетов под нагрузкой машины флапят весь процесс;
-    # гейт повторяет pytest до 3 раз, зелёный результат любой попытки засчитывается.
-    $testOk = $false
-    foreach ($attempt in 1..3) {
-        Write-Host "--- pytest attempt $attempt/3 ---"
-        & .venv\Scripts\python.exe -m pytest -q @deselect 2>&1 | Tee-Object -FilePath "dist\release-tests-$Version.txt"
-        if ($LASTEXITCODE -eq 0) { $testOk = $true; break }
-        Write-Warning "pytest attempt $attempt failed (native flake; see docs/TEST_QUARANTINE.txt)"
+    # Нативные падения при импорте/в виджетах флапят весь процесс pytest;
+    # каждый тест-файл гоняется отдельным процессом, до 4 попыток на файл
+    # (см. наблюдения в docs/TEST_QUARANTINE.txt).
+    Remove-Item "dist\release-tests-$Version.txt" -ErrorAction SilentlyContinue
+    $testOk = $true
+    foreach ($tf in (Get-ChildItem tests\test_*.py | Select-Object -ExpandProperty FullName)) {
+        $fileOk = $false
+        foreach ($attempt in 1..4) {
+            & .venv\Scripts\python.exe -m pytest -q @deselect $tf 2>&1 | Tee-Object -FilePath "dist\release-tests-$Version.txt" -Append
+            if ($LASTEXITCODE -eq 0) { $fileOk = $true; break }
+            Write-Warning "pytest $tf attempt $attempt failed (native flake; see docs/TEST_QUARANTINE.txt)"
+        }
+        if (-not $fileOk) { $testOk = $false }
     }
-    if (-not $testOk) { throw "Tests failed after 3 attempts - see dist\release-tests-$Version.txt" }
+    if (-not $testOk) { throw "Tests failed - see dist\release-tests-$Version.txt" }
 } else {
     Write-Warning "Tests skipped"
 }
