@@ -1048,7 +1048,9 @@ def test_resolve_radio_url_pls(monkeypatch):
     class FakeResp:
         text = "[playlist]\nFile1=http://stream.example.com/live\nTitle=Test\n"
 
-    monkeypatch.setattr(main.requests, "get", lambda *args, **kwargs: FakeResp())
+    monkeypatch.setattr(
+        main.requests.Session, "get", lambda *args, **kwargs: FakeResp()
+    )
     assert (
         main.resolve_radio_url("http://example.com/station.pls")
         == "http://stream.example.com/live"
@@ -1117,7 +1119,9 @@ class _FakeRadioResponse:
 def test_probe_station_ok(monkeypatch):
     """Станция с аудио-потоком считается живой."""
     monkeypatch.setattr(
-        main.requests, "get", lambda *a, **k: _FakeRadioResponse(200, "audio/mpeg")
+        main.requests.Session,
+        "get",
+        lambda *a, **k: _FakeRadioResponse(200, "audio/mpeg"),
     )
     assert main.probe_station("http://x/stream") is True
 
@@ -1125,7 +1129,7 @@ def test_probe_station_ok(monkeypatch):
 def test_probe_station_dead(monkeypatch):
     """Станция с ошибкой HTTP считается мёртвой."""
     monkeypatch.setattr(
-        main.requests, "get", lambda *a, **k: _FakeRadioResponse(404, "")
+        main.requests.Session, "get", lambda *a, **k: _FakeRadioResponse(404, "")
     )
     assert main.probe_station("http://x/dead") is False
 
@@ -1133,7 +1137,9 @@ def test_probe_station_dead(monkeypatch):
 def test_probe_station_rejects_html(monkeypatch):
     """HTML-страница вместо потока - не станция."""
     monkeypatch.setattr(
-        main.requests, "get", lambda *a, **k: _FakeRadioResponse(200, "text/html")
+        main.requests.Session,
+        "get",
+        lambda *a, **k: _FakeRadioResponse(200, "text/html"),
     )
     assert main.probe_station("http://x/page") is False
 
@@ -1144,7 +1150,7 @@ def test_probe_station_handles_network_error(monkeypatch):
     def boom(*args, **kwargs):
         raise main.requests.ConnectionError("no net")
 
-    monkeypatch.setattr(main.requests, "get", boom)
+    monkeypatch.setattr(main.requests.Session, "get", boom)
     assert main.probe_station("http://x/stream") is False
 
 
@@ -1686,7 +1692,9 @@ def test_video_canvas_draws_frame(qapp):
 def test_ensure_ffmpeg_uses_existing(monkeypatch):
     """Если ffmpeg уже есть, скачивание не запускается."""
     monkeypatch.setattr(main, "_find_ffmpeg", lambda: r"C:\ffmpeg\bin")
-    monkeypatch.setattr(main.requests, "get", lambda *a, **k: pytest.fail("download"))
+    monkeypatch.setattr(
+        main.requests.Session, "get", lambda *a, **k: pytest.fail("download")
+    )
     assert main.ensure_ffmpeg() == r"C:\ffmpeg\bin"
 
 
@@ -2199,7 +2207,7 @@ def test_lookup_lrclib(monkeypatch):
                 },
             ]
 
-    monkeypatch.setattr(main.requests, "get", lambda *a, **k: Response())
+    monkeypatch.setattr(main.requests.Session, "get", lambda *a, **k: Response())
     assert main.lookup_lrclib("A", "T", 100) == [(1.0, "Раз"), (3.0, "Два")]
     assert main.lookup_lrclib("", "T") == []
     # чужая длительность - отказ даже при совпадшем артисте
@@ -2711,7 +2719,7 @@ def test_archive_search_parses(monkeypatch):
                 }
             }
 
-    monkeypatch.setattr(main.requests, "get", lambda *a, **k: Response())
+    monkeypatch.setattr(main.requests.Session, "get", lambda *a, **k: Response())
     results = main.archive_search("jazz")
     assert results == [
         {"identifier": "item1", "title": "T1", "creator": "A, B"},
@@ -2943,7 +2951,7 @@ def test_probe_stream_url(monkeypatch):
         def close(self):
             pass
 
-    monkeypatch.setattr(main.requests, "get", lambda *a, **k: Response())
+    monkeypatch.setattr(main.requests.Session, "get", lambda *a, **k: Response())
     assert main.probe_stream_url("http://x/stream") is True
     assert main.probe_stream_url("udp://239.0.0.1:1234") is False
     Response.status_code = 403
@@ -2952,7 +2960,7 @@ def test_probe_stream_url(monkeypatch):
     def boom(*a, **k):
         raise OSError("network")
 
-    monkeypatch.setattr(main.requests, "get", boom)
+    monkeypatch.setattr(main.requests.Session, "get", boom)
     assert main.probe_stream_url("http://x/stream") is False
 
 
@@ -2979,7 +2987,9 @@ def test_probe_stream_url_follows_hls(monkeypatch):
         ),
         "http://x/seg.ts": Response(200, b"\x47" * 32, {"Content-Type": "video/mp2t"}),
     }
-    monkeypatch.setattr(main.requests, "get", lambda url, **k: pages[url])
+    monkeypatch.setattr(
+        main.requests.Session, "get", lambda _self, url, **k: pages[url]
+    )
     assert main.probe_stream_url("http://x/master.m3u8") is True
     pages["http://x/seg.ts"] = Response(502, b"Bad Gateway")
     assert main.probe_stream_url("http://x/master.m3u8") is False
@@ -2996,7 +3006,7 @@ def test_probe_stream_url_rejects_html(monkeypatch):
         def close(self):
             pass
 
-    monkeypatch.setattr(main.requests, "get", lambda *a, **k: Response())
+    monkeypatch.setattr(main.requests.Session, "get", lambda *a, **k: Response())
     assert main.probe_stream_url("http://x/stream") is False
 
 
@@ -3052,7 +3062,7 @@ def test_archive_audio_error(monkeypatch):
         def close(self):
             pass
 
-    monkeypatch.setattr(main.requests, "get", lambda *a, **k: Response())
+    monkeypatch.setattr(main.requests.Session, "get", lambda *a, **k: Response())
     assert "401" in main.archive_audio_error("http://x")
     Response.status_code = 200
     assert main.archive_audio_error("http://x") == ""
@@ -3060,7 +3070,7 @@ def test_archive_audio_error(monkeypatch):
     def boom(*a, **k):
         raise OSError("no net")
 
-    monkeypatch.setattr(main.requests, "get", boom)
+    monkeypatch.setattr(main.requests.Session, "get", boom)
     assert main.archive_audio_error("http://x") == ""
 
 
@@ -3407,7 +3417,7 @@ def test_measure_speed_bps(monkeypatch):
             for _ in range(4):
                 yield b"x" * 1000
 
-    monkeypatch.setattr(main.requests, "get", lambda *a, **k: Resp())
+    monkeypatch.setattr(main.requests.Session, "get", lambda *a, **k: Resp())
     speed = main.measure_speed_bps("http://x", duration=999, max_bytes=4000)
     assert speed > 0
 
@@ -3418,7 +3428,7 @@ def test_measure_speed_bps_network_error(monkeypatch):
     def boom(*args, **kwargs):
         raise main.requests.ConnectionError("no net")
 
-    monkeypatch.setattr(main.requests, "get", boom)
+    monkeypatch.setattr(main.requests.Session, "get", boom)
     assert main.measure_speed_bps("http://x") == 0.0
 
 
@@ -5550,7 +5560,7 @@ def test_captions_cooldown_after_429(monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("429 Client Error: Too Many Requests")
 
-    monkeypatch.setattr(main.requests, "get", boom)
+    monkeypatch.setattr(main.requests.Session, "get", boom)
     assert main._prepare_captions({}, "vid1") == ""
     assert main._CAPTIONS_COOLDOWN_UNTIL > _time.time() + 60
     # в кулдауне pick_subtitle даже не вызывается
