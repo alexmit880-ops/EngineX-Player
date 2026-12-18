@@ -1391,7 +1391,7 @@ class ThumbnailLoader(QObject):
                     # сеть бывает нестабильной: несколько попыток вместо одной
                     for attempt in range(3):
                         try:
-                            response = requests.get(url, timeout=(5, 10))
+                            response = http_session().get(url, timeout=(5, 10))
                             response.raise_for_status()
                             image = QImage.fromData(response.content)
                             if not image.isNull():
@@ -1481,7 +1481,7 @@ def radio_stations_url(country: str = "", limit: int = 100) -> str:
 
 def fetch_radio_stations(limit: int = 100, country: str = "") -> list[dict]:
     """Бесплатный каталог интернет-радио (radio-browser, без ключей)."""
-    resp = requests.get(
+    resp = http_session().get(
         radio_stations_url(country, limit),
         headers={"User-Agent": "YouTubeMusicWidget/1.0"},
         timeout=15,
@@ -1508,7 +1508,7 @@ def probe_station(url: str, timeout: float = 5) -> bool:
     """Проверяет, что станция реально отдаёт аудио."""
     try:
         direct = resolve_radio_url(url)
-        resp = requests.get(
+        resp = http_session().get(
             direct,
             stream=True,
             timeout=(3, timeout),
@@ -1768,7 +1768,7 @@ def parse_rutube_results(data, limit: int = 15) -> list["Song"]:
 
 def rutube_search(query: str, limit: int = 15) -> list["Song"]:
     """Поиск на Rutube через открытый API (без ключей и аккаунта)."""
-    response = requests.get(
+    response = http_session().get(
         "https://rutube.ru/api/search/video/",
         params={"query": query, "limit": int(limit)},
         headers={"User-Agent": "Mozilla/5.0"},
@@ -1848,7 +1848,7 @@ def rutube_categories() -> list[dict]:
     При сбое сети/формата отдаётся кэш последнего успешного ответа."""
     cache_path = _app_data_dir() / "picks_cache_rutube_categories.json"
     try:
-        response = requests.get(
+        response = http_session().get(
             "https://rutube.ru/api/video/category/",
             params={"format": "json", "client": "wdp"},
             headers={"User-Agent": "Mozilla/5.0"},
@@ -1882,7 +1882,7 @@ def rutube_categories() -> list[dict]:
 
 def rutube_category_songs(category_id: str, limit: int = 30) -> list["Song"]:
     """Видео одной категории Rutube."""
-    response = requests.get(
+    response = http_session().get(
         f"https://rutube.ru/api/video/category/{category_id}/",
         params={"format": "json", "client": "wdp", "page": 1},
         headers={"User-Agent": "Mozilla/5.0"},
@@ -2706,7 +2706,7 @@ class CoverLoader(QThread):
         image = None
         for url in urls:
             try:
-                resp = requests.get(url, timeout=8)
+                resp = http_session().get(url, timeout=8)
                 resp.raise_for_status()
                 img = Image.open(BytesIO(resp.content)).convert("RGB")
                 img = img.resize((self.size, self.size), Image.LANCZOS)
@@ -2754,14 +2754,17 @@ def ensure_ffmpeg() -> Optional[str]:
 
         folder.mkdir(parents=True, exist_ok=True)
         expected = (
-            requests.get(_FFMPEG_SHA_URL, timeout=(10, 30))
+            http_session()
+            .get(_FFMPEG_SHA_URL, timeout=(10, 30))
             .text.strip()
             .split()[0]
             .lower()
         )
         part = folder.parent / "ffmpeg.zip.part"
         digest = hashlib.sha256()
-        with requests.get(_FFMPEG_ZIP_URL, stream=True, timeout=(10, 60)) as response:
+        with http_session().get(
+            _FFMPEG_ZIP_URL, stream=True, timeout=(10, 60)
+        ) as response:
             response.raise_for_status()
             with open(part, "wb") as handle:
                 for chunk in response.iter_content(1024 * 1024):
@@ -3072,9 +3075,27 @@ def clean_media_title(name: str) -> str:
     return text or name
 
 
+_HTTP_LOCAL = threading.local()
+
+
+def http_session() -> requests.Session:
+    """Сессия на поток: переиспользование соединений убирает повторные
+    TLS-рукопожатия и загрузку сертификатов на каждый запрос."""
+    sess = getattr(_HTTP_LOCAL, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(
+            pool_connections=4, pool_maxsize=8, max_retries=0
+        )
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        _HTTP_LOCAL.session = sess
+    return sess
+
+
 def http_get_json(url: str, headers: Optional[dict] = None):
     """GET JSON с таймаутами (сеть - только в воркерах)."""
-    response = requests.get(url, headers=headers or {}, timeout=(8, 20))
+    response = http_session().get(url, headers=headers or {}, timeout=(8, 20))
     response.raise_for_status()
     return response.json()
 
@@ -3870,7 +3891,7 @@ def lookup_lrclib(artist: str, title: str, duration_s: int = 0, get_json=None) -
     queries.append({"q": title})
     for params in queries:
         try:
-            response = requests.get(
+            response = http_session().get(
                 "https://lrclib.net/api/search",
                 params=params,
                 timeout=(8, 20),
@@ -5553,7 +5574,7 @@ def measure_speed_bps(
     start = time.monotonic()
     total = 0
     try:
-        with requests.get(
+        with http_session().get(
             url, stream=True, timeout=(5, 10), headers=headers or {}
         ) as resp:
             resp.raise_for_status()
@@ -6802,7 +6823,7 @@ def _prepare_captions(info: dict, video_id: str) -> str:
     if track is None:
         return ""
     try:
-        response = requests.get(
+        response = http_session().get(
             track["url"],
             headers=info.get("http_headers") or {},
             timeout=(10, 20),
@@ -7043,7 +7064,7 @@ def _invidious_hosts() -> list[str]:
     if _INVIDIOUS_HOSTS_CACHE is None:
         found: list[str] = []
         try:
-            resp = requests.get(
+            resp = http_session().get(
                 "https://api.invidious.io/instances.json",
                 headers={"User-Agent": _YT_UA},
                 timeout=(5, 10),
@@ -7091,7 +7112,7 @@ def _invidious_get(path: str, params: dict):
     """GET api/v1/<path> первого живого инстанса: (host, json) или (None, None)."""
     for host in _invidious_hosts():
         try:
-            resp = requests.get(
+            resp = http_session().get(
                 f"{host}/api/v1/{path}",
                 params=params,
                 headers={"User-Agent": _YT_UA},
@@ -7179,7 +7200,7 @@ def _invidious_data(video_id: str):
         data = None
         for attempt in range(3):
             try:
-                resp = requests.get(
+                resp = http_session().get(
                     f"{host}/api/v1/videos/{video_id}",
                     params={"local": "true"},
                     headers={"User-Agent": _YT_UA},
@@ -7288,7 +7309,7 @@ def _download_url_file(url: str, target: Path) -> bool:
         if offset:
             headers["Range"] = f"bytes={offset}-"
         try:
-            with requests.get(
+            with http_session().get(
                 current,
                 headers=headers,
                 stream=True,
@@ -7738,7 +7759,9 @@ def _probe_url(url: str, headers: dict, timeout, depth: int = 0) -> bool:
     from urllib.parse import urljoin
 
     try:
-        response = requests.get(url, headers=headers, timeout=timeout, stream=True)
+        response = http_session().get(
+            url, headers=headers, timeout=timeout, stream=True
+        )
     except Exception:
         return False
     try:
@@ -7997,7 +8020,7 @@ def archive_search(query: str, limit: int = 15) -> list[dict]:
         "page": 1,
         "output": "json",
     }
-    response = requests.get(
+    response = http_session().get(
         "https://archive.org/advancedsearch.php", params=params, timeout=(10, 20)
     )
     response.raise_for_status()
@@ -8089,7 +8112,7 @@ def archive_item_audio_urls(identifier: str) -> list[str]:
     """Все кандидаты-audio элемента Internet Archive (от крупного к мелкому)."""
     from urllib.parse import quote
 
-    response = requests.get(
+    response = http_session().get(
         f"https://archive.org/metadata/{identifier}", timeout=(10, 30)
     )
     response.raise_for_status()
@@ -8707,7 +8730,7 @@ class IptvLoadWorker(QThread):
     def run(self) -> None:
         try:
             if self.source.startswith(("http://", "https://")):
-                response = requests.get(self.source, timeout=(10, 30))
+                response = http_session().get(self.source, timeout=(10, 30))
                 response.raise_for_status()
                 text = response.text
             else:
@@ -8808,7 +8831,7 @@ class ArchiveSearchWorker(QThread):
 def archive_audio_error(url: str) -> str:
     """Проверяет доступность файла Archive: 401/403 = нужно войти в аккаунт."""
     try:
-        response = requests.get(
+        response = http_session().get(
             url, headers={"Range": "bytes=0-0"}, timeout=(5, 10), stream=True
         )
     except Exception:
@@ -9119,9 +9142,11 @@ def resolve_radio_url(url: str) -> str:
     if not any(ext in lowered for ext in (".pls", ".m3u")):
         return url
     try:
-        text = requests.get(
-            url, headers={"User-Agent": "YouTubeMusicWidget/1.0"}, timeout=10
-        ).text
+        text = (
+            http_session()
+            .get(url, headers={"User-Agent": "YouTubeMusicWidget/1.0"}, timeout=10)
+            .text
+        )
     except Exception:
         return url
     for line in text.splitlines():
@@ -9137,7 +9162,7 @@ class HttpAudioStream:
     """Файловый объект для потокового аудио (интернет-радио)."""
 
     def __init__(self, url: str) -> None:
-        self._resp = requests.get(
+        self._resp = http_session().get(
             resolve_radio_url(url),
             stream=True,
             timeout=(10, 30),
