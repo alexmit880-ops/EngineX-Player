@@ -5449,7 +5449,11 @@ def test_audio_verify_reply_retries_then_fails(monkeypatch):
     eng._handle(no_audio)
     assert exhausted == [3]
     assert failed == []
-    # refresh-шанс исчерпан без свежего URL: ещё цикл ретраев -> failed один раз
+    # refresh-шансы исчерпаны без свежего URL: ещё два цикла ретраев -> failed один раз
+    for _ in range(5):
+        eng._handle(no_audio)
+    assert exhausted == [3, 3]
+    assert failed == []
     for _ in range(5):
         eng._handle(no_audio)
     assert failed == ["mpv: аудио не загрузилось"]

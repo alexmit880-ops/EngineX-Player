@@ -10729,7 +10729,7 @@ class MpvEngine(QObject):
         # запасной компаньон с другого хоста (предзагружен в фоне) — сразу, без резолва
         alts = [
             u
-            for u in getattr(self, "_audio_alts", [])
+            for u in self.__dict__.get("_audio_alts", [])
             if u and u != self._pending_audio
         ]
         if alts:
@@ -10917,7 +10917,11 @@ class MpvEngine(QObject):
         """Запасные аудиопотоки (другие хосты): пробуем при exhaust основного."""
         clean = []
         for url in urls or []:
-            if url and url != getattr(self, "_pending_audio", "") and url not in clean:
+            if (
+                url
+                and url != self.__dict__.get("_pending_audio", "")
+                and url not in clean
+            ):
                 clean.append(url)
         self._audio_alts = clean
 
