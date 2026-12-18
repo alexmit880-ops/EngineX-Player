@@ -6836,6 +6836,34 @@ _YT_GOOD_VARIANT: Optional[str] = (
 # Мёртвые варианты с TTL: бот-стена и запертые куки временны, вариант
 # нельзя хоронить на всю сессию - через TTL пробуем снова.
 _YT_DEAD_VARIANTS: dict[str, float] = {}
+_DEAD_AUDIO_HOSTS: dict[str, float] = {}
+_DEAD_AUDIO_TTL = 600.0
+
+
+def _audio_url_host(url: str) -> str:
+    from urllib.parse import urlparse
+
+    try:
+        return urlparse(url or "").hostname or ""
+    except Exception:
+        return ""
+
+
+def note_dead_audio_host(url: str) -> None:
+    """Аудиокомпаньон на этом хосте не открылся: не выбираем его повторно."""
+    host = _audio_url_host(url)
+    if host:
+        _DEAD_AUDIO_HOSTS[host] = time.monotonic()
+
+
+def _audio_host_dead(url: str) -> bool:
+    host = _audio_url_host(url)
+    if not host:
+        return False
+    ts = _DEAD_AUDIO_HOSTS.get(host)
+    return ts is not None and time.monotonic() - ts < _DEAD_AUDIO_TTL
+
+
 _YT_DEAD_TTL = 300.0
 # Общий кэш extract_info по URL: параллельные пути одного трека
 # (стрим-резолв, видео-загрузка, префетч) не должны долбить yt-dlp повторно.
@@ -7524,6 +7552,9 @@ def resolve_stream_urls(
             for fut in done_futures:
                 try:
                     result = fut.result()
+                    if _audio_host_dead(result[1]) and pending:
+                        errors.append(f"{futures[fut]}: audio host dead")
+                        continue
                     cancel.set()  # проигравший поток останавливается на границе вариантов
                     return result
                 except Exception as exc:
@@ -19770,8 +19801,10 @@ class MusicWidget(QMainWindow):
         except Exception:
             pass
 
-    def _resolve_fresh_audio(self, song, apply_url) -> None:
+    def _resolve_fresh_audio(self, song, apply_url, dead_url: str = "") -> None:
         """Свежие ссылки потока; применяем только аудио (видео не трогаем)."""
+        if dead_url:
+            note_dead_audio_host(dead_url)
         cache = self.__dict__.get("_stream_url_cache")
         if cache:
             for key in [k for k in cache if k[0] == song.video_id]:
@@ -19804,14 +19837,18 @@ class MusicWidget(QMainWindow):
             or not is_youtube_video_id(song.video_id or "")
         ):
             return
-        self._resolve_fresh_audio(song, ls._mpv.refresh_audio)
+        self._resolve_fresh_audio(
+            song, ls._mpv.refresh_audio, dead_url=getattr(ls._mpv, "_pending_audio", "")
+        )
 
     def _refresh_player_audio(self, _gen: int = 0) -> None:
         """Аудио-движок исчерпал аудио-ретраи: свежий аудиопоток без рестарта трека."""
         song = self.current_song
         if not song or not is_youtube_video_id(song.video_id or ""):
             return
-        self._resolve_fresh_audio(song, self.player.refresh_audio)
+        engine = getattr(self.player, "_engine", None)
+        dead_url = getattr(engine, "_pending_audio", "") if engine is not None else ""
+        self._resolve_fresh_audio(song, self.player.refresh_audio, dead_url=dead_url)
 
     def _guard_foreign_audio(self) -> None:
         """Защита от «фоновой песни»: пока мы играем, глушим чужие mpv-движки

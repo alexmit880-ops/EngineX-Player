@@ -107,6 +107,16 @@ def test_spdif_passthrough_property() -> None:
     assert props.get("ad-spdif") == "ac3,dts,eac3,truehd"
 
 
+def test_dead_audio_host_marking() -> None:
+    main._DEAD_AUDIO_HOSTS.clear()
+    assert not main._audio_host_dead("https://rr1---sn-x.googlevideo.com/a")
+    main.note_dead_audio_host("https://rr1---sn-x.googlevideo.com/a")
+    assert main._audio_host_dead("https://rr1---sn-x.googlevideo.com/b")
+    assert not main._audio_host_dead("https://rr2---sn-y.googlevideo.com/a")
+    assert not main._audio_host_dead("")
+    main._DEAD_AUDIO_HOSTS.clear()
+
+
 def test_append_updates_audio_file_for_gapless_next_track() -> None:
     engine, sent = _engine()
     engine.load("https://x/v1.mp4", "https://x/a1.m4a")
