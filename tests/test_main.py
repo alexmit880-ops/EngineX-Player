@@ -5402,6 +5402,7 @@ def _audio_engine(monkeypatch):
     eng._audio_refreshes = 0
     eng._audio_failed_gen = -1
     eng._audio_verify_last = 0.0
+    eng._await_audio_start = False
     eng._audio_verify_gen = -1
     sent = []
     eng._send = lambda cmd, request_id=None: sent.append((cmd, request_id))
@@ -5492,6 +5493,29 @@ def test_ensure_audio_skips_when_ok(monkeypatch):
     sent.clear()
     eng._audio_verify_last = time.monotonic()
     eng.ensure_audio()
+    assert sent == []
+
+
+def test_verify_success_releases_gated_start(monkeypatch):
+    eng, sent, failed = _audio_engine(monkeypatch)
+    eng._audio_verify_gen = 3
+    eng._await_audio_start = True
+    eng._handle(
+        {"request_id": 81, "data": [{"type": "audio", "id": 1, "selected": True}]}
+    )
+    assert (["set_property", "pause", False], None) in sent
+    assert eng._await_audio_start is False
+    assert failed == []
+
+
+def test_audio_start_deadline_releases_gate(monkeypatch):
+    eng, sent, _failed = _audio_engine(monkeypatch)
+    eng._await_audio_start = True
+    eng._audio_start_deadline(eng._audio_gen)
+    assert (["set_property", "pause", False], None) in sent
+    assert eng._await_audio_start is False
+    sent.clear()
+    eng._audio_start_deadline(eng._audio_gen)
     assert sent == []
 
 

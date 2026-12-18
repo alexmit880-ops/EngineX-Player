@@ -117,6 +117,21 @@ def test_dead_audio_host_marking() -> None:
     main._DEAD_AUDIO_HOSTS.clear()
 
 
+def test_load_with_separate_audio_holds_pause() -> None:
+    engine, sent = _engine()
+    engine.load("https://x/video.mp4", "https://x/audio.m4a")
+    assert ["set_property", "pause", True] in sent
+    assert sent.index(["set_property", "pause", True]) < _loadfile_index(sent)
+    assert engine._await_audio_start is True
+
+
+def test_load_muxed_does_not_hold_pause() -> None:
+    engine, sent = _engine()
+    engine.load("https://x/muxed.mp4", "")
+    assert ["set_property", "pause", True] not in sent
+    assert engine._await_audio_start is False
+
+
 def test_append_updates_audio_file_for_gapless_next_track() -> None:
     engine, sent = _engine()
     engine.load("https://x/v1.mp4", "https://x/a1.m4a")

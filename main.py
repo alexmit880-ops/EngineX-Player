@@ -10652,6 +10652,7 @@ class MpvEngine(QObject):
         audios = [t for t in tracks if isinstance(t, dict) and t.get("type") == "audio"]
         if any(t.get("selected") for t in audios):
             self._audio_ok = True
+            self._release_audio_start()
             log_video("audio-add verified: audio track present")
             return
         if audios and audios[0].get("id") is not None:
@@ -10659,6 +10660,7 @@ class MpvEngine(QObject):
             log_video("audio track present but not selected: set aid")
             self._send(["set_property", "aid", audios[0].get("id")])
             self._audio_ok = True
+            self._release_audio_start()
             return
         if not self._pending_audio:
             return
@@ -10688,6 +10690,7 @@ class MpvEngine(QObject):
         if getattr(self, "_audio_failed_gen", -1) == gen:
             return
         self._audio_failed_gen = gen
+        self._release_audio_start()
         log_video("audio-add failed: no audio track after retries")
         self.failed.emit("mpv: аудио не загрузилось")
 
@@ -10794,8 +10797,34 @@ class MpvEngine(QObject):
             # свойство применится при загрузке следующего файла плейлиста:
             # обновляем/чистим, чтобы gapless-переход не подцепил чужое аудио
             self._send(["set_property", "audio-file", audio_source or ""])
+        # Синхронный старт A/V: при отдельном аудиопотоке держим паузу,
+        # пока дорожка не подтвердится (отпуск в _on_audio_verify_reply);
+        # дедлайн страхует от вечной паузы при мёртвом компаньоне.
+        self._await_audio_start = bool(audio_source and not append)
+        if self._await_audio_start:
+            self._send(["set_property", "pause", True])
+            _gen = self._audio_gen
+            try:
+                QTimer.singleShot(10000, lambda: self._audio_start_deadline(_gen))
+            except Exception:
+                pass
         command = ["loadfile", source, "append" if append else "replace"]
         self._send(command)
+
+    def _release_audio_start(self) -> None:
+        """Аудио готово (или старт принудительно отпущен): снять гейтинг."""
+        if getattr(self, "_await_audio_start", False):
+            self._await_audio_start = False
+            self._send(["set_property", "pause", False])
+
+    def _audio_start_deadline(self, gen: int) -> None:
+        """Предохранитель: 10 с без подтверждённого аудио — стартовать как есть."""
+        if gen != getattr(self, "_audio_gen", 0) or not getattr(
+            self, "_await_audio_start", False
+        ):
+            return
+        log_video("audio start deadline: releasing playback without confirmed audio")
+        self._release_audio_start()
 
     def ensure_audio(self) -> None:
         """Watchdog: пока подтверждённой аудио-дорожки нет — перепроверяем.
@@ -10826,6 +10855,8 @@ class MpvEngine(QObject):
         QTimer.singleShot(3000, lambda: self._verify_audio(gen))
 
     def play(self) -> None:
+        # явный play = намерение играть сейчас: гейтинг старта снимаем
+        self._await_audio_start = False
         self._send(["set_property", "pause", False])
 
     def pause(self) -> None:
@@ -10833,6 +10864,9 @@ class MpvEngine(QObject):
 
     def toggle_pause(self) -> bool:
         self._paused = not self._paused
+        if not self._paused:
+            # пользователь принудительно запустил — гейтинг больше не держим
+            self._await_audio_start = False
         self._send(["set_property", "pause", self._paused])
         self.playing_changed.emit(not self._paused)
         return not self._paused
@@ -11095,6 +11129,20 @@ class MpvEngine(QObject):
         if event == "file-loaded":
             log_video("mpv file-loaded")
             self._ended = False
+            if (
+                self._pending_audio
+                and not getattr(self, "_audio_ok", False)
+                and not getattr(self, "_await_audio_start", False)
+            ):
+                # gapless-переход со следующим отдельным аудио: держим паузу
+                # до подтверждения дорожки (как при обычном старте)
+                self._await_audio_start = True
+                self._send(["set_property", "pause", True])
+                _gen = getattr(self, "_audio_gen", 0)
+                try:
+                    QTimer.singleShot(10000, lambda: self._audio_start_deadline(_gen))
+                except Exception:
+                    pass
             if self._pending_audio:
                 # добавляем аудио только после готовности файла, иначе
                 # на первом холодном запуске команда теряется и нет звука.
