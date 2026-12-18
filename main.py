@@ -3762,6 +3762,7 @@ class InfoLookup(QObject):
         ).start()
 
     def _run(self, title: str, artist: str, kind: str) -> None:
+        time.sleep(1.5)  # описание не пострадает, а старт трека не задержим
         try:
             result = lookup_track_info(title, artist, kind)
         except Exception as exc:
@@ -19802,6 +19803,7 @@ class MusicWidget(QMainWindow):
 
     def _ryd_fetch(self, video_id: str) -> None:
         """Фоновый поток: сеть только здесь, результат - в очередь."""
+        time.sleep(2.5)  # не конкурировать с открытием потоков на старте трека
         try:
             data = fetch_ryd_votes(video_id)
         except Exception:
@@ -19969,6 +19971,7 @@ class MusicWidget(QMainWindow):
 
     def _sb_fetch(self, video_id: str) -> None:
         """Фоновый поток: сеть только здесь, результат - в очередь."""
+        time.sleep(2.0)  # старт трека важнее, сегменты подтянутся через секунду-две
         try:
             segments = fetch_sb_segments(video_id)
         except Exception:
