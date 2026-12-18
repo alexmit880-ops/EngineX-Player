@@ -6838,6 +6838,7 @@ _YT_GOOD_VARIANT: Optional[str] = (
 _YT_DEAD_VARIANTS: dict[str, float] = {}
 _DEAD_AUDIO_HOSTS: dict[str, float] = {}
 _DEAD_AUDIO_TTL = 600.0
+AUDIO_VERIFY_FIRST_MS = 1200
 
 
 def _audio_url_host(url: str) -> str:
@@ -11152,7 +11153,9 @@ class MpvEngine(QObject):
                 log_video("audio-add after file-loaded")
                 self._send(["audio-add", self._pending_audio, "select"])
                 gen = getattr(self, "_audio_gen", 0)
-                QTimer.singleShot(3000, lambda: self._verify_audio(gen))
+                QTimer.singleShot(
+                    AUDIO_VERIFY_FIRST_MS, lambda: self._verify_audio(gen)
+                )
             self._send(["get_property", "vo-configured"], request_id=4)
             self._send(["get_property", "current-vo"], request_id=5)
             self._send(["get_property", "video-params"], request_id=6)
@@ -18552,9 +18555,10 @@ class MusicWidget(QMainWindow):
             live=True,
         )
 
-    def _schedule_stream_prefetch(self) -> None:
-        """Следующий ролик из списка результатов резолвится в фоне, пока играет
-        текущий: переход «далее» тогда стартует без ожидания сети."""
+    def _schedule_stream_prefetch(self, ahead: int = 1) -> None:
+        """Ролики из списка результатов резолвятся в фоне, пока играет
+        текущий: переход «далее» тогда стартует без ожидания сети.
+        ahead=1 — следующий, ahead=2 — через один (цепочка из резолва)."""
         if not self.current_song or not self._stream_video:
             return
         try:
@@ -18566,7 +18570,7 @@ class MusicWidget(QMainWindow):
             return
         index = ids.index(self.current_song.video_id)
         nxt = None
-        for cand in songs[index + 1 :]:
+        for cand in songs[index + ahead :]:
             if cand.source == "youtube" and not cand.video_id.startswith(
                 ("channel:", "localvideo:", "tv:", "radio:")
             ):
@@ -18579,7 +18583,8 @@ class MusicWidget(QMainWindow):
             return
         if self._prefetch_worker is not None and self._prefetch_worker.isRunning():
             return
-        self._stream_url_cache.clear()
+        if len(self._stream_url_cache) > 8:
+            self._stream_url_cache.clear()
         self._prefetch_worker = StreamResolveWorker(nxt.video_id, max_height)
         self._prefetch_worker.finished.connect(self._on_prefetch_resolved)
         self._prefetch_worker.start()
@@ -18591,6 +18596,9 @@ class MusicWidget(QMainWindow):
         worker = self._prefetch_worker
         max_height = worker.max_height if worker is not None else 0
         self._stream_url_cache[(video_id, max_height)] = result
+        # цепочка: пока играет тот же трек, резолвим и ролик через один
+        if self.current_song and self.current_song.video_id != video_id:
+            self._schedule_stream_prefetch(ahead=2)
 
     def _on_comments_requested(self, video_id: str) -> None:
         if not video_id:
