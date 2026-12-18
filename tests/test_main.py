@@ -2212,7 +2212,7 @@ def test_lookup_lrclib(monkeypatch):
     assert main.lookup_lrclib("", "T") == []
     # чужая длительность - отказ даже при совпадшем артисте
     monkeypatch.setattr(
-        main.requests,
+        main.requests.Session,
         "get",
         lambda *a, **k: _LrcResp(
             [
@@ -2228,7 +2228,7 @@ def test_lookup_lrclib(monkeypatch):
     assert main.lookup_lrclib("A", "T", 100) == []
     # slowed: времена масштабируются по отношению длительностей (300/200 = 10 -> 15)
     monkeypatch.setattr(
-        main.requests,
+        main.requests.Session,
         "get",
         lambda *a, **k: _LrcResp(
             [
