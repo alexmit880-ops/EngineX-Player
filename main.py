@@ -7193,10 +7193,12 @@ def invidious_channel_videos(channel_id: str, limit: int = 30) -> list["Song"]:
     return songs
 
 
-def _invidious_data(video_id: str):
+def _invidious_data(video_id: str, exclude_host: str = ""):
     """(host, json) первого живого инстанса или (None, None)."""
     global _INVIDIOUS_GOOD
     for host in _invidious_hosts():
+        if exclude_host and _audio_url_host(host) == exclude_host:
+            continue
         data = None
         for attempt in range(3):
             try:
@@ -7282,10 +7284,10 @@ def _pick_invidious_streams(data, max_height: int = 0):
 
 
 def resolve_via_invidious(
-    video_id: str, max_height: int = 0
+    video_id: str, max_height: int = 0, exclude_host: str = ""
 ) -> Optional[tuple[str, str, list[str]]]:
     """Запасной резолвер YouTube через Invidious: (video, audio, headers)."""
-    _host, data = _invidious_data(video_id)
+    _host, data = _invidious_data(video_id, exclude_host)
     if not data:
         return None
     video_url, audio_url = _pick_invidious_streams(data, max_height)
@@ -8978,6 +8980,30 @@ class WaveWorker(QThread):
             self.finished.emit(self.wave.next_batch(self.count))
         except Exception as exc:
             self.finished.emit(exc)
+
+
+class _AltAudioWorker(QThread):
+    """Фоновый запасной аудиокомпаньон с другого инстанса (без ожидания в старт)."""
+
+    finished = pyqtSignal(str)
+
+    def __init__(self, video_id: str, max_height: int, exclude_host: str) -> None:
+        super().__init__()
+        self._video_id = video_id
+        self._max_height = max_height
+        self._exclude_host = exclude_host
+
+    def run(self) -> None:
+        url = ""
+        try:
+            got = resolve_via_invidious(
+                self._video_id, self._max_height, self._exclude_host
+            )
+            if got and got[1]:
+                url = got[1]
+        except Exception:
+            url = ""
+        self.finished.emit(url)
 
 
 class StreamResolveWorker(QThread):
@@ -10697,12 +10723,30 @@ class MpvEngine(QObject):
             log_video(f"audio-add retry {self._audio_retries}/4 (no audio track)")
             self._send(["audio-add", self._pending_audio, "select"])
             gen = getattr(self, "_audio_gen", 0)
-            QTimer.singleShot(3000, lambda: self._verify_audio(gen))
+            delay = (1800, 2200, 2600, 3000)[min(self._audio_retries - 1, 3)]
+            QTimer.singleShot(delay, lambda: self._verify_audio(gen))
             return
-        # URL мог протухнуть (подпись/429): один шанс на свежий аудиопоток
+        # запасной компаньон с другого хоста (предзагружен в фоне) — сразу, без резолва
+        alts = [
+            u
+            for u in getattr(self, "_audio_alts", [])
+            if u and u != self._pending_audio
+        ]
+        if alts:
+            alt = alts[0]
+            self._audio_alts = alts[1:]
+            self._pending_audio = alt
+            self._audio_retries = 0
+            self._audio_ok = False
+            log_video("audio-add alt companion failover")
+            self._send(["audio-add", alt, "select"])
+            gen = getattr(self, "_audio_gen", 0)
+            QTimer.singleShot(1800, lambda: self._verify_audio(gen))
+            return
+        # URL мог протухнуть (подпись/429): шансы на свежий аудиопоток
         refreshes = int(getattr(self, "_audio_refreshes", 0))
         gen = getattr(self, "_audio_gen", 0)
-        if refreshes < 1:
+        if refreshes < 2:
             self._audio_refreshes = refreshes + 1
             self._audio_retries = 0
             log_video("audio-add exhausted: requesting fresh audio URL")
@@ -10814,6 +10858,7 @@ class MpvEngine(QObject):
         self._send(["observe_property", 18, "frame-drop-count"])
         self._send(["observe_property", 19, "estimated-frame-count"])
         self._pending_audio = audio_source or ""
+        self._audio_alts = []
         self._current_source = source
         # Аудио отдельным потоком всегда идёт через глобальное свойство
         # audio-file, выставленное ДО loadfile (как --audio-file в CLI):
@@ -10868,6 +10913,14 @@ class MpvEngine(QObject):
         self._audio_verify_gen = gen
         self._send(["get_property", "track-list"], request_id=81)
 
+    def set_audio_alts(self, urls) -> None:
+        """Запасные аудиопотоки (другие хосты): пробуем при exhaust основного."""
+        clean = []
+        for url in urls or []:
+            if url and url != getattr(self, "_pending_audio", "") and url not in clean:
+                clean.append(url)
+        self._audio_alts = clean
+
     def refresh_audio(self, url: str) -> None:
         """Свежий аудиопоток без перезапуска файла: audio-add + проверка."""
         if not url:
@@ -10879,7 +10932,7 @@ class MpvEngine(QObject):
         self._audio_gen = getattr(self, "_audio_gen", 0) + 1
         self._send(["audio-add", url, "select"])
         gen = self._audio_gen
-        QTimer.singleShot(3000, lambda: self._verify_audio(gen))
+        QTimer.singleShot(1500, lambda: self._verify_audio(gen))
 
     def play(self) -> None:
         # явный play = намерение играть сейчас: гейтинг старта снимаем
@@ -16923,6 +16976,8 @@ class MusicWidget(QMainWindow):
                 headers,
                 live=song.source == "radio",
             )
+            if audio_url:
+                self._prefetch_alt_audio(song, audio_url)
             self._mark_playing_kind(
                 "tv" if song.video_id.startswith("tv:") else "video"
             )
@@ -16932,6 +16987,8 @@ class MusicWidget(QMainWindow):
             return True
         source = audio_url or video_url
         if source and self.player.play_stream(source, headers):
+            if audio_url:
+                self._prefetch_alt_audio(song, audio_url)
             self._current_file = source
             if song.source == "url":
                 # внешняя ссылка без видео играла как музыка
@@ -19889,6 +19946,38 @@ class MusicWidget(QMainWindow):
                 self.player.ensure_audio()
         except Exception:
             pass
+
+    def _prefetch_alt_audio(self, song, primary_audio_url: str) -> None:
+        """Запасной аудиокомпаньон с другого хоста — в фоне, пока играет основной."""
+        if (
+            not song
+            or not primary_audio_url
+            or not is_youtube_video_id(song.video_id or "")
+        ):
+            return
+        max_height, _auto = self._video_quality_params()
+        worker = _AltAudioWorker(
+            song.video_id, max_height, _audio_url_host(primary_audio_url)
+        )
+        self._track_worker(worker)
+
+        def _done(
+            url: str, _vid: str = song.video_id, _primary: str = primary_audio_url
+        ) -> None:
+            if not url or url == _primary:
+                return
+            if not self.current_song or self.current_song.video_id != _vid:
+                return
+            targets = []
+            if self._lyrics_screen is not None:
+                targets.append(getattr(self._lyrics_screen, "_mpv", None))
+            targets.append(getattr(self.player, "_engine", None))
+            for eng in targets:
+                if eng is not None and hasattr(eng, "set_audio_alts"):
+                    eng.set_audio_alts([url])
+
+        worker.finished.connect(_done)
+        worker.start()
 
     def _resolve_fresh_audio(self, song, apply_url, dead_url: str = "") -> None:
         """Свежие ссылки потока; применяем только аудио (видео не трогаем)."""
