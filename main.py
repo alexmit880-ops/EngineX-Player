@@ -11847,10 +11847,12 @@ class LyricsScreen(QWidget):
                 position = int(self._position())
             except Exception:
                 position = -1
+        lyric_changed = False
         if self._timed:
             index = active_lyric_index(self._timed, position)
             if index != self._active:
                 self._set_active(index)
+                lyric_changed = True
             # при видео текст песни не рисуем: только субтитры ролика (CC)
         if self._video_active or self._video_loading:
             return  # без пульсации, чтобы не мешать видео
@@ -11865,6 +11867,10 @@ class LyricsScreen(QWidget):
             if self._idle_ticks % 3:
                 return  # дыхание фона медленное - хватит ~10 кадров/сек
             self._pulse = 0.18 + 0.12 * (1 + math.sin(self._breath * 2.1)) / 2
+        painted = getattr(self, "_painted_pulse", -1.0)
+        if not lyric_changed and abs(self._pulse - painted) < 0.01:
+            return  # пульс визуально тот же — не перерисовываем экран впустую
+        self._painted_pulse = self._pulse
         self.update()
 
     def _set_active(self, index: int) -> None:
