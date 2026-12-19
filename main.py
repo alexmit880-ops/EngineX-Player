@@ -276,6 +276,7 @@ class Song:
     source_url: Optional[str] = None
     http_headers: list[str] = field(default_factory=list)  # IPTV: UA/Referer и др.
     tvg_id: str = ""  # IPTV: id канала для группировки зеркал
+    author_id: str = ""  # Rutube: id автора (person), YouTube: browse-id канала
 
     def to_dict(self) -> dict:
         """Данные трека для истории (без одноразовой ссылки на поток)."""
@@ -293,6 +294,7 @@ class Song:
             "source_url": self.source_url,
             "http_headers": list(self.http_headers),
             "tvg_id": self.tvg_id,
+            "author_id": self.author_id,
         }
 
     @classmethod
@@ -313,6 +315,7 @@ class Song:
                 str(header) for header in (data.get("http_headers") or []) if header
             ],
             tvg_id=str(data.get("tvg_id") or ""),
+            author_id=str(data.get("author_id") or ""),
         )
 
     @property
@@ -1759,6 +1762,9 @@ def parse_rutube_results(data, limit: int = 15) -> list["Song"]:
                 thumbnail=item.get("thumbnail_url"),
                 source="rutube",
                 source_url=item.get("video_url") or f"https://rutube.ru/video/{vid}/",
+                author_id=(
+                    str(author.get("id") or "") if isinstance(author, dict) else ""
+                ),
             )
         )
         if len(songs) >= limit:
@@ -1776,6 +1782,29 @@ def rutube_search(query: str, limit: int = 15) -> list["Song"]:
     )
     response.raise_for_status()
     return parse_rutube_results(response.json(), limit)
+
+
+def rutube_author_songs(author_id: str, limit: int = 30) -> list["Song"]:
+    """Видео автора Rutube: /api/video/person/<id>/ (тот же формат, что поиск)."""
+    response = http_session().get(
+        f"https://rutube.ru/api/video/person/{author_id}/",
+        params={"limit": int(limit)},
+        headers={"User-Agent": "Mozilla/5.0"},
+        timeout=(8, 15),
+    )
+    response.raise_for_status()
+    return parse_rutube_results(response.json(), limit)
+
+
+def filter_songs_by_author_name(songs: list, name: str) -> list:
+    """Точное совпадение автора приоритетнее; иначе весь список как есть."""
+    want = name.casefold().strip()
+    exact = [
+        s
+        for s in songs or []
+        if str(getattr(s, "artists", "") or "").strip().casefold() == want
+    ]
+    return exact or list(songs or [])
 
 
 def parse_rutube_categories(data) -> list[dict]:
@@ -10362,6 +10391,29 @@ class _ArtistTracksWorker(QThread):
             self.finished.emit((self.name, exc))
 
 
+class _RutubeArtistWorker(QThread):
+    """Видео автора Rutube по id (person), без id — поиск по имени с фильтром."""
+
+    finished = pyqtSignal(object)
+
+    def __init__(self, author_id: str, name: str) -> None:
+        super().__init__()
+        self.author_id = author_id
+        self.name = name
+
+    def run(self) -> None:
+        try:
+            if self.author_id:
+                tracks = rutube_author_songs(self.author_id, limit=30)
+            else:
+                tracks = filter_songs_by_author_name(
+                    rutube_search(self.name, limit=30), self.name
+                )
+            self.finished.emit((self.name, tracks))
+        except Exception as exc:
+            self.finished.emit((self.name, exc))
+
+
 class _ArtistSearchWorker(QThread):
     finished = pyqtSignal(object)
 
@@ -17172,10 +17224,16 @@ class MusicWidget(QMainWindow):
             self.lbl_status.setText("У трека нет автора")
             return
         self.lbl_status.setText(f"Открываю автора «{name}»…")
-        self._artist_tracks_worker = _ArtistTracksWorker(self.service, name)
-        self._artist_tracks_worker.finished.connect(self._on_artist_tracks)
-        self._track_worker(self._artist_tracks_worker)
-        self._artist_tracks_worker.start()
+        if getattr(song, "source", "") == "rutube":
+            worker = _RutubeArtistWorker(
+                str(getattr(song, "author_id", "") or ""), name
+            )
+        else:
+            worker = _ArtistTracksWorker(self.service, name)
+        self._artist_tracks_worker = worker
+        worker.finished.connect(self._on_artist_tracks)
+        self._track_worker(worker)
+        worker.start()
 
     def _on_artist_tracks(self, result) -> None:
         name, payload = result

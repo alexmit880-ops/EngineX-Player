@@ -5,7 +5,12 @@ from types import SimpleNamespace
 from PyQt6.QtCore import QCoreApplication
 
 import main
-from main import _ArtistTracksWorker, first_artist_name, pick_artist_match
+from main import (
+    _ArtistTracksWorker,
+    _RutubeArtistWorker,
+    first_artist_name,
+    pick_artist_match,
+)
 
 if QCoreApplication.instance() is None:
     _APP = QCoreApplication([])
@@ -94,3 +99,103 @@ def test_row_menu_has_artist_action():
         'menu.addAction(f"Автор: {artist_name}")'
         in open(main.__file__, encoding="utf-8").read()
     )
+
+
+class _FakeResp:
+    def __init__(self, payload):
+        self._p = payload
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self._p
+
+
+class _FakeSession:
+    def __init__(self, payload):
+        self.payload = payload
+        self.calls = []
+
+    def get(self, url, **kw):
+        self.calls.append((url, kw))
+        return _FakeResp(self.payload)
+
+
+def test_parse_rutube_results_carries_author_id():
+    data = {
+        "results": [
+            {
+                "id": "v1",
+                "title": "T",
+                "duration": 5,
+                "author": {"id": 777, "name": "Chan"},
+            }
+        ]
+    }
+    songs = main.parse_rutube_results(data)
+    assert songs[0].author_id == "777"
+    assert songs[0].artists == "Chan"
+
+
+def test_rutube_author_songs_uses_person_endpoint(monkeypatch):
+    payload = {
+        "results": [
+            {
+                "id": "v2",
+                "title": "T2",
+                "duration": 7,
+                "author": {"id": 777, "name": "Chan"},
+            }
+        ]
+    }
+    sess = _FakeSession(payload)
+    monkeypatch.setattr(main, "http_session", lambda: sess)
+    songs = main.rutube_author_songs("777", limit=5)
+    assert sess.calls[0][0].endswith("/api/video/person/777/")
+    assert songs[0].video_id == "v2"
+    assert songs[0].author_id == "777"
+
+
+def test_filter_songs_by_author_name():
+    songs = [
+        SimpleNamespace(artists="Other"),
+        SimpleNamespace(artists="chan"),
+        SimpleNamespace(artists="Chan "),
+    ]
+    exact = main.filter_songs_by_author_name(songs, "Chan")
+    assert [s.artists for s in exact] == ["chan", "Chan "]
+    assert main.filter_songs_by_author_name(songs, "Nobody") == songs
+
+
+def test_rutube_worker_by_id(monkeypatch):
+    seen = {}
+
+    def fake_author(aid, limit=30):
+        seen["aid"] = aid
+        return ["s1"]
+
+    monkeypatch.setattr(main, "rutube_author_songs", fake_author)
+    out = []
+    worker = _RutubeArtistWorker("42", "Chan")
+    worker.finished.connect(out.append)
+    worker.run()
+    assert out == [("Chan", ["s1"])]
+    assert seen["aid"] == "42"
+
+
+def test_rutube_worker_by_name_filters(monkeypatch):
+    monkeypatch.setattr(
+        main,
+        "rutube_search",
+        lambda q, limit=15: [
+            SimpleNamespace(artists="Other"),
+            SimpleNamespace(artists="Chan"),
+        ],
+    )
+    out = []
+    worker = _RutubeArtistWorker("", "Chan")
+    worker.finished.connect(out.append)
+    worker.run()
+    assert out[0][0] == "Chan"
+    assert [s.artists for s in out[0][1]] == ["Chan"]
