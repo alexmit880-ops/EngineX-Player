@@ -175,3 +175,41 @@ def test_ak_sections_cover_genres_and_collections():
     assert "/fjentezi/" in urls
     assert "/podborki/stalker/" in urls
     assert len(main.AK_SECTIONS) == len(main.AK_GENRES) + len(main.AK_COLLECTIONS)
+
+
+def test_ak_search_songs_merges_author_and_fulltext(monkeypatch):
+    pages = {}
+
+    def fake_fetch(url):
+        if "xfsearch/avtor" in url:
+            return LISTING_HTML
+        if "story=" in url:
+            # дубликат первой книги + новая (с другим URL)
+            return LISTING_HTML.replace("Другая книга", "Третья книга").replace(
+                "9-drugaya", "9-tretya"
+            )
+        raise AssertionError(url)
+
+    monkeypatch.setattr(main, "ak_fetch_text", fake_fetch)
+    songs = main.ak_search_songs("Максим Петров")
+    titles = [s.title for s in songs]
+    assert titles[0] == "Хозяин Стужи. Том 5"  # авторское поле первым
+    assert "Другая книга" in titles
+    assert "Третья книга" in titles
+    assert len(titles) == len(set(titles))  # дедуп по URL книги
+
+
+def test_ak_search_songs_tolerates_first_source_error(monkeypatch):
+    def fake_fetch(url):
+        if "xfsearch/avtor" in url:
+            raise RuntimeError("404")
+        return LISTING_HTML
+
+    monkeypatch.setattr(main, "ak_fetch_text", fake_fetch)
+    songs = main.ak_search_songs("Петров")
+    assert songs and songs[0].title == "Хозяин Стужи. Том 5"
+
+
+def test_ak_search_songs_empty_query():
+    assert main.ak_search_songs("   ") == []
+    assert main.ak_search_songs("") == []

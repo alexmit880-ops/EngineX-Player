@@ -10635,6 +10635,33 @@ def ak_listing_songs(url: str, limit: int = 30) -> list:
     return parse_ak_listing(ak_fetch_text(url), limit)
 
 
+def ak_search_songs(query: str, limit: int = 30) -> list:
+    """Поиск книг по автору (поле avtor) и по полному тексту; дедуп по URL книги."""
+    from urllib.parse import quote
+
+    q = (query or "").strip()
+    if not q:
+        return []
+    enc = quote(q, safe="")
+    out = []
+    seen = set()
+    for url in (
+        f"{AK_BASE}/xfsearch/avtor/{enc}/",
+        f"{AK_BASE}/index.php?do=search&subaction=search&story={enc}",
+    ):
+        try:
+            songs = parse_ak_listing(ak_fetch_text(url), limit)
+        except Exception:
+            continue
+        for s in songs:
+            if s.video_id not in seen:
+                seen.add(s.video_id)
+                out.append(s)
+        if len(out) >= limit:
+            break
+    return out[:limit]
+
+
 def ak_book_chapters(url: str):
     meta = parse_ak_book_page(ak_fetch_text(url))
     if meta is None:
@@ -10738,6 +10765,20 @@ class _AkBookWorker(QThread):
             self.finished.emit((self.url, ak_book_chapters(self.url)))
         except Exception as exc:
             self.finished.emit((self.url, exc))
+
+
+class _AkSearchWorker(QThread):
+    finished = pyqtSignal(object)
+
+    def __init__(self, query: str) -> None:
+        super().__init__()
+        self.query = query
+
+    def run(self) -> None:
+        try:
+            self.finished.emit((self.query, ak_search_songs(self.query)))
+        except Exception as exc:
+            self.finished.emit((self.query, exc))
 
 
 class _ArtistTracksWorker(QThread):
@@ -16086,6 +16127,35 @@ class MusicWidget(QMainWindow):
             )
             btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             books_grid.addWidget(btn, idx // 3 + 1, idx % 3)
+        ak_search_box = QWidget()
+        ak_search_lay = QHBoxLayout(ak_search_box)
+        ak_search_lay.setContentsMargins(0, 0, 0, 0)
+        ak_search_lay.setSpacing(6)
+        self.ed_ak_search = QLineEdit()
+        self.ed_ak_search.setPlaceholderText("Поиск по автору или названию…")
+        self.ed_ak_search.setFixedHeight(46)
+        self.ed_ak_search.setStyleSheet(
+            "QLineEdit { background: rgba(255,255,255,0.05);"
+            " color:#f4f4f7; border:1px solid rgba(255,255,255,0.08);"
+            " border-radius:10px; font-weight:600; font-size:12px;"
+            " padding: 2px 10px; }"
+        )
+        self.ed_ak_search.returnPressed.connect(self._ak_search_submit)
+        ak_search_lay.addWidget(self.ed_ak_search, 1)
+        ak_search_btn = QPushButton("Найти")
+        ak_search_btn.setFixedHeight(46)
+        ak_search_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        ak_search_btn.setStyleSheet(
+            "QPushButton { background: rgba(245,158,11,0.18);"
+            " color:#f4f4f7; border:1px solid rgba(245,158,11,0.35);"
+            " border-radius:10px; font-weight:600; font-size:12px; }"
+            "QPushButton:hover { background: rgba(245,158,11,0.30); }"
+        )
+        ak_search_btn.clicked.connect(self._ak_search_submit)
+        ak_search_lay.addWidget(ak_search_btn)
+        books_grid.addWidget(
+            ak_search_box, len(AK_SECTIONS) // 3 + 1, len(AK_SECTIONS) % 3
+        )
         self.books_panel.setVisible(False)
         lib_lay.addWidget(self.books_panel)
         self.btn_ak_back = QPushButton("← Разделы аудиокниг")
@@ -17936,6 +18006,35 @@ class MusicWidget(QMainWindow):
             self.list_results.add_song(s)
         self.lbl_results.setText(title)
         return True
+
+    def _ak_search_submit(self) -> None:
+        q = self.ed_ak_search.text().strip()
+        if not q:
+            return
+        self.lbl_status.setText(f"Ищу аудиокниги: «{q}»…")
+        if not hasattr(self, "_ak_nav_stack"):
+            self._ak_nav_stack = []
+        self._ak_nav_stack.append(("panel", "", ""))
+        worker = _AkSearchWorker(q)
+        worker.finished.connect(lambda res, qq=q: self._on_ak_search(qq, res))
+        self._track_worker(worker)
+        worker.start()
+
+    def _on_ak_search(self, query, result) -> None:
+        _q, payload = result
+        self.lbl_status.setText("")
+        if isinstance(payload, Exception):
+            self.lbl_status.setText(f"Поиск аудиокниг: {payload}")
+            if getattr(self, "_ak_nav_stack", None):
+                self._ak_nav_stack.pop()
+            return
+        if not payload:
+            self.lbl_status.setText(f"Ничего не найдено: «{query}»")
+            if getattr(self, "_ak_nav_stack", None):
+                self._ak_nav_stack.pop()
+            return
+        self._ak_last_listing = (f"Поиск: «{query}»", "", list(payload))
+        self._ak_show_list(f"Поиск: «{query}» · {len(payload)} книг", payload)
 
     def _goto_artist(self, song: Song) -> None:
         """«Автор: …» из меню строки: список треков автора в результатах."""
