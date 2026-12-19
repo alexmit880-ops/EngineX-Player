@@ -1,0 +1,73 @@
+name: 🐞 Bug report
+description: Something doesn't work as expected
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please fill in as much as you can — it makes fixing much faster.
+        **Never paste API tokens or personal data here** (ListenBrainz / Last.fm tokens, browser cookies).
+  - type: dropdown
+    id: build
+    attributes:
+      label: How did you install EngineX Player?
+      options:
+        - Installer (EngineX-Player-Setup.exe)
+        - From source (python main.py)
+        - I don't know
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: App version
+      placeholder: "e.g. 1.2.44"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: "e.g. Windows 11 24H2"
+    validations:
+      required: true
+  - type: dropdown
+    id: tools
+    attributes:
+      label: mpv / ffmpeg
+      options:
+        - Found automatically (bundled or in PATH)
+        - Installed manually, app can't find it
+        - Not installed
+    validations:
+      required: true
+  - type: input
+    id: audio
+    attributes:
+      label: Audio output (if relevant)
+      placeholder: "e.g. 5.1 speakers via HDMI, stereo headphones"
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Steps to reproduce, expected result, actual result.
+      placeholder: |
+        1. Open ...
+        2. Play ...
+        3. The app shows ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (optional)
+      description: Excerpts from %LOCALAPPDATA%\SubQ\YouTubeMusicWidget\ (crash.log, qt.log, video.log) help a lot. Remove tokens and personal data first.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I'm using the latest release
+          required: false
+        - label: I searched existing issues and discussions
+          required: false

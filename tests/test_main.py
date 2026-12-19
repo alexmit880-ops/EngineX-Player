@@ -4241,7 +4241,7 @@ def test_foreign_app_pids_logic():
         {
             "pid": 51,
             "name": "python.exe",
-            "exe": r"C:\Users\btc\youtube_music_widget\.venv\Scripts\python.exe",
+            "exe": r"C:\Users\user\youtube_music_widget\.venv\Scripts\python.exe",
         },
         {"pid": 52, "name": "python.exe", "exe": r"C:\other\python.exe"},
         {
