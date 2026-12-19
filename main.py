@@ -955,6 +955,11 @@ def draw_icon(
             p.setBrush(QBrush(col))
             p.setPen(Qt.PenStyle.NoPen)
         p.drawPath(heart)
+    elif kind == "book":
+        p.setBrush(QBrush(col))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawRoundedRect(QRectF(pt(0.22, 0.18), pt(0.5, 0.82)), 0.03 * u, 0.03 * u)
+        p.drawRoundedRect(QRectF(pt(0.5, 0.18), pt(0.78, 0.82)), 0.03 * u, 0.03 * u)
     elif kind == "bell":
         p.setBrush(QBrush(col))
         p.setPen(Qt.PenStyle.NoPen)
@@ -10490,6 +10495,213 @@ class _SubscriptionsWorker(QThread):
         self.finished.emit((interleave_author_tracks(per_author), ok))
 
 
+import re
+
+AK_BASE = "https://audiokniga-online.ru"
+AK_GENRES = [
+    ("Фантастика", "/fantastika/"),
+    ("Фэнтези", "/fjentezi/"),
+    ("Попаданцы", "/popadancy/"),
+    ("Детективы", "/detektivy/"),
+    ("Романы", "/roman/"),
+    ("Ужасы и мистика", "/uzhasy-mistika/"),
+    ("Приключения", "/prikljuchenija/"),
+    ("Классика", "/klasika/"),
+    ("История", "/istorija/"),
+]
+AK_COLLECTIONS = [
+    ("S.T.A.L.K.E.R.", "/podborki/stalker/"),
+    ("S-T-I-K-S", "/stiks/"),
+    ("Страшные рассказы", "/podborki/strashnye-rasskazy/"),
+    ("Истории про деревню", "/collections/7-istorii-pro-derevnju"),
+    ("Постапокалипсис", "/collections/11-postapokalipsis"),
+]
+AK_SECTIONS = AK_GENRES + AK_COLLECTIONS
+
+
+def _ak_strip_tags(html: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html or "")).strip()
+
+
+def _ak_links_text(segment: str) -> str:
+    names = [
+        _ak_strip_tags(n) for n in re.findall(r"<a[^>]*>(.*?)</a>", segment or "", re.S)
+    ]
+    return ", ".join(n for n in names if n)
+
+
+def parse_ak_playlist(text: str, base: str = AK_BASE) -> list:
+    from urllib.parse import urljoin
+
+    try:
+        data = json.loads(text)
+    except Exception:
+        return []
+    out = []
+    if isinstance(data, list):
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            f = str(item.get("file") or "").strip()
+            if not f:
+                continue
+            out.append(
+                {
+                    "title": str(item.get("title") or f"Глава {len(out) + 1}"),
+                    "file": urljoin(base.rstrip("/") + "/", f),
+                }
+            )
+    return out
+
+
+def parse_ak_book_page(html: str):
+    from urllib.parse import urljoin
+
+    if not html:
+        return None
+    pl_m = re.search(r"file\s*:\s*[\"']([^\"']*playlist[^\"']*)[\"']", html)
+    if not pl_m:
+        return None
+    title_m = re.search(r"<h1[^>]*>(.*?)</h1>", html, re.S)
+
+    def meta(label: str) -> str:
+        m = re.search(re.escape(label) + r":\s*</span>", html)
+        if not m:
+            return ""
+        rest = html[m.end() :]
+        nxt = re.search(r"<span[^>]*>\s*\w+:</span>", rest)
+        end = nxt.start() if nxt else len(rest)
+        li = rest.find("</li>")
+        if 0 <= li < end:
+            end = li
+        return rest[:end]
+
+    dur_m = re.search(r"Время:\s*</span>\s*([^<\n]+)", html)
+
+    cover_m = re.search(r'data-src="(/uploads/[^"]+)"', html)
+    return {
+        "title": _ak_strip_tags(title_m.group(1)) if title_m else "",
+        "playlist_url": urljoin(AK_BASE + "/", pl_m.group(1)),
+        "author": _ak_links_text(meta("Автор")) or _ak_strip_tags(meta("Автор")),
+        "narrator": _ak_links_text(meta("Читает")) or _ak_strip_tags(meta("Читает")),
+        "duration": _ak_strip_tags(dur_m.group(1)) if dur_m else "",
+        "genres": _ak_strip_tags(meta("Жанр")),
+        "series": _ak_links_text(meta("Цикл")),
+        "cover": urljoin(AK_BASE + "/", cover_m.group(1)) if cover_m else "",
+    }
+
+
+def parse_ak_listing(html: str, limit: int = 30) -> list:
+    from urllib.parse import urljoin
+
+    songs = []
+    for chunk in re.split(r'<div class="short-item">', html or "")[1:]:
+        tm = re.search(
+            r'<a class="short-title[^"]*" href="([^"]+)">(.*?)</a>', chunk, re.S
+        )
+        if not tm:
+            continue
+        url = tm.group(1)
+        cm = re.search(r'data-src="([^"]+)"', chunk)
+        dm = re.search(r'fa-clock-o"></span>([^<]+)<', chunk)
+        am = re.search(r'xfsearch/avtor/[^"]*">(.*?)</a>', chunk, re.S)
+        nm = re.search(r'xfsearch/ispolnitel/[^"]*">(.*?)</a>', chunk, re.S)
+        songs.append(
+            Song(
+                video_id=f"akbook:{url}",
+                title=_ak_strip_tags(tm.group(2)) or url,
+                artists=_ak_strip_tags(am.group(1)) if am else "",
+                album=_ak_strip_tags(nm.group(1)) if nm else "",
+                duration=_ak_strip_tags(dm.group(1)) if dm else "",
+                thumbnail=urljoin(AK_BASE + "/", cm.group(1)) if cm else None,
+                source="audiokniga",
+                source_url=url,
+            )
+        )
+        if len(songs) >= limit:
+            break
+    return songs
+
+
+def ak_fetch_text(url: str) -> str:
+    resp = http_session().get(
+        url, headers={"User-Agent": "Mozilla/5.0"}, timeout=(8, 20)
+    )
+    resp.raise_for_status()
+    return resp.text
+
+
+def ak_listing_songs(url: str, limit: int = 30) -> list:
+    return parse_ak_listing(ak_fetch_text(url), limit)
+
+
+def ak_book_chapters(url: str):
+    meta = parse_ak_book_page(ak_fetch_text(url))
+    if meta is None:
+        return None, []
+    raw = parse_ak_playlist(ak_fetch_text(meta["playlist_url"]), AK_BASE)
+    songs = [
+        Song(
+            video_id=ch["file"],
+            title=ch["title"],
+            artists=meta["author"],
+            album=meta["title"] or url,
+            duration="",
+            thumbnail=meta["cover"] or None,
+            source="audiokniga",
+            source_url=ch["file"],
+        )
+        for ch in raw
+    ]
+    return meta, songs
+
+
+def parse_ak_progress(text) -> dict:
+    try:
+        data = json.loads(text) if text else {}
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def ak_progress_update(
+    progress: dict, book_url: str, chapter_idx: int, position_ms: int, cap: int = 20
+) -> dict:
+    out = dict(progress or {})
+    out[book_url] = [int(chapter_idx), int(position_ms)]
+    while len(out) > cap:
+        out.pop(next(iter(out)))
+    return out
+
+
+class _AkListingWorker(QThread):
+    finished = pyqtSignal(object)
+
+    def __init__(self, url: str) -> None:
+        super().__init__()
+        self.url = url
+
+    def run(self) -> None:
+        try:
+            self.finished.emit((self.url, ak_listing_songs(self.url)))
+        except Exception as exc:
+            self.finished.emit((self.url, exc))
+
+
+class _AkBookWorker(QThread):
+    finished = pyqtSignal(object)
+
+    def __init__(self, url: str) -> None:
+        super().__init__()
+        self.url = url
+
+    def run(self) -> None:
+        try:
+            self.finished.emit((self.url, ak_book_chapters(self.url)))
+        except Exception as exc:
+            self.finished.emit((self.url, exc))
+
+
 class _ArtistTracksWorker(QThread):
     """Треки автора по имени: поиск артиста -> browse_id -> get_artist."""
 
@@ -15742,6 +15954,7 @@ class MusicWidget(QMainWindow):
         tiles.setSpacing(8)
         tile_defs = (
             ("Любимые", "heart_filled", "#ff2d55", "liked"),
+            ("Аудиокниги", "book", "#f59e0b", "books"),
             ("Подписки", "bell", "#a78bfa", "subs"),
             ("История", "clock", "#22d3ee", "history"),
             ("Replay", "repeat", "#7cfc5a", "replay"),
@@ -15771,6 +15984,38 @@ class MusicWidget(QMainWindow):
             tiles.setColumnStretch(index, 1)
             tiles.addWidget(button, 0, index)
         lib_lay.addLayout(tiles)
+
+        self.books_panel = QWidget()
+        books_grid = QGridLayout(self.books_panel)
+        books_grid.setSpacing(8)
+        for idx, (sec_title, sec_url) in enumerate(AK_SECTIONS):
+            btn = QToolButton()
+            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            btn.setText(sec_title)
+            btn.setFixedHeight(46)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            set_button_icon(btn, "book", 14, "#f59e0b")
+            btn.setStyleSheet(
+                "QToolButton { background: rgba(255,255,255,0.05);"
+                " color:#f4f4f7; border:1px solid rgba(255,255,255,0.08);"
+                " border-radius:10px; font-weight:600; font-size:9px;"
+                " padding: 2px; }"
+                "QToolButton:hover { background: rgba(244,63,94,0.14);"
+                " border-color: #f43f5e; }"
+            )
+            btn.clicked.connect(
+                lambda _checked=False, t=sec_title, u=sec_url: self._open_ak_category(
+                    t, u
+                )
+            )
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            books_grid.addWidget(btn, idx // 3, idx % 3)
+        self.books_panel.setVisible(False)
+        lib_lay.addWidget(self.books_panel)
+        self.btn_ak_back = QPushButton("← Разделы аудиокниг")
+        self.btn_ak_back.clicked.connect(self._ak_back)
+        self.btn_ak_back.setVisible(False)
+        lib_lay.addWidget(self.btn_ak_back)
 
         lib_lay.addSpacing(8)
         self.lbl_lib_title = QLabel("")
@@ -16952,6 +17197,16 @@ class MusicWidget(QMainWindow):
             category = "wave"
         self._library_category = category
         self.lib_list.clear()
+        if category == "books":
+            self._ak_nav_stack = []
+            self.books_panel.setVisible(True)
+            self.lib_list.setVisible(False)
+            self.btn_ak_back.setVisible(False)
+            self.lbl_lib_title.setText("Аудиокниги — выберите раздел")
+            return
+        self.books_panel.setVisible(False)
+        self.lib_list.setVisible(True)
+        self.btn_ak_back.setVisible(False)
         titles = {
             "liked": "Понравившиеся",
             "disliked": "Дизлайки",
@@ -16980,6 +17235,7 @@ class MusicWidget(QMainWindow):
             "replay": len(songs) if category == "replay" else len(self._replay_mix),
             "rutube_wave": len(self._radio_queue),
             "subs": len(self._author_subscriptions()),
+            "books": 0,
         }
         labels = {
             "liked": "Любимые",
@@ -16987,6 +17243,7 @@ class MusicWidget(QMainWindow):
             "replay": "Replay",
             "rutube_wave": "Волна Rutube",
             "subs": "Подписки",
+            "books": "Аудиокниги",
         }
         for cat, button in getattr(self, "_library_tiles", {}).items():
             number = counts.get(cat, 0)
@@ -17423,6 +17680,99 @@ class MusicWidget(QMainWindow):
         if self._view == "library" and self._library_category == "subs":
             self._show_library("subs")
 
+    def _ak_progress(self) -> dict:
+        return parse_ak_progress(str(self.settings.value("ak_progress", "") or ""))
+
+    def _save_ak_progress(self, song, played_ms: int) -> None:
+        if song is None or getattr(song, "source", "") != "audiokniga":
+            return
+        info = getattr(self, "_ak_chapters", {}).get(song.video_id)
+        if not info:
+            return
+        prog = ak_progress_update(
+            self._ak_progress(), info[0], info[1], int(played_ms or 0)
+        )
+        self.settings.setValue("ak_progress", json.dumps(prog, ensure_ascii=False))
+
+    def _ak_show_list(self, title: str, songs: list) -> None:
+        self.books_panel.setVisible(False)
+        self.lib_list.setVisible(True)
+        self.btn_ak_back.setVisible(True)
+        self.lib_list.clear()
+        for s in songs:
+            self.lib_list.add_song(s)
+        self.lbl_lib_title.setText(title)
+
+    def _open_ak_category(self, title: str, url: str) -> None:
+        from urllib.parse import urljoin
+
+        self.lbl_status.setText(f"Загружаю раздел «{title}»…")
+        if not hasattr(self, "_ak_nav_stack"):
+            self._ak_nav_stack = []
+        self._ak_nav_stack.append(("panel", "", ""))
+        worker = _AkListingWorker(urljoin(AK_BASE + "/", url))
+        worker.finished.connect(lambda res, t=title: self._on_ak_listing(t, res))
+        self._track_worker(worker)
+        worker.start()
+
+    def _on_ak_listing(self, title, result) -> None:
+        _url, payload = result
+        self.lbl_status.setText("")
+        if isinstance(payload, Exception):
+            self.lbl_status.setText(f"Аудиокниги: {payload}")
+            if getattr(self, "_ak_nav_stack", None):
+                self._ak_nav_stack.pop()
+            return
+        if not payload:
+            self.lbl_status.setText("В разделе ничего не найдено")
+            return
+        self._ak_last_listing = (title, _url, list(payload))
+        self._ak_show_list(f"{title} · {len(payload)} книг", payload)
+
+    def _open_audiobook(self, song: Song) -> None:
+        url = song.video_id.split(":", 1)[1]
+        self.lbl_status.setText(f"Открываю аудиокнигу «{song.title}»…")
+        if not hasattr(self, "_ak_nav_stack"):
+            self._ak_nav_stack = []
+        self._ak_nav_stack.append(("listing", "", ""))
+        worker = _AkBookWorker(url)
+        worker.finished.connect(self._on_ak_book)
+        self._track_worker(worker)
+        worker.start()
+
+    def _on_ak_book(self, result) -> None:
+        url, payload = result
+        self.lbl_status.setText("")
+        if isinstance(payload, Exception):
+            self.lbl_status.setText(f"Аудиокнига: {payload}")
+            if getattr(self, "_ak_nav_stack", None):
+                self._ak_nav_stack.pop()
+            return
+        meta, chapters = payload
+        if meta is None or not chapters:
+            self.lbl_status.setText("Главы не найдены")
+            if getattr(self, "_ak_nav_stack", None):
+                self._ak_nav_stack.pop()
+            return
+        self._ak_chapters = {s.video_id: (url, i) for i, s in enumerate(chapters)}
+        self._ak_show_list(
+            f"{meta.get('title') or 'Аудиокнига'} — {len(chapters)} глав",
+            chapters,
+        )
+        log_video(f"audiokniga opened: {url}, chapters={len(chapters)}")
+
+    def _ak_back(self) -> None:
+        stack = getattr(self, "_ak_nav_stack", [])
+        top = stack.pop() if stack else ("panel", "", "")
+        if top[0] == "listing" and getattr(self, "_ak_last_listing", None):
+            title, _url, songs = self._ak_last_listing
+            self._ak_show_list(f"{title} · {len(songs)} книг", songs)
+            return
+        self.books_panel.setVisible(True)
+        self.lib_list.setVisible(False)
+        self.btn_ak_back.setVisible(False)
+        self.lbl_lib_title.setText("Аудиокниги — выберите раздел")
+
     def _goto_artist(self, song: Song) -> None:
         """«Автор: …» из меню строки: список треков автора в результатах."""
         name = first_artist_name(song)
@@ -17487,6 +17837,9 @@ class MusicWidget(QMainWindow):
     ) -> None:
         if song.video_id.startswith("channel:"):
             self._open_channel(song)
+            return
+        if song.video_id.startswith("akbook:"):
+            self._open_audiobook(song)
             return
         log_video(f"play_song id={song.video_id} title={song.title}")
         # ручной запуск: даём загрузке и потоку ещё один шанс
@@ -17637,6 +17990,24 @@ class MusicWidget(QMainWindow):
             song, duration_to_ms(song.duration), via=via
         )
         self._play_log_song = song
+        if song.source == "audiokniga":
+            info = getattr(self, "_ak_chapters", {}).get(song.video_id)
+            saved = self._ak_progress().get(info[0]) if info else None
+            if (
+                saved
+                and len(saved) == 2
+                and int(saved[0]) == info[1]
+                and int(saved[1]) > 5000
+            ):
+                vid = song.video_id
+                target = int(saved[1]) / 1000.0
+
+                def _seek_resume(vid=vid, target=target):
+                    if self.current_song and self.current_song.video_id == vid:
+                        with contextlib.suppress(Exception):
+                            self.player.seek(target)
+
+                QTimer.singleShot(800, _seek_resume)
         self._scrobble_now_playing(song)
         self._maybe_fetch_ryd(song)
 
@@ -17682,6 +18053,7 @@ class MusicWidget(QMainWindow):
             self._maybe_scrobble_listen(
                 self._play_log_song, played_ms / 1000.0, duration_ms_total / 1000.0
             )
+            self._save_ak_progress(self._play_log_song, played_ms)
         self._user_switched = False
         self._play_event_id = 0
         self._play_log_song = None
@@ -17698,11 +18070,15 @@ class MusicWidget(QMainWindow):
         self._start_audio(song)
 
     def _start_audio(self, song: Song) -> None:
-        if song.source in ("radio", "url") and song.source_url:
+        if song.source in ("radio", "url", "audiokniga") and song.source_url:
             if self.player.play_stream(song.source_url):
                 self._current_file = song.source_url
                 self._set_play_icon(True)
-                self.lbl_status.setText("Радио играет")
+                self.lbl_status.setText(
+                    "Аудиокнига играет"
+                    if song.source == "audiokniga"
+                    else "Радио играет"
+                )
             else:
                 self.lbl_status.setText("Не удалось включить радио")
             return
