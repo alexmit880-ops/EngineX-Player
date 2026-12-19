@@ -7,11 +7,12 @@
 **Медиаплеер для Windows: музыка, видео, радио, IPTV и 5.1-звук в одном тёмном окне.**
 
 [![Release](https://img.shields.io/github/v/release/alexmit880-ops/EngineX-Player?label=release&color=f43f5e)](https://github.com/alexmit880-ops/EngineX-Player/releases)
+[![Downloads](https://img.shields.io/github/downloads/alexmit880-ops/EngineX-Player/total?label=downloads&color=green)](https://github.com/alexmit880-ops/EngineX-Player/releases)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-f43f5e)](LICENSE)
 [![Platform: Windows 10+](https://img.shields.io/badge/platform-Windows%2010%2B-0078d4)](#требования)
 [![Python: 3.11](https://img.shields.io/badge/python-3.11-3776ab)](https://www.python.org/)
 
-[Скачать](#скачать) · [Возможности](#возможности) · [Тесты](#тесты) · [Сборка](#сборка) · [Ограничения](#ограничения)
+[Скачать](#скачать) · [Возможности](#возможности) · [Тесты](#тесты) · [Сборка](#сборка) · [Архитектура](ARCHITECTURE.md) · [Ограничения](#ограничения)
 
 </div>
 
@@ -34,6 +35,10 @@
   pass-through битстрима AC3/DTS/TrueHD на ресивер, нормализация loudnorm или dynaudnorm;
 - gapless: предзагрузка следующего трека в плейлист mpv;
 - кэш оригиналов (Opus/m4a без перекодирования) и кэш видео.
+- отказоустойчивость звука (1.2.35): запасной аудиопоток предзагружается в фоне
+  с другого инстанса — при отказе основного движок сразу пробует его; ретраи
+  лесенкой 1,8/2,2/2,6/3 с, свежих URL — два шанса, полная перезагрузка клипа
+  становится последним средством.
 
 **Источники**
 - YouTube Music (поиск, чарты, подборки) и SoundCloud;
