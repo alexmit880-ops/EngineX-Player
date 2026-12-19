@@ -10656,22 +10656,60 @@ def ak_book_chapters(url: str):
     return meta, songs
 
 
+def _ak_prog_entry(raw) -> list:
+    """[глава, позиция мс, метка времени мс, название книги] из сырого значения."""
+    if not isinstance(raw, (list, tuple)):
+        return [0, 0, 0, ""]
+
+    def _int(i):
+        try:
+            return int(raw[i])
+        except Exception:
+            return 0
+
+    title = str(raw[3]) if len(raw) > 3 else ""
+    return [_int(0), _int(1), _int(2), title]
+
+
+def normalize_ak_progress(data) -> dict:
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): _ak_prog_entry(v) for k, v in data.items()}
+
+
 def parse_ak_progress(text) -> dict:
     try:
         data = json.loads(text) if text else {}
     except Exception:
         return {}
-    return data if isinstance(data, dict) else {}
+    return normalize_ak_progress(data)
 
 
 def ak_progress_update(
-    progress: dict, book_url: str, chapter_idx: int, position_ms: int, cap: int = 20
+    progress: dict,
+    book_url: str,
+    chapter_idx: int,
+    position_ms: int,
+    cap: int = 20,
+    ts: int = 0,
+    title: str = "",
 ) -> dict:
-    out = dict(progress or {})
-    out[book_url] = [int(chapter_idx), int(position_ms)]
+    out = normalize_ak_progress(progress)
+    stamp = int(ts) or int(time.time() * 1000)
+    out[book_url] = [int(chapter_idx), int(position_ms), stamp, str(title or "")]
     while len(out) > cap:
         out.pop(next(iter(out)))
     return out
+
+
+def merge_ak_progress(local, remote) -> dict:
+    """LWW по книге: побеждает запись со свежей меткой времени (при равной — большая позиция)."""
+    merged = normalize_ak_progress(remote)
+    for k, v in normalize_ak_progress(local).items():
+        old = merged.get(k)
+        if old is None or (v[2], v[1], v[0]) >= (old[2], old[1], old[0]):
+            merged[k] = v
+    return merged
 
 
 class _AkListingWorker(QThread):
@@ -14911,13 +14949,23 @@ def _read_sync_file(path) -> Optional[dict]:
                         }
                     )
         subs = {"ts": subs_ts, "items": subs_items}
-    return {"version": SYNC_VERSION, "likes": cleaned, "subs": subs}
+    return {
+        "version": SYNC_VERSION,
+        "likes": cleaned,
+        "subs": subs,
+        "books": normalize_ak_progress(data.get("books")),
+    }
 
 
 def read_sync_library(path) -> dict:
     """Читает файл синхронизации. Нет файла/битый JSON/чужой формат -> пробуем
     резервную копию .bak; если и её нет - пусто."""
-    empty = {"version": SYNC_VERSION, "likes": {}, "subs": {"ts": 0, "items": []}}
+    empty = {
+        "version": SYNC_VERSION,
+        "likes": {},
+        "subs": {"ts": 0, "items": []},
+        "books": {},
+    }
     data = _read_sync_file(path)
     if data is not None:
         return data
@@ -15061,6 +15109,23 @@ def read_sync_conflicts(folder) -> tuple[dict, int]:
     return merged, count
 
 
+def read_sync_conflict_books(folder) -> dict:
+    """Закладки книг из конфликтных копий файла синхронизации (LWW-слияние)."""
+    folder = Path(folder)
+    merged: dict = {}
+    try:
+        candidates = sorted(folder.glob("enginex_library*.json"))
+    except OSError:
+        return {}
+    for candidate in candidates:
+        if candidate.name in (SYNC_FILE_NAME, SYNC_BACKUP_NAME):
+            continue
+        books = normalize_ak_progress(read_sync_library(candidate).get("books"))
+        if books:
+            merged = merge_ak_progress(merged, books)
+    return merged
+
+
 def _song_from_sync_entry(track_id: str, entry: dict) -> Song:
     source = str(entry.get("source") or "")
     if ":" in track_id:
@@ -15101,7 +15166,7 @@ def _sync_file_version(path) -> Optional[int]:
     return None
 
 
-def sync_library_once(events: "EventLog", sync_dir=None) -> dict:
+def sync_library_once(events: "EventLog", sync_dir=None, ak_progress=None) -> dict:
     """Сливает локальное избранное с общим файлом в папке OneDrive."""
     folder = Path(sync_dir) if sync_dir else default_sync_dir()
     if folder is None:
@@ -15128,6 +15193,11 @@ def sync_library_once(events: "EventLog", sync_dir=None) -> dict:
     local = library_state_from_db(events.path)
     merged = merge_library(local, remote["likes"])
     applied = apply_library_state(events, merged)
+    remote_books = normalize_ak_progress(remote.get("books"))
+    conflict_books = read_sync_conflict_books(folder)
+    if conflict_books:
+        remote_books = merge_ak_progress(remote_books, conflict_books)
+    merged_books = merge_ak_progress(normalize_ak_progress(ak_progress), remote_books)
     write_sync_library(
         path,
         {
@@ -15135,6 +15205,7 @@ def sync_library_once(events: "EventLog", sync_dir=None) -> dict:
             "updated_at": EventLog.now(),
             "likes": merged,
             "subs": remote.get("subs", {"ts": 0, "items": []}),
+            "books": merged_books,
         },
     )
     return {
@@ -15143,6 +15214,7 @@ def sync_library_once(events: "EventLog", sync_dir=None) -> dict:
         "applied": applied,
         "likes": len(merged),
         "merged": merged,
+        "books": merged_books,
         "conflicts": conflict_count,
     }
 
@@ -15988,6 +16060,10 @@ class MusicWidget(QMainWindow):
         self.books_panel = QWidget()
         books_grid = QGridLayout(self.books_panel)
         books_grid.setSpacing(8)
+        self.btn_ak_continue = QPushButton("")
+        self.btn_ak_continue.clicked.connect(self._ak_continue_play)
+        self.btn_ak_continue.setVisible(False)
+        books_grid.addWidget(self.btn_ak_continue, 0, 0, 1, 3)
         for idx, (sec_title, sec_url) in enumerate(AK_SECTIONS):
             btn = QToolButton()
             btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
@@ -16009,7 +16085,7 @@ class MusicWidget(QMainWindow):
                 )
             )
             btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            books_grid.addWidget(btn, idx // 3, idx % 3)
+            books_grid.addWidget(btn, idx // 3 + 1, idx % 3)
         self.books_panel.setVisible(False)
         lib_lay.addWidget(self.books_panel)
         self.btn_ak_back = QPushButton("← Разделы аудиокниг")
@@ -17203,6 +17279,7 @@ class MusicWidget(QMainWindow):
             self.lib_list.setVisible(False)
             self.btn_ak_back.setVisible(False)
             self.lbl_lib_title.setText("Аудиокниги — выберите раздел")
+            self._ak_refresh_continue()
             return
         self.books_panel.setVisible(False)
         self.lib_list.setVisible(True)
@@ -17690,9 +17767,14 @@ class MusicWidget(QMainWindow):
         if not info:
             return
         prog = ak_progress_update(
-            self._ak_progress(), info[0], info[1], int(played_ms or 0)
+            self._ak_progress(),
+            info[0],
+            info[1],
+            int(played_ms or 0),
+            title=getattr(song, "album", "") or "",
         )
         self.settings.setValue("ak_progress", json.dumps(prog, ensure_ascii=False))
+        self._schedule_library_sync()
 
     def _ak_show_list(self, title: str, songs: list) -> None:
         self.books_panel.setVisible(False)
@@ -17760,6 +17842,10 @@ class MusicWidget(QMainWindow):
             chapters,
         )
         log_video(f"audiokniga opened: {url}, chapters={len(chapters)}")
+        auto = int(getattr(self, "_ak_autoplay_idx", -1) or -1)
+        self._ak_autoplay_idx = -1
+        if 0 <= auto < len(chapters):
+            self._play_song(chapters[auto])
 
     def _ak_back(self) -> None:
         stack = getattr(self, "_ak_nav_stack", [])
@@ -17772,6 +17858,38 @@ class MusicWidget(QMainWindow):
         self.lib_list.setVisible(False)
         self.btn_ak_back.setVisible(False)
         self.lbl_lib_title.setText("Аудиокниги — выберите раздел")
+
+    def _ak_refresh_continue(self) -> None:
+        prog = self._ak_progress()
+        if not prog:
+            self.btn_ak_continue.setVisible(False)
+            return
+        book_url, entry = max(
+            prog.items(), key=lambda kv: (kv[1][2], kv[1][1], kv[1][0])
+        )
+        title = entry[3] if len(entry) > 3 and entry[3] else "книга"
+        self._ak_continue_target = (book_url, int(entry[0]), title)
+        self.btn_ak_continue.setText(
+            f"▶ Продолжить: {title} · глава {int(entry[0]) + 1}"
+        )
+        self.btn_ak_continue.setVisible(True)
+
+    def _ak_continue_play(self) -> None:
+        target = getattr(self, "_ak_continue_target", None)
+        if not target:
+            return
+        book_url, idx, title = target
+        if not hasattr(self, "_ak_nav_stack"):
+            self._ak_nav_stack = []
+        self._ak_nav_stack.append(("panel", "", ""))
+        self._ak_autoplay_idx = int(idx)
+        fake = Song(
+            video_id=f"akbook:{book_url}",
+            title=title or "Аудиокнига",
+            source="audiokniga",
+            source_url=book_url,
+        )
+        self._open_audiobook(fake)
 
     def _goto_artist(self, song: Song) -> None:
         """«Автор: …» из меню строки: список треков автора в результатах."""
@@ -20882,13 +21000,18 @@ class MusicWidget(QMainWindow):
 
     def _sync_library(self, silent: bool = False) -> None:
         """Слияние избранного с общим файлом в OneDrive (побеждает свежее)."""
-        result = sync_library_once(self._events)
+        result = sync_library_once(self._events, ak_progress=self._ak_progress())
         if not result.get("ok"):
             if not silent:
                 self.lbl_status.setText(
                     f"Синхронизация: {result.get('reason', 'ошибка')}"
                 )
             return
+        if result.get("books") is not None:
+            self.settings.setValue(
+                "ak_progress",
+                json.dumps(result["books"], ensure_ascii=False),
+            )
         if result.get("merged"):
             self._apply_sync_to_lists(result["merged"])
             if getattr(self, "_view", None) == "library":

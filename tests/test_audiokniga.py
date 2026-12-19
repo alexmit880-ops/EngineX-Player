@@ -117,14 +117,57 @@ def test_ak_progress_roundtrip_and_cap():
     assert main.parse_ak_progress("") == {}
     assert main.parse_ak_progress("{bad") == {}
     assert main.parse_ak_progress("[1,2]") == {}
-    prog = main.ak_progress_update({}, "book1", 2, 12345)
-    assert prog == {"book1": [2, 12345]}
-    prog = main.ak_progress_update(prog, "book1", 3, 999)
-    assert prog == {"book1": [3, 999]}
-    big = {f"b{i}": [0, 0] for i in range(25)}
+    prog = main.ak_progress_update({}, "book1", 2, 12345, ts=777, title="Книга")
+    assert prog == {"book1": [2, 12345, 777, "Книга"]}
+    prog = main.ak_progress_update(prog, "book1", 3, 999, ts=888)
+    assert prog["book1"][:3] == [3, 999, 888]
+    # легаси-формат из двух элементов нормализуется
+    legacy = main.parse_ak_progress('{"b": [1, 2000]}')
+    assert legacy == {"b": [1, 2000, 0, ""]}
+    big = {f"b{i}": [0, 0, i, ""] for i in range(25)}
     capped = main.ak_progress_update(big, "new", 0, 1, cap=20)
     assert len(capped) == 20
     assert "new" in capped
+
+
+def test_merge_ak_progress_lww_by_ts():
+    local = {"b1": [1, 1000, 1000, "К"], "b2": [0, 300, 3000, "Д"]}
+    remote = {"b1": [2, 5000, 2000, "К"], "b3": [4, 100, 500, "Т"]}
+    merged = main.merge_ak_progress(local, remote)
+    assert merged["b1"] == [2, 5000, 2000, "К"]  # remote свежее
+    assert merged["b2"] == [0, 300, 3000, "Д"]  # только локальная
+    assert merged["b3"][0] == 4  # только удалённая
+    # равная метка — выигрывает большая позиция
+    tie = main.merge_ak_progress({"b": [0, 9000, 100, ""]}, {"b": [0, 1000, 100, ""]})
+    assert tie["b"][1] == 9000
+
+
+def test_sync_library_once_merges_books(tmp_path):
+    import json as _json
+
+    folder = tmp_path
+    (folder / main.SYNC_FILE_NAME).write_text(
+        _json.dumps(
+            {"version": 1, "likes": {}, "books": {"book1": [2, 5000, 2000, "Книга"]}},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    events = main.EventLog(folder / "events.db")
+    result = main.sync_library_once(
+        events,
+        sync_dir=folder,
+        ak_progress={
+            "book1": [1, 1000, 1000, "Книга"],
+            "book2": [0, 300, 3000, "Другая"],
+        },
+    )
+    assert result["ok"]
+    assert result["books"]["book1"] == [2, 5000, 2000, "Книга"]
+    assert result["books"]["book2"][:2] == [0, 300]
+    on_disk = _json.loads((folder / main.SYNC_FILE_NAME).read_text(encoding="utf-8"))
+    assert on_disk["books"]["book1"][1] == 5000
+    assert on_disk["books"]["book2"][1] == 300
 
 
 def test_ak_sections_cover_genres_and_collections():
