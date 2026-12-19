@@ -17860,6 +17860,8 @@ class MusicWidget(QMainWindow):
         self.lbl_lib_title.setText("Аудиокниги — выберите раздел")
 
     def _ak_refresh_continue(self) -> None:
+        if not hasattr(self, "btn_ak_continue"):
+            return
         prog = self._ak_progress()
         if not prog:
             self.btn_ak_continue.setVisible(False)
@@ -18015,7 +18017,11 @@ class MusicWidget(QMainWindow):
             # контекст списка, из которого запустили трек (подборка в
             # home_list, поиск/библиотека в list_results): Next/Prev идут
             # по нему, не смешиваясь с похожими другого источника
-            for _lst in (getattr(self, "home_list", None), self.list_results):
+            for _lst in (
+                getattr(self, "home_list", None),
+                self.list_results,
+                getattr(self, "lib_list", None),
+            ):
                 if _lst is None:
                     continue
                 try:
@@ -20570,7 +20576,10 @@ class MusicWidget(QMainWindow):
 
     def _scrobblable(self, song) -> bool:
         return bool(
-            song is not None and song.artists and song.title and song.source != "radio"
+            song is not None
+            and song.artists
+            and song.title
+            and song.source not in ("radio", "audiokniga")
         )
 
     def _scrobble_now_playing(self, song: Song) -> None:
@@ -21014,8 +21023,16 @@ class MusicWidget(QMainWindow):
             )
         if result.get("merged"):
             self._apply_sync_to_lists(result["merged"])
-            if getattr(self, "_view", None) == "library":
+            if (
+                getattr(self, "_view", None) == "library"
+                and getattr(self, "_library_category", "") != "books"
+            ):
                 self._show_library(self._library_category)
+        if (
+            getattr(self, "_view", None) == "library"
+            and getattr(self, "_library_category", "") == "books"
+        ):
+            self._ak_refresh_continue()
         if not silent:
             self.lbl_status.setText(
                 f"Синхронизация OneDrive: {result['likes']} треков, "
