@@ -14678,13 +14678,34 @@ def _read_sync_file(path) -> Optional[dict]:
         item = _clean_sync_entry(entry)
         if item is not None and track_id:
             cleaned[str(track_id)] = item
-    return {"version": SYNC_VERSION, "likes": cleaned}
+    subs = {"ts": 0, "items": []}
+    subs_raw = data.get("subs")
+    if isinstance(subs_raw, dict):
+        try:
+            subs_ts = int(subs_raw.get("ts") or 0)
+        except (TypeError, ValueError):
+            subs_ts = 0
+        subs_items = []
+        for item in subs_raw.get("items") or []:
+            if isinstance(item, dict):
+                nm = str(item.get("name") or "")
+                iid = str(item.get("id") or "")
+                if nm or iid:
+                    subs_items.append(
+                        {
+                            "source": str(item.get("source") or "youtube"),
+                            "name": nm,
+                            "id": iid,
+                        }
+                    )
+        subs = {"ts": subs_ts, "items": subs_items}
+    return {"version": SYNC_VERSION, "likes": cleaned, "subs": subs}
 
 
 def read_sync_library(path) -> dict:
     """Читает файл синхронизации. Нет файла/битый JSON/чужой формат -> пробуем
     резервную копию .bak; если и её нет - пусто."""
-    empty = {"version": SYNC_VERSION, "likes": {}}
+    empty = {"version": SYNC_VERSION, "likes": {}, "subs": {"ts": 0, "items": []}}
     data = _read_sync_file(path)
     if data is not None:
         return data
@@ -14890,6 +14911,7 @@ def sync_library_once(events: "EventLog", sync_dir=None) -> dict:
         remote = {
             "version": SYNC_VERSION,
             "likes": merge_library(remote["likes"], conflict_likes),
+            "subs": remote.get("subs", {"ts": 0, "items": []}),
         }
     local = library_state_from_db(events.path)
     merged = merge_library(local, remote["likes"])
@@ -14900,6 +14922,7 @@ def sync_library_once(events: "EventLog", sync_dir=None) -> dict:
             "version": SYNC_VERSION,
             "updated_at": EventLog.now(),
             "likes": merged,
+            "subs": remote.get("subs", {"ts": 0, "items": []}),
         },
     )
     return {
