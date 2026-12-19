@@ -187,6 +187,50 @@ def test_subscriptions_worker_mixes_sources(monkeypatch):
     assert svc.used_id == "UC2"
 
 
+class _FakeList:
+    def __init__(self, songs):
+        self._songs = list(songs)
+
+    def songs(self):
+        return list(self._songs)
+
+    def clear(self):
+        self._songs = []
+
+    def add_song(self, s):
+        self._songs.append(s)
+
+
+class _FakeLabel:
+    def __init__(self, t):
+        self._t = t
+
+    def text(self):
+        return self._t
+
+    def setText(self, t):
+        self._t = t
+
+
+def test_results_back_stack_push_pop():
+    fake = SimpleNamespace(
+        list_results=_FakeList(["a", "b"]), lbl_results=_FakeLabel("Поиск")
+    )
+    fake._set_results_filter = lambda kind: None
+    main.MusicWidget._push_results_back(fake)
+    fake.list_results.clear()
+    fake.list_results.add_song("c")
+    fake.lbl_results.setText("Автор")
+    assert main.MusicWidget._pop_results_back(fake) is True
+    assert fake.list_results.songs() == ["a", "b"]
+    assert fake.lbl_results.text() == "Поиск"
+    assert main.MusicWidget._pop_results_back(fake) is False
+    # пустой список не пушится
+    fake.list_results.clear()
+    main.MusicWidget._push_results_back(fake)
+    assert main.MusicWidget._pop_results_back(fake) is False
+
+
 class _FakeResp:
     def __init__(self, payload):
         self._p = payload

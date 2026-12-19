@@ -17426,6 +17426,24 @@ class MusicWidget(QMainWindow):
             ):
                 self._exit_theater()
                 return True
+            # Backspace: назад по результатам (автор/канал -> предыдущий поиск),
+            # в библиотеке аудиокниг — по разделам. В полях ввода не отбираем.
+            if event.key() == Qt.Key.Key_Backspace and not isinstance(
+                focus, (QLineEdit, QComboBox, QSlider, QDoubleSpinBox, QTextEdit)
+            ):
+                if (
+                    getattr(self, "_view", None) == "library"
+                    and getattr(self, "_library_category", "") == "books"
+                    and hasattr(self, "books_panel")
+                    and not self.books_panel.isVisible()
+                ):
+                    self._ak_back()
+                    return True
+                elif (
+                    getattr(self, "_view", None) == "search"
+                    and self._pop_results_back()
+                ):
+                    return True
             if not self._video_active:
                 # стрелки не отбираем у полей ввода, слайдеров и спинбоксов
                 blocked = isinstance(
@@ -17687,6 +17705,7 @@ class MusicWidget(QMainWindow):
         if isinstance(payload, Exception):
             QMessageBox.critical(self, "Ошибка поиска", str(payload))
             return
+        self._push_results_back()
         self.list_results.clear()
         for s in payload:
             self.list_results.add_song(s)
@@ -17893,6 +17912,31 @@ class MusicWidget(QMainWindow):
         )
         self._open_audiobook(fake)
 
+    def _push_results_back(self) -> None:
+        """Запоминает текущий список результатов для возврата по Backspace."""
+        stack = getattr(self, "_results_back_stack", None)
+        if stack is None:
+            stack = self._results_back_stack = []
+        try:
+            songs = self.list_results.songs()
+        except Exception:
+            return
+        if songs:
+            stack.append((self.lbl_results.text(), list(songs)))
+            del stack[:-20]
+
+    def _pop_results_back(self) -> bool:
+        stack = getattr(self, "_results_back_stack", None)
+        if not stack:
+            return False
+        title, songs = stack.pop()
+        self._set_results_filter("")
+        self.list_results.clear()
+        for s in songs:
+            self.list_results.add_song(s)
+        self.lbl_results.setText(title)
+        return True
+
     def _goto_artist(self, song: Song) -> None:
         """«Автор: …» из меню строки: список треков автора в результатах."""
         name = first_artist_name(song)
@@ -17921,6 +17965,7 @@ class MusicWidget(QMainWindow):
             self.lbl_status.setText(f"Автор не найден: {name}")
             return
         self._set_view("search")
+        self._push_results_back()
         self._set_results_filter("")
         self.list_results.clear()
         for s in payload:
@@ -17945,6 +17990,7 @@ class MusicWidget(QMainWindow):
                 self, "Канал", f"Не удалось открыть канал «{title}»: {payload}"
             )
             return
+        self._push_results_back()
         self._set_results_filter("")
         self.list_results.clear()
         for song in payload:
