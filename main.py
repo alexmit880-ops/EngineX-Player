@@ -9855,6 +9855,8 @@ class SongRow(QFrame):
             "Убрать из понравившихся" if self.song.liked else "Нравится"
         )
         queue = menu.addAction("В очередь")
+        artist_name = first_artist_name(self.song)
+        artist_act = menu.addAction(f"Автор: {artist_name}") if artist_name else None
         info = menu.addAction("Инфо…")
         download = menu.addAction("Скачать")
         copy = menu.addAction("Скопировать ссылку")
@@ -9871,6 +9873,8 @@ class SongRow(QFrame):
             copy: "copy",
             hide: "hide",
         }
+        if artist_act is not None:
+            actions[artist_act] = "artist"
         action = actions.get(chosen)
         if action:
             self.action_requested.emit(self.song, action)
@@ -10310,6 +10314,52 @@ class RadioBuilderDialog(QDialog):
         self._add_seed(
             RadioSeed(kind="genre", seed_id=pid, title=title, subtitle=subtitle)
         )
+
+
+def first_artist_name(song) -> str:
+    """Первый автор из строки исполнителей («A, B» -> «A»)."""
+    raw = str(getattr(song, "artists", "") or getattr(song, "artist", "") or "").strip()
+    if not raw:
+        return ""
+    return raw.split(",")[0].strip()
+
+
+def pick_artist_match(artists: list, name: str):
+    """Точное совпадение имени (без регистра) приоритетнее первого результата."""
+    want = name.casefold().strip()
+    fallback = None
+    for a in artists or []:
+        if not isinstance(a, dict) or not a.get("browse_id"):
+            continue
+        if fallback is None:
+            fallback = a
+        if str(a.get("name", "")).casefold().strip() == want:
+            return a
+    return fallback
+
+
+class _ArtistTracksWorker(QThread):
+    """Треки автора по имени: поиск артиста -> browse_id -> get_artist."""
+
+    finished = pyqtSignal(object)
+
+    def __init__(self, service: YTMusicService, name: str) -> None:
+        super().__init__()
+        self.service = service
+        self.name = name
+
+    def run(self) -> None:
+        try:
+            match = pick_artist_match(self.service.search_artists(self.name), self.name)
+            if match is None:
+                self.finished.emit((self.name, []))
+                return
+            tracks = self.service.get_artist_seed_tracks(
+                str(match["browse_id"]), limit=50
+            )
+            self.finished.emit((self.name, tracks))
+        except Exception as exc:
+            self.finished.emit((self.name, exc))
 
 
 class _ArtistSearchWorker(QThread):
@@ -17115,6 +17165,35 @@ class MusicWidget(QMainWindow):
         if not payload:
             self.lbl_status.setText("Internet Archive: ничего не найдено")
 
+    def _goto_artist(self, song: Song) -> None:
+        """«Автор: …» из меню строки: список треков автора в результатах."""
+        name = first_artist_name(song)
+        if not name:
+            self.lbl_status.setText("У трека нет автора")
+            return
+        self.lbl_status.setText(f"Открываю автора «{name}»…")
+        self._artist_tracks_worker = _ArtistTracksWorker(self.service, name)
+        self._artist_tracks_worker.finished.connect(self._on_artist_tracks)
+        self._track_worker(self._artist_tracks_worker)
+        self._artist_tracks_worker.start()
+
+    def _on_artist_tracks(self, result) -> None:
+        name, payload = result
+        self.lbl_status.setText("")
+        if isinstance(payload, Exception):
+            self.lbl_status.setText(f"Автор «{name}»: {payload}")
+            return
+        if not payload:
+            self.lbl_status.setText(f"Автор не найден: {name}")
+            return
+        self._set_view("search")
+        self._set_results_filter("")
+        self.list_results.clear()
+        for s in payload:
+            self.list_results.add_song(s)
+        self.lbl_results.setText(f"Автор «{name}» — {len(payload)} треков")
+        log_video(f"artist opened: {name}, {len(payload)} tracks")
+
     def _open_channel(self, song: Song) -> None:
         """Строка канала в поиске: грузим видео канала вместо 'воспроизведения'."""
         channel_id = song.video_id.split(":", 1)[1]
@@ -18170,6 +18249,8 @@ class MusicWidget(QMainWindow):
         elif action == "queue":
             self._radio_queue.insert(0, song)
             self.lbl_status.setText("Добавлено в очередь")
+        elif action == "artist":
+            self._goto_artist(song)
         elif action == "info":
             self._show_info(song)
         elif action == "copy":
