@@ -23,6 +23,7 @@ LISTING_HTML = """
 """
 
 BOOK_PAGE_HTML = """
+<img data-src="/uploads/posts/sidebar-popular.jpg">
 <h1 class="short-title">Убивать, чтобы жить. Текст заголовка</h1>
 <div class="fimg"><img data-src="/uploads/posts/x.jpg"></div>
 <div class="finfo">

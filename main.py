@@ -10578,7 +10578,13 @@ def parse_ak_book_page(html: str):
 
     dur_m = re.search(r"Время:\s*</span>\s*([^<\n]+)", html)
 
-    cover_m = re.search(r'data-src="(/uploads/[^"]+)"', html)
+    # Обложка книги — первая data-src ПОСЛЕ заголовка: до него в разметке
+    # стоит сайдбар «популярное» с чужими обложками.
+    cover_m = (
+        re.search(r'data-src="(/uploads/[^"]+)"', html[title_m.end() :])
+        if title_m
+        else None
+    )
     return {
         "title": _ak_strip_tags(title_m.group(1)) if title_m else "",
         "playlist_url": urljoin(AK_BASE + "/", pl_m.group(1)),
