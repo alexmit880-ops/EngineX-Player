@@ -101,6 +101,92 @@ def test_row_menu_has_artist_action():
     )
 
 
+def test_song_author_sub_sources():
+    yt = SimpleNamespace(source="youtube", artists="A, B", artist="A", author_id="")
+    assert main.song_author_sub(yt) == {
+        "source": "youtube",
+        "name": "A",
+        "id": "",
+    }
+    ru = SimpleNamespace(source="rutube", artists="Chan", artist="Chan", author_id="42")
+    assert main.song_author_sub(ru) == {
+        "source": "rutube",
+        "name": "Chan",
+        "id": "42",
+    }
+    none = SimpleNamespace(source="youtube", artists="", artist="", author_id="")
+    assert main.song_author_sub(none) is None
+
+
+def test_toggle_subscription_add_remove():
+    sub = {"source": "youtube", "name": "A", "id": ""}
+    subs, added = main.toggle_author_subscription([], sub)
+    assert added and len(subs) == 1
+    subs, added = main.toggle_author_subscription(
+        subs, {"source": "youtube", "name": "a", "id": ""}
+    )
+    assert not added and subs == []
+
+
+def test_toggle_rutube_matches_by_id_then_name():
+    subs = [{"source": "rutube", "name": "Old", "id": "42"}]
+    out, added = main.toggle_author_subscription(
+        subs, {"source": "rutube", "name": "New", "id": "42"}
+    )
+    assert not added and out == []
+    out, added = main.toggle_author_subscription(
+        subs, {"source": "rutube", "name": "old", "id": ""}
+    )
+    assert not added and out == []
+    out, added = main.toggle_author_subscription(
+        subs, {"source": "youtube", "name": "Old", "id": ""}
+    )
+    assert added and len(out) == 2
+
+
+def test_parse_author_subscriptions_roundtrip_and_garbage():
+    import json as _json
+
+    subs = [{"source": "rutube", "name": "C", "id": "1"}]
+    assert main.parse_author_subscriptions(_json.dumps(subs)) == subs
+    assert main.parse_author_subscriptions("{broken") == []
+    assert main.parse_author_subscriptions("") == []
+    assert main.parse_author_subscriptions('{"a": 1}') == []
+    assert main.parse_author_subscriptions('[{"x": 1}, {"name": "N"}]') == [
+        {"name": "N"}
+    ]
+
+
+def test_interleave_author_tracks_round_robin():
+    assert main.interleave_author_tracks([[1, 2], [3], [4, 5, 6]]) == [
+        1,
+        3,
+        4,
+        2,
+        5,
+        6,
+    ]
+    assert main.interleave_author_tracks([[], []]) == []
+
+
+def test_subscriptions_worker_mixes_sources(monkeypatch):
+    svc = FakeService(
+        artists=[{"name": "target", "browse_id": "UC2"}],
+        tracks=["y1", "y2"],
+    )
+    monkeypatch.setattr(main, "rutube_author_songs", lambda sid, limit=8: ["r1"])
+    subs = [
+        {"source": "youtube", "name": "Target", "id": ""},
+        {"source": "rutube", "name": "Chan", "id": "42"},
+    ]
+    out = []
+    worker = main._SubscriptionsWorker(svc, subs)
+    worker.finished.connect(out.append)
+    worker.run()
+    assert out == [(["y1", "r1", "y2"], 2)]
+    assert svc.used_id == "UC2"
+
+
 class _FakeResp:
     def __init__(self, payload):
         self._p = payload

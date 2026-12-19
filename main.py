@@ -955,6 +955,19 @@ def draw_icon(
             p.setBrush(QBrush(col))
             p.setPen(Qt.PenStyle.NoPen)
         p.drawPath(heart)
+    elif kind == "bell":
+        p.setBrush(QBrush(col))
+        p.setPen(Qt.PenStyle.NoPen)
+        bell = QPainterPath()
+        bell.moveTo(pt(0.5, 0.12))
+        bell.cubicTo(pt(0.32, 0.16), pt(0.26, 0.34), pt(0.26, 0.52))
+        bell.lineTo(pt(0.18, 0.66))
+        bell.lineTo(pt(0.82, 0.66))
+        bell.lineTo(pt(0.74, 0.52))
+        bell.cubicTo(pt(0.74, 0.34), pt(0.68, 0.16), pt(0.5, 0.12))
+        bell.closeSubpath()
+        p.drawPath(bell)
+        p.drawEllipse(QRectF(pt(0.42, 0.7), pt(0.58, 0.84)))
     elif kind == "thumb_down":
         p.drawRoundedRect(QRectF(0.18 * u, 0.22 * u, 0.2 * u, 0.34 * u), 2, 2)
         thumb = QPainterPath()
@@ -9886,6 +9899,11 @@ class SongRow(QFrame):
         queue = menu.addAction("В очередь")
         artist_name = first_artist_name(self.song)
         artist_act = menu.addAction(f"Автор: {artist_name}") if artist_name else None
+        subscribe_act = (
+            menu.addAction(f"Подписаться на автора: {artist_name}")
+            if artist_name
+            else None
+        )
         info = menu.addAction("Инфо…")
         download = menu.addAction("Скачать")
         copy = menu.addAction("Скопировать ссылку")
@@ -9904,6 +9922,8 @@ class SongRow(QFrame):
         }
         if artist_act is not None:
             actions[artist_act] = "artist"
+        if subscribe_act is not None:
+            actions[subscribe_act] = "subscribe"
         action = actions.get(chosen)
         if action:
             self.action_requested.emit(self.song, action)
@@ -10365,6 +10385,109 @@ def pick_artist_match(artists: list, name: str):
         if str(a.get("name", "")).casefold().strip() == want:
             return a
     return fallback
+
+
+def subs_match(a: dict, b: dict) -> bool:
+    """Одна подписка? Источник тот же, и (id совпали) или (имена совпали)."""
+    if str(a.get("source") or "youtube") != str(b.get("source") or "youtube"):
+        return False
+    ia, ib = str(a.get("id") or "").strip(), str(b.get("id") or "").strip()
+    if ia and ib:
+        return ia == ib
+    return (
+        str(a.get("name") or "").strip().casefold()
+        == str(b.get("name") or "").strip().casefold()
+    )
+
+
+def song_author_sub(song):
+    """Подписка из трека: {source, name, id}; None, если автора нет."""
+    name = first_artist_name(song)
+    if not name:
+        return None
+    source = "rutube" if getattr(song, "source", "") == "rutube" else "youtube"
+    sid = (
+        str(getattr(song, "author_id", "") or "").strip() if source == "rutube" else ""
+    )
+    return {"source": source, "name": name, "id": sid}
+
+
+def toggle_author_subscription(subs: list, sub: dict):
+    """(новый список, добавлен ли). Повторный вызов тем же автором — отписка."""
+    out = []
+    removed = False
+    for s in subs or []:
+        if isinstance(s, dict) and subs_match(s, sub):
+            removed = True
+            continue
+        out.append(s)
+    if removed:
+        return out, False
+    return out + [dict(sub)], True
+
+
+def parse_author_subscriptions(text) -> list:
+    try:
+        data = json.loads(text) if text else []
+    except Exception:
+        return []
+    if not isinstance(data, list):
+        return []
+    return [s for s in data if isinstance(s, dict) and (s.get("name") or s.get("id"))]
+
+
+def interleave_author_tracks(per_author: list) -> list:
+    """Круговая выдача по авторам: 1-й трек каждого, затем 2-й и т.д."""
+    out = []
+    idx = 0
+    active = True
+    while active:
+        active = False
+        for tracks in per_author:
+            if idx < len(tracks):
+                out.append(tracks[idx])
+                active = True
+        idx += 1
+    return out
+
+
+class _SubscriptionsWorker(QThread):
+    """Свежие треки подписок: по лимиту от каждого автора, вперемешку."""
+
+    finished = pyqtSignal(object)
+
+    def __init__(self, service, subs: list) -> None:
+        super().__init__()
+        self.service = service
+        self.subs = list(subs or [])
+
+    def _fetch(self, sub: dict) -> list:
+        name = str(sub.get("name") or "")
+        if str(sub.get("source") or "youtube") == "rutube":
+            sid = str(sub.get("id") or "").strip()
+            if sid:
+                return rutube_author_songs(sid, limit=8)
+            return filter_songs_by_author_name(rutube_search(name, limit=8), name)
+        sid = str(sub.get("id") or "").strip()
+        if not sid and self.service is not None:
+            match = pick_artist_match(self.service.search_artists(name), name)
+            sid = str(match["browse_id"]) if match else ""
+        if not sid or self.service is None:
+            return []
+        return self.service.get_artist_seed_tracks(sid, limit=8)
+
+    def run(self) -> None:
+        per_author = []
+        ok = 0
+        for sub in self.subs:
+            try:
+                tracks = self._fetch(sub)
+            except Exception:
+                continue
+            if tracks:
+                per_author.append(tracks)
+                ok += 1
+        self.finished.emit((interleave_author_tracks(per_author), ok))
 
 
 class _ArtistTracksWorker(QThread):
@@ -15596,6 +15719,7 @@ class MusicWidget(QMainWindow):
         tiles.setSpacing(8)
         tile_defs = (
             ("Любимые", "heart_filled", "#ff2d55", "liked"),
+            ("Подписки", "bell", "#a78bfa", "subs"),
             ("История", "clock", "#22d3ee", "history"),
             ("Replay", "repeat", "#7cfc5a", "replay"),
             ("Волна Rutube", "play", "#f97316", "rutube_wave"),
@@ -16811,6 +16935,7 @@ class MusicWidget(QMainWindow):
             "history": "История",
             "replay": "Replay Mix",
             "wave": "Волна",
+            "subs": "Подписки",
         }
         if category == "liked":
             songs = list(self._liked_songs)
@@ -16820,6 +16945,8 @@ class MusicWidget(QMainWindow):
             songs = list(self._play_history)
         elif category == "wave":
             songs = list(self._radio_queue)
+        elif category == "subs":
+            songs = self._subs_cached_songs()
         else:
             songs = self._build_replay_mix()
         title = titles.get(category, "Библиотека")
@@ -16829,18 +16956,24 @@ class MusicWidget(QMainWindow):
             "history": len(self._play_history),
             "replay": len(songs) if category == "replay" else len(self._replay_mix),
             "rutube_wave": len(self._radio_queue),
+            "subs": len(self._author_subscriptions()),
         }
         labels = {
             "liked": "Любимые",
             "history": "История",
             "replay": "Replay",
             "rutube_wave": "Волна Rutube",
+            "subs": "Подписки",
         }
         for cat, button in getattr(self, "_library_tiles", {}).items():
             number = counts.get(cat, 0)
             button.setText(
                 f"{labels.get(cat, cat)} {number}" if number else labels.get(cat, cat)
             )
+        if category == "subs" and not songs and getattr(self, "_subs_loading", False):
+            self.lbl_lib_title.setText("Подписки · загрузка…")
+            self.lib_list.addItem("Загружаю подписки…")
+            return
         if not songs:
             self.lib_list.addItem("Пока пусто")
             return
@@ -17216,6 +17349,56 @@ class MusicWidget(QMainWindow):
                 self.list_results.add_song(song)
         if not payload:
             self.lbl_status.setText("Internet Archive: ничего не найдено")
+
+    def _author_subscriptions(self) -> list:
+        return parse_author_subscriptions(
+            str(self.settings.value("author_subscriptions", "") or "")
+        )
+
+    def _save_author_subscriptions(self, subs: list) -> None:
+        self.settings.setValue(
+            "author_subscriptions",
+            json.dumps(subs, ensure_ascii=False),
+        )
+
+    def _toggle_author_subscription(self, song: Song) -> None:
+        sub = song_author_sub(song)
+        if sub is None:
+            self.lbl_status.setText("У трека нет автора")
+            return
+        subs, added = toggle_author_subscription(self._author_subscriptions(), sub)
+        self._save_author_subscriptions(subs)
+        self._subs_cache = None
+        verb = "Подписка на автора" if added else "Отписка от автора"
+        self.lbl_status.setText(f"{verb} «{sub['name']}»")
+        if self._view == "library" and self._library_category == "subs":
+            self._show_library("subs")
+
+    def _subs_cached_songs(self) -> list:
+        cache = getattr(self, "_subs_cache", None)
+        if cache is not None and time.monotonic() - cache[0] < 300:
+            return list(cache[1])
+        if not getattr(self, "_subs_loading", False):
+            self._start_subscriptions_load()
+        return []
+
+    def _start_subscriptions_load(self) -> None:
+        subs = self._author_subscriptions()
+        if not subs:
+            self._subs_cache = (time.monotonic(), [])
+            return
+        self._subs_loading = True
+        worker = _SubscriptionsWorker(self.service, subs)
+        worker.finished.connect(self._on_subs_loaded)
+        self._track_worker(worker)
+        worker.start()
+
+    def _on_subs_loaded(self, result) -> None:
+        tracks, _ok = result
+        self._subs_cache = (time.monotonic(), list(tracks))
+        self._subs_loading = False
+        if self._view == "library" and self._library_category == "subs":
+            self._show_library("subs")
 
     def _goto_artist(self, song: Song) -> None:
         """«Автор: …» из меню строки: список треков автора в результатах."""
@@ -18309,6 +18492,8 @@ class MusicWidget(QMainWindow):
             self.lbl_status.setText("Добавлено в очередь")
         elif action == "artist":
             self._goto_artist(song)
+        elif action == "subscribe":
+            self._toggle_author_subscription(song)
         elif action == "info":
             self._show_info(song)
         elif action == "copy":
