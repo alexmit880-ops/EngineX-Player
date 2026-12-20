@@ -5019,6 +5019,51 @@ def dub_series_key(source: str) -> str:
     return norm.rsplit("/", 2)[0] if "/" in norm else norm
 
 
+MPV_MENU_CONF = "\n".join(
+    [
+        "Пауза\tcycle pause",
+        "Стоп\tstop",
+        "Дорожки\t$tracks",
+        "Скорость",
+        "\t50%\tset speed 0.5\tchecked=speed == 0.5",
+        "\t100%\tset speed 1\tchecked=speed == 1",
+        "\t125%\tset speed 1.25\tchecked=speed == 1.25",
+        "\t150%\tset speed 1.5\tchecked=speed == 1.5",
+        "\t200%\tset speed 2\tchecked=speed == 2",
+        "Субтитры (цикл)\tcycle sub",
+        "Аудио (цикл)\tcycle audio",
+        "Скриншот\tscreenshot",
+        'Повтор файла\tcycle-values loop-file inf no\tchecked=loop_file == "inf"',
+        "",
+    ]
+)
+
+MPV_INPUT_CONF = (
+    "MBTN_RIGHT script-binding select/context-menu\n"
+    "MENU script-binding select/context-menu\n"
+    "Shift+F10 script-binding select/context-menu\n"
+)
+
+
+def mpv_config_dir() -> str:
+    """Каталог конфига mpv для видео-движка: контекстное меню по правой кнопке (mpv 0.42).
+
+    Файлы создаются один раз и не перезаписываются (правки пользователя сохраняются).
+    Пустая строка при ошибке — движок запускается без --config-dir, как раньше."""
+    folder = _app_data_dir() / "mpv"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        menu = folder / "menu.conf"
+        if not menu.exists():
+            menu.write_text(MPV_MENU_CONF, encoding="utf-8")
+        inp = folder / "input.conf"
+        if not inp.exists():
+            inp.write_text(MPV_INPUT_CONF, encoding="utf-8")
+    except OSError:
+        return ""
+    return str(folder)
+
+
 def mpv_launch_args(
     exe: str,
     hwnd: Optional[int],
@@ -10985,9 +11030,10 @@ class MpvEngine(QObject):
 
     _PIPE_COUNTER = 0
 
-    def __init__(self, target: QWidget, parent=None) -> None:
+    def __init__(self, target: QWidget, parent=None, config_dir: str = "") -> None:
         super().__init__(parent)
         self._target = target
+        self._config_dir = config_dir
         self._process = None
         self._job = None
         self._has_media = False
@@ -11048,6 +11094,8 @@ class MpvEngine(QObject):
         self._pipe = f"ytmw_mpv_{os.getpid()}_{MpvEngine._PIPE_COUNTER}"
         hwnd = int(self._target.winId()) if self._target is not None else None
         args = mpv_launch_args(exe, hwnd, "\\\\.\\pipe\\" + self._pipe, self._volume)
+        if self._config_dir:
+            args.append(f"--config-dir={self._config_dir}")
         try:
             self._process = subprocess.Popen(
                 args,
@@ -12662,7 +12710,7 @@ class LyricsScreen(QWidget):
         target = (
             self.video.mpv_target() if hasattr(self.video, "mpv_target") else self.video
         )
-        self._mpv = MpvEngine(target, self)
+        self._mpv = MpvEngine(target, self, config_dir=mpv_config_dir())
         self._mpv.position_changed.connect(self._on_video_position)
         self._mpv.duration_changed.connect(self._on_video_duration)
         self._mpv.playing_changed.connect(self._on_mpv_playing)
