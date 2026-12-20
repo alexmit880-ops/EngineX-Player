@@ -16,9 +16,15 @@ def _summary():
         "last30_plays": 2,
         "last30_ms": 1200000,
         "completions": {"complete": 2, "skip": 1, "play": 0},
-        "top_artists_by_time": [("Artist A", 2, 3000000), ("Artist B", 1, 600000)],
+        "top_artists_by_time": [
+            ("Artist A", 2, 3000000),
+            ("Artist B", 1, 600000),
+            ("Artist C", 1, 60000),
+        ],
         "top_tracks": [
-            ("A Very Long Song Title That Keeps Going", "Artist A", 2, 3000000)
+            ("A Very Long Song Title That Keeps Going", "Artist A", 2, 3000000),
+            ("Second Track", "Artist B", 1, 600000),
+            ("Third Track", "Artist C", 1, 60000),
         ],
         "by_weekday_ms": [0] * 7,
         "by_hour_ms": by_hour,

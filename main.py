@@ -163,6 +163,29 @@ AUDIO_CACHE_EXTS = (
     ".mov",
 )
 AUDIO_CACHE_BYTES = 2_000_000_000  # 2 ГБ на оригиналы звука
+
+
+def is_existing_local_audio(path) -> bool:
+    """Существующий локальный аудиофайл (кэш «Загруженных»), а не URL."""
+    if not path:
+        return False
+    text = str(path)
+    if text.startswith(("http://", "https://")):
+        return False
+    try:
+        candidate = Path(text)
+        return candidate.is_file() and candidate.suffix.lower() in AUDIO_CACHE_EXTS
+    except OSError:
+        return False
+
+
+def default_media_url(video_id: str, source: str = "") -> str:
+    """Ссылка на исходный трек по id, если локальный кэш уже удалён."""
+    if source == "rutube" and not str(video_id).startswith(("http://", "https://")):
+        return f"https://rutube.ru/video/{video_id}/"
+    return f"https://music.youtube.com/watch?v={video_id}"
+
+
 # мягкая «кинотеатральная» кривая: чуть больше низа, чище середина, воздух сверху
 AUDIO_EQ = (
     "equalizer=f=60:t=q:w=1:g=2,"
@@ -5061,7 +5084,6 @@ def dub_series_key(source: str) -> str:
 MPV_MENU_CONF = "\n".join(
     [
         "Пауза\tcycle pause",
-        "Стоп\tstop",
         "Дорожки\t$tracks",
         "Скорость",
         "\t50%\tset speed 0.5\tchecked=speed == 0.5",
@@ -6318,6 +6340,7 @@ class MediaSaveWorker(QThread):
                     self.song.video_id,
                     str(_audio_cache_dir()),
                     self.song.source_url,
+                    source=self.song.source,
                 )
             self.finished.emit((path, None))
         except Exception as exc:
@@ -8762,6 +8785,7 @@ def download_audio(
     out_dir: str,
     source_url: Optional[str] = None,
     profile: str = "cinema",
+    source: str = "",
 ) -> Optional[str]:
     """Скачивает аудио трека и конвертирует в MP3. Возвращает путь к файлу.
 
@@ -8801,6 +8825,9 @@ def download_audio(
             creationflags=_hidden_process_flags(),
         )
         return str(mp3) if mp3.exists() else None
+    if source_url and not str(source_url).startswith(("http://", "https://")):
+        # локальный файл из кэша удалён — качаем трек заново по id
+        source_url = None
     if not _HAS_YTDLP:
         raise RuntimeError("yt-dlp не установлен")
     out_dir_p = Path(out_dir)
@@ -8825,7 +8852,7 @@ def download_audio(
     ffmpeg = _find_ffmpeg()
     if ffmpeg:
         opts["ffmpeg_location"] = ffmpeg
-    target = source_url or f"https://music.youtube.com/watch?v={video_id}"
+    target = source_url or default_media_url(video_id, source)
     if "youtube.com" in target:
         # тот же рабочий вариант с куками, что и у остальных путей загрузки
         opts.update(_best_yt_variant_opts())
@@ -8853,11 +8880,15 @@ def download_audio_original(
     video_id: str,
     out_dir: str,
     source_url: Optional[str] = None,
+    source: str = "",
 ) -> Optional[str]:
     """Скачивает bestaudio как есть (Opus/m4a), без перекодирования в MP3."""
     local = Path(source_url) if source_url else None
     if local is not None and local.exists() and local.is_file():
         return str(local)  # mpv играет локальный файл в любом формате
+    if source_url and not str(source_url).startswith(("http://", "https://")):
+        # локальный файл из кэша удалён — качаем трек заново по id
+        source_url = None
     if not _HAS_YTDLP:
         raise RuntimeError("yt-dlp не установлен")
     out_dir_p = Path(out_dir)
@@ -8883,7 +8914,7 @@ def download_audio_original(
     if ffmpeg:
         opts["ffmpeg_location"] = ffmpeg
     opts.update(_best_yt_variant_opts())
-    target = source_url or f"https://music.youtube.com/watch?v={video_id}"
+    target = source_url or default_media_url(video_id, source)
     is_youtube = "youtube.com" in target
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -8967,7 +8998,10 @@ class DownloadWorker(QThread):
         try:
             if self.original:
                 path = download_audio_original(
-                    self.song.video_id, self.out_dir, self.song.source_url
+                    self.song.video_id,
+                    self.out_dir,
+                    self.song.source_url,
+                    source=self.song.source,
                 )
             else:
                 path = download_audio(
@@ -8975,6 +9009,7 @@ class DownloadWorker(QThread):
                     self.out_dir,
                     self.song.source_url,
                     profile=self.profile,
+                    source=self.song.source,
                 )
             self.finished.emit((self.song.video_id, path, None))
         except Exception as exc:  # pragma: no cover
@@ -11383,6 +11418,7 @@ class MpvEngine(QObject):
     playing_changed = pyqtSignal(bool)
     loaded = pyqtSignal()
     finished = pyqtSignal()
+    stopped = pyqtSignal()  # ручной stop (меню mpv): не конец файла, без автоперехода
     failed = pyqtSignal(str)
     metadata_changed = pyqtSignal(str)  # icy-title интернет-радио
     surround_unavailable = pyqtSignal(int)  # устройство не дало 6 каналов
@@ -11425,6 +11461,8 @@ class MpvEngine(QObject):
         self._volume = 80
         self._pending = ""
         self._ended = False
+        self._load_pending = False  # loadfile replace: end-file stop старого файла
+        self._stopping = False  # наш stop_media: end-file stop без сигнала UI
         self._queue: list[list] = []
         self._retries = 0
         self._poll = QTimer(self)
@@ -11594,6 +11632,8 @@ class MpvEngine(QObject):
 
     def stop_media(self) -> None:
         """Останавливает текущий файл, не завершая процесс mpv."""
+        self._stopping = True
+        self._load_pending = False
         self._send(["stop"])
         self._position_ms = 0
         self._duration_ms = 0
@@ -11728,6 +11768,9 @@ class MpvEngine(QObject):
         idle_timer = getattr(self, "_idle_timer", None)
         if idle_timer is not None:
             idle_timer.stop()
+        if not append:
+            self._load_pending = True
+            self._stopping = False
         self._audio_gen = getattr(self, "_audio_gen", 0) + 1
         self._audio_retries = 0
         self._audio_ok = False
@@ -12086,7 +12129,12 @@ class MpvEngine(QObject):
             self._duration_ms = int(float(payload["data"]) * 1000)
             self.duration_changed.emit(self._duration_ms)
         elif request == 3 and payload.get("data") is not None:
-            self._paused = bool(payload["data"])
+            paused_now = bool(payload["data"])
+            if paused_now != self._paused:
+                self._paused = paused_now
+                # пауза могла быть переключена из меню mpv (не нашими кнопками)
+                if not getattr(self, "_await_audio_start", False):
+                    self.playing_changed.emit(not paused_now)
         elif request == 22 and isinstance(payload.get("data"), dict):
             self._video_cache_end = parse_video_cache_end(payload["data"])
         elif request == 4:
@@ -12158,6 +12206,8 @@ class MpvEngine(QObject):
         if event == "file-loaded":
             log_video("mpv file-loaded")
             self._ended = False
+            self._load_pending = False
+            self._stopping = False
             if (
                 self._pending_audio
                 and not getattr(self, "_audio_ok", False)
@@ -12196,13 +12246,33 @@ class MpvEngine(QObject):
             log_video(f"mpv end-file reason={reason}")
             # автопереход только на реальный конец файла, не на ручной stop
             if reason in ("eof", ""):
+                self._load_pending = False
                 self._ended = True
                 self._mark_media_idle()
                 self.finished.emit()
             elif reason == "error":
+                self._load_pending = False
                 self._ended = True
                 self._mark_media_idle()
                 self.failed.emit("mpv: ошибка воспроизведения")
+            elif reason == "stop":
+                if self.__dict__.get("_load_pending", False):
+                    # loadfile replace: mpv остановил старый файл, новый уже грузится
+                    # (idle-таймер не трогаем: иначе mpv завершится посреди нового)
+                    self._position_ms = 0
+                    self._duration_ms = 0
+                elif self.__dict__.get("_stopping", False):
+                    # наш stop_media(): состояние и UI уже сброшены вызывающим
+                    self._stopping = False
+                    self._mark_media_idle()
+                else:
+                    # ручной stop (в т.ч. из старого menu.conf): не конец файла
+                    self._ended = True
+                    self._position_ms = 0
+                    self._duration_ms = 0
+                    self._audio_gen = getattr(self, "_audio_gen", 0) + 1
+                    self._mark_media_idle()
+                    self.stopped.emit()
         elif event == "property-change" and payload.get("name") == "paused-for-cache":
             self.buffering_changed.emit(bool(payload.get("data")))
         elif event == "property-change" and payload.get("name") == "audio-params":
@@ -13092,6 +13162,7 @@ class LyricsScreen(QWidget):
         self._mpv.playing_changed.connect(self._on_mpv_playing)
         self._mpv.loaded.connect(self._on_mpv_loaded)
         self._mpv.finished.connect(self._on_mpv_finished)
+        self._mpv.stopped.connect(self._on_mpv_stopped)
         self._mpv.failed.connect(self._on_mpv_failed)
         self._mpv.audio_exhausted.connect(self._on_mpv_audio_exhausted)
         self._mpv.audio_params_changed.connect(self._on_audio_params)
@@ -13384,6 +13455,13 @@ class LyricsScreen(QWidget):
 
     def _on_mpv_playing(self, playing: bool) -> None:
         self._set_vplay_icon(playing)
+
+    def _on_mpv_stopped(self) -> None:
+        """Ручной stop из меню mpv: гасим видео-панель, трек не переключаем."""
+        if not (self._video_active or self._video_loading):
+            return  # штатный stop_video() уже всё сделал
+        log_video("mpv stopped externally -> stop_video")
+        self.stop_video()
 
     def _maybe_reset_stream_retries(self) -> None:
         if self._video_active and self._stream_source:
@@ -15192,11 +15270,11 @@ def build_recap_card(summary: dict, out_path) -> Path:
         x += 360
 
     def column(title, lines, x0):
-        d.text((x0, 486), title, font=font(27), fill=accent)
-        y = 522
+        d.text((x0, 462), title, font=font(26), fill=accent)
+        y = 498
         for line in lines:
-            d.text((x0, y), line, font=font(24), fill=white)
-            y += 32
+            d.text((x0, y), line, font=font(22), fill=white)
+            y += 28
 
     artists = [
         f"{i}. {trunc(name, 26)} — {format_listening_minutes(ms)}"
@@ -15213,9 +15291,9 @@ def build_recap_card(summary: dict, out_path) -> Path:
     column("Топ артистов", artists or ["—"], 64)
     column("Топ треков", tracks or ["—"], 640)
     d.text(
-        (64, 598),
+        (64, 602),
         "EngineX Player · посчитано по журналу прослушиваний",
-        font=font(19),
+        font=font(18),
         fill=gray,
     )
     out = Path(out_path)
@@ -17982,7 +18060,10 @@ class MusicWidget(QMainWindow):
             "rutube_wave": len(self._radio_queue),
             "subs": len(self._author_subscriptions()),
             "books": 0,
-            "downloaded": len(downloaded_songs(events_db=self._events.path)),
+            # для открытого раздела список уже посчитан; иначе один скан кэша
+            "downloaded": len(songs)
+            if category == "downloaded"
+            else len(downloaded_songs(events_db=self._events.path)),
         }
         labels = {
             "liked": "Любимые",
@@ -18830,6 +18911,7 @@ class MusicWidget(QMainWindow):
             and not _from_radio
             and self._lyrics_screen is not None
             and _find_mpv()
+            and not is_existing_local_audio(song.source_url)
         ):
             self._start_rutube_video(song)
         else:
@@ -19944,6 +20026,8 @@ class MusicWidget(QMainWindow):
             and song.source == "youtube"
             and self._lyrics_screen is not None
             and self._lyrics_screen.isVisible()
+            # аудиофайл из «Загруженных» играем как музыку, а не ищем клип
+            and not is_existing_local_audio(song.source_url)
         )
 
     def _start_video_download(self, song: Song, allow_stream: bool = True) -> None:
@@ -20540,6 +20624,7 @@ class MusicWidget(QMainWindow):
         if old is not None and old.isRunning():
             old.cancel()  # переключились на другое видео — старая подготовка не нужна
         self._local_prepare_path = ""
+        self._local_prepare_gen = self.__dict__.get("_local_prepare_gen", 0) + 1
         self._local_recovery_path = ""
         self._local_recovery_tried = False
         if _find_mpv():
@@ -20561,25 +20646,36 @@ class MusicWidget(QMainWindow):
         if old is not None and old.isRunning():
             old.cancel()  # одно кодирование на файл и никаких лишних процессов
         self._local_prepare_path = path
+        self._local_prepare_gen = self.__dict__.get("_local_prepare_gen", 0) + 1
+        gen = self._local_prepare_gen
         self.lbl_status.setText("Подготавливаю видео (быстрый ремукс)…")
         if self._lyrics_screen is not None:
             self._lyrics_screen.begin_video_load()
             self._lyrics_screen.set_video_status("Подготавливаю видео…")
         worker = VideoPrepareWorker(path, self._video_dir)
         self._local_video_worker = worker
-        worker.finished.connect(self._on_local_video_prepared)
-        worker.progress.connect(self._on_local_prepare_progress)
+        # поколение задачи защищает от позднего результата отменённого воркера
+        worker.finished.connect(
+            lambda result, g=gen: self._on_local_video_prepared(result, g)
+        )
+        worker.progress.connect(
+            lambda text, g=gen: self._on_local_prepare_progress(text, g)
+        )
         self._track_worker(worker)
         worker.start()
 
-    def _on_local_prepare_progress(self, text: str) -> None:
+    def _on_local_prepare_progress(self, text: str, gen=None) -> None:
+        if gen is not None and gen != self.__dict__.get("_local_prepare_gen"):
+            return
         if not self.__dict__.get("_local_prepare_path", ""):
             return
         self.lbl_status.setText(text)
         if self._lyrics_screen is not None:
             self._lyrics_screen.set_video_status(text)
 
-    def _on_local_video_prepared(self, result) -> None:
+    def _on_local_video_prepared(self, result, gen=None) -> None:
+        if gen is not None and gen != self.__dict__.get("_local_prepare_gen"):
+            return  # результат отменённой/устаревшей подготовки
         source, prepared, error = result
         if source != self.__dict__.get("_local_prepare_path", source):
             return  # устаревшая подготовка: пользователь уже открыл другое видео
@@ -22425,14 +22521,20 @@ def _app_data_dir() -> Path:
     return folder
 
 
-_DOWNLOAD_EXTS = {".mp3", ".webm", ".m4a", ".opus", ".ogg", ".flac", ".wav"}
+_DOWNLOADED_SOURCES = ("youtube", "rutube", "soundcloud")
 
 
 def downloaded_songs(cache_dir=None, events_db=None) -> list[Song]:
-    """Загруженные треки из постоянного аудио-кэша: имя файла = safe_name(video_id),
-    метаданные — последние события журнала по track_id. Новые загрузки сверху."""
+    """Загруженные треки из постоянного аудио-кэша: имя файла = safe_name(video_id).
+
+    Метаданные и исходный source берутся из журнала событий (ключи вида
+    «источник:id»), причём like/dislike без длительности не затирают
+    duration. Локальный файл лежит в source_url; исходный source/video_id
+    сохраняются, чтобы лайки, история и синхронизация совпадали с оригиналом.
+    Новые файлы сверху.
+    """
     folder = Path(cache_dir) if cache_dir else _audio_cache_dir()
-    meta: dict[str, dict] = {}
+    raw_meta: dict[str, dict] = {}
     db_path = Path(events_db) if events_db else _app_data_dir() / "events.db"
     if db_path.exists():
         try:
@@ -22447,47 +22549,65 @@ def downloaded_songs(cache_dir=None, events_db=None) -> list[Song]:
             finally:
                 conn.close()
             for track_id, source, title, artist, duration_ms in rows:
-                meta[str(track_id)] = {
-                    "source": str(source or ""),
-                    "title": str(title or ""),
-                    "artist": str(artist or ""),
-                    "duration_ms": int(duration_ms or 0),
-                }
-            # в журнале ключи вида «источник:id» — добавим поиск по голому id
-            for key, value in list(meta.items()):
-                bare = key.split(":", 1)[-1]
-                if bare not in meta:
-                    meta[bare] = value
+                key = str(track_id)
+                entry = raw_meta.setdefault(
+                    key, {"source": "", "title": "", "artist": "", "duration_ms": 0}
+                )
+                if source:
+                    entry["source"] = str(source)
+                if title:
+                    entry["title"] = str(title)
+                if artist:
+                    entry["artist"] = str(artist)
+                if int(duration_ms or 0) > 0:
+                    entry["duration_ms"] = int(duration_ms)
         except Exception:
-            meta = {}
-    by_stem: dict[str, Path] = {}
+            raw_meta = {}
+    # поиск по голому id и по safe_name(id): safe_name срезает крайние «_»
+    lookup: dict[str, tuple[str, dict]] = {}
+    for track_id, info in raw_meta.items():
+        bare = track_id.split(":", 1)[-1]
+        lookup[bare] = (bare, info)
+    for bare, entry in list(lookup.items()):
+        lookup.setdefault(safe_name(bare), entry)
+
+    by_stem: dict[str, tuple[float, Path]] = {}
     try:
-        files = [
-            f
-            for f in folder.glob("*")
-            if f.is_file() and f.suffix.lower() in _DOWNLOAD_EXTS
-        ]
+        entries = list(folder.iterdir())
     except OSError:
         return []
-    for f in files:
-        prev = by_stem.get(f.stem)
-        if prev is None or f.stat().st_mtime > prev.stat().st_mtime:
-            by_stem[f.stem] = f
-    songs = []
-    for stem, path in by_stem.items():
-        m = meta.get(stem, {})
-        songs.append(
-            Song(
-                video_id=stem,
-                title=m.get("title") or stem,
-                artists=m.get("artist") or "",
-                duration=format_ms(m["duration_ms"]) if m.get("duration_ms") else "",
-                source="url",
-                source_url=str(path),
-            )
+    for candidate in entries:
+        try:
+            if (
+                not candidate.is_file()
+                or candidate.suffix.lower() not in AUDIO_CACHE_EXTS
+            ):
+                continue
+            mtime = candidate.stat().st_mtime
+        except OSError:
+            continue  # файл мог исчезнуть из-за фоновой чистки кэша
+        prev = by_stem.get(candidate.stem)
+        if prev is None or mtime > prev[0]:
+            by_stem[candidate.stem] = (mtime, candidate)
+
+    rows_out: list[tuple[float, Song]] = []
+    for stem, (mtime, path) in by_stem.items():
+        orig_id, info = lookup.get(stem, (stem, {}))
+        source = str(info.get("source") or "")
+        if source not in _DOWNLOADED_SOURCES:
+            source = "local"
+        duration_ms = int(info.get("duration_ms") or 0)
+        song = Song(
+            video_id=orig_id,
+            title=info.get("title") or stem,
+            artists=info.get("artist") or "",
+            duration=format_ms(duration_ms) if duration_ms else "",
+            source=source,
+            source_url=str(path),
         )
-    songs.sort(key=lambda s: by_stem[s.video_id].stat().st_mtime, reverse=True)
-    return songs
+        rows_out.append((mtime, song))
+    rows_out.sort(key=lambda item: item[0], reverse=True)
+    return [song for _mtime, song in rows_out]
 
 
 def _audio_cache_dir() -> Path:

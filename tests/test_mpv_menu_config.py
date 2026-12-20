@@ -9,8 +9,62 @@ def test_mpv_config_dir_creates_files(tmp_path, monkeypatch):
     assert folder == str(tmp_path / "appdata" / "mpv")
     menu = (tmp_path / "appdata" / "mpv" / "menu.conf").read_text(encoding="utf-8")
     assert "Пауза" in menu and "$tracks" in menu and "Скорость" in menu
+    # «Стоп» из меню убран: он останавливал mpv в обход состояния плеера
+    assert "Стоп" not in menu
     inp = (tmp_path / "appdata" / "mpv" / "input.conf").read_text(encoding="utf-8")
     assert "MBTN_RIGHT script-binding select/context-menu" in inp
+
+
+def test_mpv_stop_reason_is_not_end_of_file(qapp):
+    """Ручной stop (в т.ч. из старого menu.conf) не даёт автопереход."""
+    engine = main.MpvEngine(None)
+    events = []
+    engine.finished.connect(lambda: events.append("finished"))
+    engine.stopped.connect(lambda: events.append("stopped"))
+    engine._duration_ms = 120000
+    engine._position_ms = 50000
+    engine._handle({"event": "end-file", "reason": "stop"})
+    assert events == ["stopped"]
+    assert engine._duration_ms == 0 and engine._position_ms == 0
+    # последующий idle не должен считаться концом файла
+    engine._handle({"event": "idle"})
+    assert events == ["stopped"]
+
+
+def test_mpv_loadfile_replace_stop_does_not_signal_stopped(qapp):
+    """loadfile replace останавливает старый файл с reason=stop — это не ручной стоп."""
+    engine = main.MpvEngine(None)
+    events = []
+    engine.stopped.connect(lambda: events.append("stopped"))
+    engine._load_pending = True
+    engine._has_media = True
+    engine._duration_ms = 5000
+    engine._handle({"event": "end-file", "reason": "stop"})
+    assert events == []
+    assert engine._has_media is True  # idle-таймер не запущен, новый файл грузится
+    assert engine._duration_ms == 0
+
+
+def test_mpv_own_stop_media_does_not_signal_stopped(qapp):
+    engine = main.MpvEngine(None)
+    events = []
+    engine.stopped.connect(lambda: events.append("stopped"))
+    engine._queue = []
+    engine.stop_media()
+    engine._handle({"event": "end-file", "reason": "stop"})
+    assert events == []
+    assert engine._stopping is False
+
+
+def test_mpv_poll_emits_playing_changed_on_external_pause(qapp):
+    """Пауза, переключённая из меню mpv, обновляет иконку play/pause."""
+    engine = main.MpvEngine(None)
+    playing = []
+    engine.playing_changed.connect(playing.append)
+    engine._handle({"request_id": 3, "data": True})
+    engine._handle({"request_id": 3, "data": True})  # без изменений — без дубля
+    engine._handle({"request_id": 3, "data": False})
+    assert playing == [False, True]
 
 
 def test_mpv_config_dir_does_not_overwrite(tmp_path, monkeypatch):

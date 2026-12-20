@@ -8,13 +8,9 @@
 
 import io
 import os
-import sys
 import threading
 import time
-import types
 from pathlib import Path
-
-import pytest
 
 import main
 
@@ -398,5 +394,17 @@ def test_local_prepare_stale_result_ignored(tmp_path):
     failed = []
     w._on_video_failed = lambda: failed.append("x")
     main.MusicWidget._on_local_video_prepared(w, (source, source + ".mp4", None))
+    assert w._lyrics_screen.played == []
+    assert failed == []
+
+
+def test_local_prepare_stale_generation_ignored(tmp_path):
+    w = _local_window(tmp_path)
+    source = str(tmp_path / "film.mkv")
+    w._local_prepare_path = source
+    w._local_prepare_gen = 2
+    failed = []
+    w._on_video_failed = lambda: failed.append("x")
+    main.MusicWidget._on_local_video_prepared(w, (source, source + ".mp4", None), 1)
     assert w._lyrics_screen.played == []
     assert failed == []
