@@ -5981,7 +5981,7 @@ def test_sb_skip_target_boundaries():
 def test_sb_segments_url_contains_video_and_categories():
     url = main.sb_segments_url("dQw4w9WgXcQ")
     assert "videoID=dQw4w9WgXcQ" in url
-    assert "sponsor" in url and "music_offtopic" in url
+    assert "sponsor" in url and "music_offtopic" in url and "hook" in url
 
 
 def test_fetch_sb_segments_with_fake_getter():

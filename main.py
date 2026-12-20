@@ -3157,6 +3157,7 @@ SB_CATEGORIES = (
     "intro",
     "outro",
     "music_offtopic",
+    "hook",
 )
 
 
