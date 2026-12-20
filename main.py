@@ -14663,6 +14663,88 @@ class IptvDialog(QDialog):
         )
 
 
+def build_recap_card(summary: dict, out_path) -> Path:
+    """PNG-карточка статистики 1200x630 для шаринга («год в музыке»)."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    width, height = 1200, 630
+    img = Image.new("RGB", (width, height), (13, 13, 18))
+    d = ImageDraw.Draw(img)
+
+    def font(size: int):
+        for path in (
+            r"C:\Windows\Fonts\arialbd.ttf",
+            r"C:\Windows\Fonts\arial.ttf",
+            r"C:\Windows\Fonts\segoeuib.ttf",
+        ):
+            if Path(path).exists():
+                return ImageFont.truetype(path, size)
+        return ImageFont.load_default()
+
+    def trunc(text: str, limit: int) -> str:
+        text = str(text or "")
+        return text if len(text) <= limit else text[: limit - 1] + "…"
+
+    accent = (244, 63, 126)
+    gray = (150, 155, 165)
+    white = (245, 245, 250)
+    d.rectangle([0, 0, width, 10], fill=accent)
+    d.text((64, 48), "EngineX Player", font=font(44), fill=white)
+    d.text((66, 112), "Мой год в музыке", font=font(30), fill=accent)
+    total = format_listening_minutes(int(summary.get("total_ms", 0) or 0))
+    d.text((64, 186), total, font=font(88), fill=white)
+    d.text((66, 298), "в музыке за всё время", font=font(25), fill=gray)
+
+    by_hour = summary.get("by_hour_ms") or []
+    peak = (
+        max(range(24), key=lambda h: by_hour[h])
+        if len(by_hour) == 24 and max(by_hour) > 0
+        else None
+    )
+    stats = [
+        (str(summary.get("plays", 0)), "прослушиваний"),
+        (format_listening_minutes(summary.get("last30_ms", 0)), "за 30 дней"),
+        (f"{peak:02d}:00" if peak is not None else "—", "любимый час"),
+    ]
+    x = 64
+    for value, label in stats:
+        d.text((x, 368), value, font=font(38), fill=white)
+        d.text((x + 2, 420), label, font=font(22), fill=gray)
+        x += 360
+
+    def column(title, lines, x0):
+        d.text((x0, 486), title, font=font(27), fill=accent)
+        y = 522
+        for line in lines:
+            d.text((x0, y), line, font=font(24), fill=white)
+            y += 32
+
+    artists = [
+        f"{i}. {trunc(name, 26)} — {format_listening_minutes(ms)}"
+        for i, (name, _plays, ms) in enumerate(
+            summary.get("top_artists_by_time", [])[:3], 1
+        )
+    ]
+    tracks = [
+        f"{i}. {trunc(title, 30)}"
+        for i, (title, _artist, _plays, _ms) in enumerate(
+            summary.get("top_tracks", [])[:3], 1
+        )
+    ]
+    column("Топ артистов", artists or ["—"], 64)
+    column("Топ треков", tracks or ["—"], 640)
+    d.text(
+        (64, 598),
+        "EngineX Player · посчитано по журналу прослушиваний",
+        font=font(19),
+        fill=gray,
+    )
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out)
+    return out
+
+
 class StatsDialog(QDialog):
     """Статистика прослушиваний из журнала events.db."""
 
@@ -14671,13 +14753,17 @@ class StatsDialog(QDialog):
         self.setWindowTitle("Статистика прослушивания")
         self.resize(560, 640)
         from PyQt6.QtWidgets import (
+            QFileDialog,
             QHeaderView,
             QLabel,
+            QMessageBox,
+            QPushButton,
             QTableWidget,
             QTableWidgetItem,
             QVBoxLayout,
         )
 
+        self._summary = summary
         layout = QVBoxLayout(self)
         completions = summary.get("completions", {})
         layout.addWidget(
@@ -14740,6 +14826,24 @@ class StatsDialog(QDialog):
                     f" ({format_listening_minutes(by_hour[peak])})"
                 )
             )
+
+        def save_card() -> None:
+            default = str(Path.home() / "Documents" / "EngineX-Recap.png")
+            chosen, _ = QFileDialog.getSaveFileName(
+                self, "Сохранить карточку года", default, "PNG (*.png)"
+            )
+            if not chosen:
+                return
+            try:
+                out = build_recap_card(self._summary, chosen)
+            except Exception as exc:
+                QMessageBox.critical(self, "Карточка года", str(exc))
+                return
+            QMessageBox.information(self, "Карточка года", f"Сохранено:\n{out}")
+
+        card_btn = QPushButton("Карточка года (PNG)")
+        card_btn.clicked.connect(save_card)
+        layout.addWidget(card_btn)
 
 
 class MpvCalibrationDialog(QDialog):
