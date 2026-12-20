@@ -56,6 +56,38 @@ def test_mpv_own_stop_media_does_not_signal_stopped(qapp):
     assert engine._stopping is False
 
 
+def test_stale_end_file_from_previous_stream_ignored(qapp):
+    """Таймаут старого URL, пришедший после загрузки нового файла, игнорируется."""
+    engine = main.MpvEngine(None)
+    events = []
+    engine.failed.connect(lambda msg: events.append("failed"))
+    engine.finished.connect(lambda: events.append("finished"))
+    engine._handle({"request_id": 30, "data": {"playlist_entry_id": 7}})
+    assert engine._entry_id == 7
+    engine._handle({"event": "end-file", "reason": "error", "playlist_entry_id": 3})
+    assert events == [] and engine._ended is False
+    engine._handle({"event": "end-file", "reason": "error", "playlist_entry_id": 7})
+    assert events == ["failed"]
+
+
+def test_file_loaded_updates_entry_id(qapp):
+    engine = main.MpvEngine(None)
+    engine._handle({"event": "file-loaded", "playlist_entry_id": 11})
+    assert engine._entry_id == 11 and engine._entry_pending is False
+    assert engine._is_stale_entry(5) is True
+    assert engine._is_stale_entry(11) is False
+    assert engine._is_stale_entry(None) is False
+
+
+def test_end_file_without_entry_id_still_processed(qapp):
+    """mpv без playlist_entry_id (старые события/тесты) обрабатывается как раньше."""
+    engine = main.MpvEngine(None)
+    events = []
+    engine.finished.connect(lambda: events.append("finished"))
+    engine._handle({"event": "end-file", "reason": "eof"})
+    assert events == ["finished"]
+
+
 def test_mpv_poll_emits_playing_changed_on_external_pause(qapp):
     """Пауза, переключённая из меню mpv, обновляет иконку play/pause."""
     engine = main.MpvEngine(None)

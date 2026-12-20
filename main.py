@@ -11507,6 +11507,8 @@ class MpvEngine(QObject):
         self._ended = False
         self._load_pending = False  # loadfile replace: end-file stop старого файла
         self._stopping = False  # наш stop_media: end-file stop без сигнала UI
+        self._entry_id: Optional[int] = None  # playlist_entry_id текущего файла
+        self._entry_pending = False  # loadfile отправлен, ответ с entry id ещё нет
         self._queue: list[list] = []
         self._retries = 0
         self._poll = QTimer(self)
@@ -11815,6 +11817,7 @@ class MpvEngine(QObject):
         if not append:
             self._load_pending = True
             self._stopping = False
+            self._entry_pending = True
         self._audio_gen = getattr(self, "_audio_gen", 0) + 1
         self._audio_retries = 0
         self._audio_ok = False
@@ -11905,7 +11908,9 @@ class MpvEngine(QObject):
             except Exception:
                 pass
         command = ["loadfile", source, "append" if append else "replace"]
-        self._send(command)
+        # ответ loadfile несёт playlist_entry_id: по нему отфильтруем
+        # устаревшие end-file от предыдущего файла (поздний таймаут старого URL)
+        self._send(command, request_id=None if append else 30)
 
     def _release_audio_start(self) -> None:
         """Аудио готово (или старт принудительно отпущен): снять гейтинг."""
@@ -12164,6 +12169,70 @@ class MpvEngine(QObject):
                 continue
             self._handle(payload)
 
+    def _is_stale_entry(self, entry_id) -> bool:
+        """Событие относится к предыдущему файлу плейлиста, а не к текущему."""
+        expected = self.__dict__.get("_entry_id")
+        return (
+            isinstance(entry_id, int)
+            and isinstance(expected, int)
+            and entry_id != expected
+        )
+
+    def _handle_end_file(self, payload: dict) -> None:
+        reason = payload.get("reason") or ""
+        entry_id = payload.get("playlist_entry_id")
+        if self._is_stale_entry(entry_id):
+            # поздняя ошибка/конец предыдущего файла (например, таймаут старого
+            # URL пришёл, пока mpv уже открывает новый локальный файл):
+            # не приписываем её текущему треку
+            log_video(
+                f"mpv end-file stale ignored reason={reason} entry={entry_id} "
+                f"current={self.__dict__.get('_entry_id')}"
+            )
+            return
+        if (
+            self.__dict__.get("_entry_pending", False)
+            and isinstance(entry_id, int)
+            and self.__dict__.get("_entry_id") is None
+            and reason in ("error", "eof")
+            and int(payload.get("_deferrals", 0)) < 3
+        ):
+            # ответ loadfile ещё не обработан: через паузу перепроверим по entry id
+            saved = dict(payload)
+            saved["_deferrals"] = int(payload.get("_deferrals", 0)) + 1
+            QTimer.singleShot(1200, lambda: self._handle_end_file(saved))
+            return
+        log_video(f"mpv end-file reason={reason}")
+        # автопереход только на реальный конец файла, не на ручной stop
+        if reason in ("eof", ""):
+            self._load_pending = False
+            self._ended = True
+            self._mark_media_idle()
+            self.finished.emit()
+        elif reason == "error":
+            self._load_pending = False
+            self._ended = True
+            self._mark_media_idle()
+            self.failed.emit("mpv: ошибка воспроизведения")
+        elif reason == "stop":
+            if self.__dict__.get("_load_pending", False):
+                # loadfile replace: mpv остановил старый файл, новый уже грузится
+                # (idle-таймер не трогаем: иначе mpv завершится посреди нового)
+                self._position_ms = 0
+                self._duration_ms = 0
+            elif self.__dict__.get("_stopping", False):
+                # наш stop_media(): состояние и UI уже сброшены вызывающим
+                self._stopping = False
+                self._mark_media_idle()
+            else:
+                # ручной stop (в т.ч. из старого menu.conf): не конец файла
+                self._ended = True
+                self._position_ms = 0
+                self._duration_ms = 0
+                self._audio_gen = getattr(self, "_audio_gen", 0) + 1
+                self._mark_media_idle()
+                self.stopped.emit()
+
     def _handle(self, payload: dict) -> None:
         request = payload.get("request_id")
         if request == 1 and payload.get("data") is not None:
@@ -12201,6 +12270,11 @@ class MpvEngine(QObject):
             )
         elif request == 12:
             log_video(f"mpv hwdec-current={payload.get('data')}")
+        elif request == 30 and isinstance(payload.get("data"), dict):
+            entry = payload["data"].get("playlist_entry_id")
+            if isinstance(entry, int):
+                self._entry_id = entry
+                self._entry_pending = False
         elif request == 20:
             self._default_user_agent = str(payload.get("data") or "")
         elif request == 21:
@@ -12256,6 +12330,10 @@ class MpvEngine(QObject):
             self._ended = False
             self._load_pending = False
             self._stopping = False
+            entry = payload.get("playlist_entry_id")
+            if isinstance(entry, int):
+                self._entry_id = entry
+                self._entry_pending = False
             if (
                 self._pending_audio
                 and not getattr(self, "_audio_ok", False)
@@ -12290,37 +12368,7 @@ class MpvEngine(QObject):
             self._send(["get_property", "hwdec-current"], request_id=12)
             self.loaded.emit()
         elif event == "end-file":
-            reason = payload.get("reason") or ""
-            log_video(f"mpv end-file reason={reason}")
-            # автопереход только на реальный конец файла, не на ручной stop
-            if reason in ("eof", ""):
-                self._load_pending = False
-                self._ended = True
-                self._mark_media_idle()
-                self.finished.emit()
-            elif reason == "error":
-                self._load_pending = False
-                self._ended = True
-                self._mark_media_idle()
-                self.failed.emit("mpv: ошибка воспроизведения")
-            elif reason == "stop":
-                if self.__dict__.get("_load_pending", False):
-                    # loadfile replace: mpv остановил старый файл, новый уже грузится
-                    # (idle-таймер не трогаем: иначе mpv завершится посреди нового)
-                    self._position_ms = 0
-                    self._duration_ms = 0
-                elif self.__dict__.get("_stopping", False):
-                    # наш stop_media(): состояние и UI уже сброшены вызывающим
-                    self._stopping = False
-                    self._mark_media_idle()
-                else:
-                    # ручной stop (в т.ч. из старого menu.conf): не конец файла
-                    self._ended = True
-                    self._position_ms = 0
-                    self._duration_ms = 0
-                    self._audio_gen = getattr(self, "_audio_gen", 0) + 1
-                    self._mark_media_idle()
-                    self.stopped.emit()
+            self._handle_end_file(payload)
         elif event == "property-change" and payload.get("name") == "paused-for-cache":
             self.buffering_changed.emit(bool(payload.get("data")))
         elif event == "property-change" and payload.get("name") == "audio-params":
@@ -13703,8 +13751,32 @@ class LyricsScreen(QWidget):
                 update_size()
         self.video_stopped.emit()
 
+    def _fs_pause_for_transition(self) -> None:
+        """Ставим mpv на паузу перед resize в/из fullscreen.
+
+        Перестройка VO (новый размер окна, у Anime4K — перекомпиляция шейдеров
+        на 4–14 с) блокирует видеопоток: на паузе звук не успевает уйти в
+        underrun/desync, а после перехода A/V остаётся синхронным.
+        """
+        self._fs_was_playing = False
+        if self._engine != "mpv" or self._mpv is None or not self._video_active:
+            return
+        if getattr(self._mpv, "paused", False):
+            return
+        self._fs_was_playing = True
+        self._mpv.set_property("pause", True)
+
+    def _fs_resume_after_transition(self) -> None:
+        if not getattr(self, "_fs_was_playing", False):
+            return
+        self._fs_was_playing = False
+        if self._engine == "mpv" and self._mpv is not None and self._video_active:
+            log_video("fullscreen transition: resume playback")
+            self._mpv.set_property("pause", False)
+
     def toggle_video_pause(self) -> bool:
         """Пауза/продолжение видео. True, если теперь играет."""
+        self._fs_was_playing = False  # ручное переключение отменяет авто-возобновление
         if self._engine == "mpv" and self._mpv is not None:
             return self._mpv.toggle_pause()
         if self._player is None:
@@ -14207,6 +14279,7 @@ class LyricsScreen(QWidget):
         if not self._video_active and not getattr(self, "_video_loading", False):
             self.set_video_status("Видео ещё не загрузилось")
             return
+        self._fs_pause_for_transition()
         self._saved_geometry = self.window().geometry()
         # без ручек растягивания и перетаскивания окна
         self._fullscreen_grips = []
@@ -14317,11 +14390,13 @@ class LyricsScreen(QWidget):
             main_split.setSizes([1, 0])
         self._layout_video_overlays()
         self._controls_timer.start()
+        QTimer.singleShot(600, self._fs_resume_after_transition)
 
     def _exit_fullscreen(self) -> None:
         window = self.window()
         if not window.isFullScreen():
             return
+        self._fs_pause_for_transition()
         window.showNormal()
         if getattr(self, "_saved_geometry", None) is not None:
             window.setGeometry(self._saved_geometry)
@@ -14397,6 +14472,7 @@ class LyricsScreen(QWidget):
             self.video.setGeometry(
                 24, 0, max(100, self.width() - 48), self._normal_video_height()
             )
+        QTimer.singleShot(600, self._fs_resume_after_transition)
 
     def eventFilter(self, obj, event) -> bool:  # type: ignore[override]
         if (
@@ -20732,6 +20808,9 @@ class MusicWidget(QMainWindow):
     def _start_local_video_prepare(self, path: str) -> None:
         """Фоновая подготовка локального видео (ремукс/перекодирование)."""
         self._cancel_local_prepare(keep_recovery=True)
+        # пока идёт подготовка, фоновые loudnorm-замеры ждут: иначе они
+        # конкурируют за CPU с ffmpeg и выглядят как «тормозит перекодирование»
+        _LOUDNESS_HOLD.set()
         self._local_prepare_path = path
         gen = self.__dict__.get("_local_prepare_gen", 0)
         self.lbl_status.setText("Подготавливаю видео (быстрый ремукс)…")
