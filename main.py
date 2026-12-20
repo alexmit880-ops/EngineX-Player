@@ -4857,6 +4857,10 @@ def measure_loudnorm(path: str, timeout: int = 900) -> Optional[dict]:
     cmd = [
         exe,
         "-nostdin",
+        "-threads",
+        "1",
+        "-filter_threads",
+        "1",
         "-v",
         "info",
         "-i",
@@ -4870,15 +4874,36 @@ def measure_loudnorm(path: str, timeout: int = 900) -> Optional[dict]:
         "null",
         "-",
     ]
+    if not _LOUDNORM_SEM.acquire(blocking=False):
+        # другой замер уже идёт: подождём освобождения, но не вечно
+        if not _LOUDNORM_SEM.acquire(timeout=timeout):
+            return None
     try:
-        proc = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=timeout,
+            creationflags=_background_process_flags(),
+        )
     except (OSError, subprocess.SubprocessError):
         return None
+    finally:
+        _LOUDNORM_SEM.release()
     return parse_loudnorm_json(proc.stderr.decode("utf-8", "replace"))
 
 
 ANALYZER_VERSION = 2
 _LOUDNESS_HOLD = threading.Event()
+# loudnorm-проходы идут строго по одному: пять параллельных ffmpeg жгли ядра
+_LOUDNORM_SEM = threading.Semaphore(1)
+
+
+def _background_process_flags() -> int:
+    """Флаги фонового ffmpeg: без окна и с пониженным приоритетом CPU."""
+    flags = _hidden_process_flags()
+    if sys.platform == "win32":
+        flags |= 0x00004000  # BELOW_NORMAL_PRIORITY_CLASS
+    return flags
 
 
 def _wait_loudness_hold() -> None:
@@ -5143,6 +5168,47 @@ def mpv_config_dir() -> str:
     return str(folder)
 
 
+def _system_http_proxy() -> str:
+    """Системный прокси из реестра Windows (HKCU Internet Settings) или env."""
+    try:
+        from urllib.request import getproxies
+
+        env_proxy = getproxies().get("http") or getproxies().get("https")
+        if env_proxy:
+            return str(env_proxy)
+    except Exception:
+        pass
+    if sys.platform != "win32":
+        return ""
+    try:
+        import winreg
+
+        key = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        )
+        try:
+            enabled, _ = winreg.QueryValueEx(key, "ProxyEnable")
+            server, _ = winreg.QueryValueEx(key, "ProxyServer")
+        finally:
+            winreg.CloseKey(key)
+        if int(enabled or 0) != 1:
+            return ""
+        server = str(server or "").strip()
+        if not server:
+            return ""
+        # формат реестра может быть «http=host:port;https=host:port»
+        for part in server.split(";"):
+            part = part.strip()
+            if part.lower().startswith(("http=", "https=")) or "=" not in part:
+                host = part.split("=", 1)[-1].strip()
+                if host:
+                    return host if "://" in host else f"http://{host}"
+        return ""
+    except Exception:
+        return ""
+
+
 def mpv_launch_args(
     exe: str,
     hwnd: Optional[int],
@@ -5151,7 +5217,12 @@ def mpv_launch_args(
     audio_filter: str = "",
     audio_channels: str = "auto",
 ) -> list[str]:
-    """Аргументы запуска mpv: встроен в окно, управление по IPC."""
+    """Аргументы запуска mpv: встроен в окно, управление по IPC.
+
+    Профиль рендера намеренно лёгкий: spline36 вместо ewa_lanczossharp,
+    без interpolation/deband/динамического tone-mapping — тяжёлый профиль
+    на gpu-next давал перекомпиляции шейдеров по 4–14 с и перегруз в fullscreen.
+    """
     args = [
         exe,
         "--no-terminal",
@@ -5173,19 +5244,23 @@ def mpv_launch_args(
         "--hwdec=auto-safe",
         "--cache=yes",
         "--demuxer-max-bytes=64MiB",
+        "--demuxer-readahead-secs=30",
+        "--network-timeout=15",
         "--audio-samplerate=48000",
-        # качество картинки: лучшее масштабирование, плавность, HDR->SDR
-        "--profile=high-quality",
-        "--scale=ewa_lanczossharp",
-        "--cscale=ewa_lanczossharp",
+        "--scale=spline36",
+        "--cscale=spline36",
+        "--dscale=mitchell",
         "--video-sync=display-resample",
-        "--interpolation=yes",
-        "--tscale=oversample",
-        "--deband=yes",
+        "--interpolation=no",
+        "--tscale=mitchell",
+        "--deband=no",
         "--tone-mapping=bt.2390",
-        "--hdr-compute-peak=yes",
-        "--icc-profile-auto=yes",
+        "--hdr-compute-peak=no",
+        "--icc-profile-auto=no",
     ]
+    proxy = _system_http_proxy()
+    if proxy:
+        args.append(f"--http-proxy={proxy}")
     if hwnd is not None:
         args.insert(1, f"--wid={int(hwnd)}")
     else:
@@ -6455,16 +6530,41 @@ class LocalLoudnessWorker(QThread):
 
 
 def _queue_loudness_measure(owner, path: str, has_video: bool) -> None:
-    """Ленивое измерение громкости при первом проигрывании (один поток на путь)."""
+    """Ленивое измерение громкости при первом проигрывании.
+
+    Один воркер на владельца: пока он работает, пути копятся в очереди и
+    обрабатываются последовательно, а не пятью параллельными ffmpeg.
+    """
     pending = getattr(owner, "_loud_pending", None)
     if pending is None:
         pending = owner._loud_pending = set()
     if path in pending:
         return
     pending.add(path)
-    worker = LocalLoudnessWorker([path], has_video=has_video)
-    worker.done.connect(lambda _r, p=path: pending.discard(p))
+    backlog = owner.__dict__.setdefault("_loud_backlog", [])
+    backlog.append((path, has_video))
+    worker = owner.__dict__.get("_loud_worker")
+    if worker is not None and worker.isRunning():
+        return
+    _start_next_loudness(owner)
+
+
+def _start_next_loudness(owner) -> None:
+    backlog = owner.__dict__.get("_loud_backlog") or []
+    if not backlog:
+        return
+    batch = list(backlog)
+    backlog.clear()
+    pending = getattr(owner, "_loud_pending", set())
+    worker = LocalLoudnessWorker([p for p, _hv in batch], has_video=bool(batch[0][1]))
     owner._loud_worker = worker
+
+    def _done(_result, _batch=batch, _pending=pending, _owner=owner):
+        for p, _hv in _batch:
+            _pending.discard(p)
+        _start_next_loudness(_owner)
+
+    worker.done.connect(_done)
     worker.start()
 
 
@@ -8835,6 +8935,10 @@ def download_audio(
     if local is not None and local.exists() and local.is_file():
         if local.suffix.lower() in LOCAL_PLAYABLE:
             return str(local)
+        if has_video_stream(str(local)):
+            # локальное видео: звук играет ffplay/mpv прямо из файла,
+            # многочасовой mp3 на весь фильм не извлекаем
+            return str(local)
         # локальный файл в формате, который pygame не играет - конвертируем
         ffmpeg = _find_ffmpeg()
         if not ffmpeg:
@@ -9800,16 +9904,57 @@ class AudioPlayer:
             with contextlib.suppress(Exception):
                 self._stream.close()
             self._stream = None
-        if not self._mixer:
+        if self._mixer:
+            try:
+                self._mixer.music.stop()
+                self._mixer.music.load(path)
+                self._mixer.music.play()
+                self._current_file = path
+                self._paused = False
+                return True
+            except Exception:  # pragma: no cover
+                pass
+        # pygame не открыл файл (локальное видео/экзотический кодек) —
+        # играем звук напрямую через ffplay, без промежуточного mp3 на весь фильм
+        return self._play_with_ffplay(path)
+
+    def _play_with_ffplay(self, source: str) -> bool:
+        if (
+            not str(source).startswith(("http://", "https://"))
+            and not Path(source).exists()
+        ):
+            return False  # локального файла нет — играть нечего
+        ffplay = _find_ffplay()
+        if not ffplay:
             return False
         try:
-            self._mixer.music.stop()
-            self._mixer.music.load(path)
-            self._mixer.music.play()
-            self._current_file = path
+            flags = 0
+            if sys.platform == "win32":
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            self._stream_proc = subprocess.Popen(
+                [
+                    ffplay,
+                    "-nodisp",
+                    "-autoexit",
+                    "-loglevel",
+                    "quiet",
+                    "-af",
+                    build_audio_filters(
+                        normalize=False,
+                        profile=getattr(self, "audio_profile", "cinema"),
+                    ),
+                    source,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=flags,
+            )
+            _assign_to_job(self._job, self._stream_proc)
+            self._current_file = source
             self._paused = False
             return True
         except Exception:  # pragma: no cover
+            self._stream_proc = None
             return False
 
     def play_stream(self, url: str, headers: Optional[list] = None) -> bool:
@@ -13334,7 +13479,8 @@ class LyricsScreen(QWidget):
                 self._mpv.set_property("demuxer-readahead-secs", 20)
             else:
                 self._mpv.set_property("video-sync", "display-resample")
-                self._mpv.set_property("interpolation", "yes")
+                # без генерации промежуточных кадров: греет GPU и даёт перекомпиляции
+                self._mpv.set_property("interpolation", "no")
         _LOUDNESS_HOLD.set()  # не мешаем рендеру фоновым анализом
         self._apply_enhancement()
         self._gov_reset()
@@ -13390,7 +13536,7 @@ class LyricsScreen(QWidget):
         self._gov_healthy = 0
         self._gov_last = None
         self._gov_base = {
-            "interpolation": "no" if getattr(self, "_stream_live", False) else "yes",
+            "interpolation": "no",
             "glsl-shaders": getattr(self, "_enhance_shaders", ""),
             "scale": getattr(self, "_enhance_scale", "bilinear"),
             "cscale": getattr(self, "_enhance_cscale", "bilinear"),
@@ -13428,7 +13574,7 @@ class LyricsScreen(QWidget):
         """Ступени: 1 - без интерполяции, 2 - без шейдеров, 3 - bilinear-масштаб."""
         step = getattr(self, "_gov_step", 0)
         base = getattr(self, "_gov_base", {}) or {}
-        interp = base.get("interpolation", "yes")
+        interp = base.get("interpolation", "no")
         shaders = base.get("glsl-shaders", "")
         scales = {k: base.get(k, "bilinear") for k in ("scale", "cscale", "dscale")}
         if step >= 1:
@@ -20711,11 +20857,12 @@ class MusicWidget(QMainWindow):
         self._track_worker(self._local_dub_worker)
         self._local_dub_worker.start()
         _first = self._local_video_queue[self._local_video_index]
-        _jobs = [{"path": _first, "has_video": True}] + [
-            {"path": pth, "has_video": True}
-            for pth in self._local_video_queue
-            if pth != _first
-        ]
+        # анализируем только текущий файл: анализ всей папки — часы фонового CPU.
+        # Остальные файлы замеряются лениво при первом проигрывании.
+        _jobs = [{"path": _first, "has_video": True}]
+        _old_track_worker = self.__dict__.get("_local_track_worker")
+        if _old_track_worker is not None and _old_track_worker.isRunning():
+            _old_track_worker.requestInterruption()
         self._local_track_worker = LocalTrackAnalysisWorker(_jobs)
         self._local_track_worker.done.connect(
             lambda _r: (self._render_local_video_list(), self._refresh_mpv_audio())

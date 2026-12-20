@@ -1,6 +1,6 @@
 ; Установщик EngineX Player (Inno Setup 6)
 #define AppName "EngineX Player"
-#define AppVersion "1.2.53"
+#define AppVersion "1.2.54"
 #define AppExe "EngineX Player.exe"
 
 [Setup]
