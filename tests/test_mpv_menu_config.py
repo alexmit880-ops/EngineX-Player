@@ -11,6 +11,7 @@ def test_mpv_config_dir_creates_files(tmp_path, monkeypatch):
     assert "Пауза" in menu and "$tracks" in menu and "Скорость" in menu
     # «Стоп» из меню убран: он останавливал mpv в обход состояния плеера
     assert "Стоп" not in menu
+    assert "Заполнить экран" in menu and "panscan" in menu
     inp = (tmp_path / "appdata" / "mpv" / "input.conf").read_text(encoding="utf-8")
     assert "MBTN_RIGHT script-binding select/context-menu" in inp
 
@@ -99,6 +100,22 @@ def test_mpv_poll_emits_playing_changed_on_external_pause(qapp):
     assert playing == [False, True]
 
 
+def test_panscan_for_fill_values():
+    assert main.panscan_for_fill(True) == 1.0
+    assert main.panscan_for_fill(False) == 0.0
+
+
+def test_fill_menu_item_migrated_into_existing_conf(tmp_path):
+    menu = tmp_path / "menu.conf"
+    menu.write_text("Пауза\tcycle pause\n", encoding="utf-8")
+    main._ensure_fill_menu_item(menu)
+    text = menu.read_text(encoding="utf-8")
+    assert "Пауза" in text and "Заполнить экран" in text and "panscan" in text
+    # повторно пункт не дублируется
+    main._ensure_fill_menu_item(menu)
+    assert menu.read_text(encoding="utf-8").count("Заполнить экран") == 1
+
+
 def test_mpv_config_dir_does_not_overwrite(tmp_path, monkeypatch):
     folder = tmp_path / "appdata" / "mpv"
     folder.mkdir(parents=True)
@@ -106,7 +123,10 @@ def test_mpv_config_dir_does_not_overwrite(tmp_path, monkeypatch):
     sentinel.write_text("user edited", encoding="utf-8")
     monkeypatch.setattr(main, "_app_data_dir", lambda: tmp_path / "appdata")
     main.mpv_config_dir()
-    assert sentinel.read_text(encoding="utf-8") == "user edited"
+    # пользовательский текст сохранён; лишь дописан штатный пункт «Заполнить экран»
+    migrated = sentinel.read_text(encoding="utf-8")
+    assert migrated.startswith("user edited")
+    assert "Заполнить экран" in migrated
     # input.conf при этом создаётся
     assert (folder / "input.conf").exists()
 

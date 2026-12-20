@@ -5138,6 +5138,7 @@ MPV_MENU_CONF = "\n".join(
         "Аудио (цикл)\tcycle audio",
         "Скриншот\tscreenshot",
         'Повтор файла\tcycle-values loop-file inf no\tchecked=loop_file == "inf"',
+        "Заполнить экран\tcycle-values panscan 1 0\tchecked=panscan > 0.999",
         "",
     ]
 )
@@ -5152,7 +5153,8 @@ MPV_INPUT_CONF = (
 def mpv_config_dir() -> str:
     """Каталог конфига mpv для видео-движка: контекстное меню по правой кнопке (mpv 0.42).
 
-    Файлы создаются один раз и не перезаписываются (правки пользователя сохраняются).
+    Файлы создаются один раз и не перезаписываются (правки пользователя сохраняются),
+    кроме добавления новых штатных пунктов меню в уже существующий файл.
     Пустая строка при ошибке — движок запускается без --config-dir, как раньше."""
     folder = _app_data_dir() / "mpv"
     try:
@@ -5160,12 +5162,34 @@ def mpv_config_dir() -> str:
         menu = folder / "menu.conf"
         if not menu.exists():
             menu.write_text(MPV_MENU_CONF, encoding="utf-8")
+        else:
+            _ensure_fill_menu_item(menu)
         inp = folder / "input.conf"
         if not inp.exists():
             inp.write_text(MPV_INPUT_CONF, encoding="utf-8")
     except OSError:
         return ""
     return str(folder)
+
+
+def _ensure_fill_menu_item(menu_path: Path) -> None:
+    """Добавляет пункт «Заполнить экран» в существующий menu.conf (миграция)."""
+    line = "Заполнить экран\tcycle-values panscan 1 0\tchecked=panscan > 0.999"
+    try:
+        text = menu_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return
+    if "Заполнить экран" in text:
+        return
+    if text and not text.endswith("\n"):
+        text += "\n"
+    with contextlib.suppress(OSError):
+        menu_path.write_text(text + line + "\n", encoding="utf-8")
+
+
+def panscan_for_fill(enabled: bool) -> float:
+    """panscan mpv: 1.0 — картинка заполняет экран с кропом краёв, 0 — полосы."""
+    return 1.0 if enabled else 0.0
 
 
 def _system_http_proxy() -> str:
@@ -13266,6 +13290,16 @@ class LyricsScreen(QWidget):
         autoplay.setCheckable(True)
         autoplay.setChecked(self.btn_autoplay.isChecked())
         autoplay.toggled.connect(self.btn_autoplay.setChecked)
+        fill = menu.addAction("Заполнить экран")
+        fill.setCheckable(True)
+        fill.setChecked(
+            str(
+                QSettings("SubQ", "YouTubeMusicWidget").value("video_fill", "false")
+                or "false"
+            ).lower()
+            == "true"
+        )
+        fill.toggled.connect(self._toggle_video_fill)
         enhance = menu.addAction("Улучшение (мультфильмы, Anime4K)")
         enhance.setCheckable(True)
         enhance.setChecked(
@@ -13483,6 +13517,7 @@ class LyricsScreen(QWidget):
                 self._mpv.set_property("interpolation", "no")
         _LOUDNESS_HOLD.set()  # не мешаем рендеру фоновым анализом
         self._apply_enhancement()
+        self._apply_video_fill()  # panscan применяется и к новому файлу
         self._gov_reset()
         self._apply_mpv_audio()
         self._mpv.set_property("pause", False)
@@ -13529,6 +13564,38 @@ class LyricsScreen(QWidget):
         )
         self._apply_enhancement()
         self._gov_reset()  # базовая конфигурация рендера изменилась
+
+    def _video_fill_enabled(self) -> bool:
+        return (
+            str(
+                QSettings("SubQ", "YouTubeMusicWidget").value("video_fill", "false")
+                or "false"
+            ).lower()
+            == "true"
+        )
+
+    def _toggle_video_fill(self, checked: bool) -> None:
+        QSettings("SubQ", "YouTubeMusicWidget").setValue(
+            "video_fill", "true" if checked else "false"
+        )
+        self._apply_video_fill()
+
+    def _apply_video_fill(self) -> None:
+        """«Заполнить экран»: panscan в mpv, режим канваса в Qt-пути.
+
+        Без него сохраняем пропорции (полосы), с ним — картинка
+        тянется под весь экран с обрезкой краёв.
+        """
+        fill = self._video_fill_enabled()
+        if self._mpv is not None:
+            self._mpv.set_property("panscan", panscan_for_fill(fill))
+        expanding = fill or self.window().isFullScreen()
+        self.video.setAspectRatioMode(
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding
+            if expanding
+            else Qt.AspectRatioMode.KeepAspectRatio
+        )
+        self.video.update()
 
     def _gov_reset(self) -> None:
         """Сброс регулятора нагрузки на новый файл: базовая конфигурация рендера."""
@@ -14527,8 +14594,8 @@ class LyricsScreen(QWidget):
         self.video.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
         )
-        self.video.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatioByExpanding)
         self.window().showFullScreen()
+        self._apply_video_fill()  # после showFullScreen: учтёт полноэкранный режим
         set_button_icon(self.btn_full, "compress", 15)
         self.split_video.setSizes([1, 0])
         main_split = getattr(self.window(), "main_split", None)
@@ -14581,7 +14648,7 @@ class LyricsScreen(QWidget):
             self.video.setSizePolicy(
                 QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
             )
-        self.video.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
+        self._apply_video_fill()  # вернёт обычный режим, если «Заполнить экран» выключен
         for widget in getattr(self, "_fullscreen_hidden", []):
             widget.show()
         self._fullscreen_hidden = []
