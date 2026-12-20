@@ -4239,6 +4239,40 @@ def governor_decide(
     return step, healthy_streak
 
 
+def parse_video_cache_end(state) -> float | None:
+    """Конец буферизации главного (видео) демuxer-а из demuxer-cache-state, секунды.
+
+    При отдельном audio-file внешний аудиодемuxer сюда не входит: если
+    видеопоток умер (403/EOF у прокси), cache-end застывает, а time-pos
+    продолжает расти по аудио — по одному time-pos зависание не видно.
+    """
+    if not isinstance(state, dict):
+        return None
+    value = state.get("cache-end")
+    if isinstance(value, (int, float)):
+        return float(value)
+    ts = state.get("ts-per-stream")
+    if isinstance(ts, list) and ts and isinstance(ts[0], dict):
+        value = ts[0].get("cache-end")
+        if isinstance(value, (int, float)):
+            return float(value)
+    return None
+
+
+def video_stalled(
+    pos_sec: float | None,
+    cache_end_sec: float | None,
+    cache_age_sec: float,
+    *,
+    paused: bool = False,
+    buffering: bool = False,
+) -> bool:
+    """Видео отстало от позиции больше чем на 2.5 с, а конец кэша не движется 6 с."""
+    if paused or buffering or pos_sec is None or cache_end_sec is None:
+        return False
+    return (pos_sec - cache_end_sec > 2.5) and cache_age_sec >= 6.0
+
+
 # Подобрано замером на «Балерине» (2025): прежние threshold=0.25/ratio=2 давали
 # LRA ~19.8 (почти без эффекта). Новые параметры в порядке приложения
 # (leveling -> цепочка) дают I~-23 LUFS и LRA ~12 LU; пик до лимитера цепочки
@@ -11043,6 +11077,7 @@ class MpvEngine(QObject):
         self._pipe = ""
         self._duration_ms = 0
         self._position_ms = 0
+        self._video_cache_end: float | None = None
         self._source_channels = 0
         self._audio_codec = ""
         self._video_w = 0
@@ -11139,6 +11174,8 @@ class MpvEngine(QObject):
         for command in queued:
             self._send(command)
         self._poll.start()
+        # ошибки потоков (403/EOF/реколнект) — в video.log, иначе они невидимы
+        self._send(["request_log_messages", "warn"])
         # запоминаем значения по умолчанию, чтобы вернуть их после IPTV-заголовков
         self._send(["get_property", "user-agent"], request_id=20)
         self._send(["get_property", "referrer"], request_id=21)
@@ -11369,6 +11406,7 @@ class MpvEngine(QObject):
         self._audio_refreshes = 0
         self._audio_failed_gen = -1
         self._audio_verify_last = 0.0
+        self._video_cache_end = None
         self._audio_via_option = bool(audio_source and not append)
         header_list = [str(header) for header in (headers or [])]
         has_ua = any(h.lower().startswith("user-agent:") for h in header_list)
@@ -11689,6 +11727,12 @@ class MpvEngine(QObject):
         self._send(["get_property", "time-pos"], request_id=1)
         self._send(["get_property", "duration"], request_id=2)
         self._send(["get_property", "pause"], request_id=3)
+        # конец буферизации видео-демuxer-а: детектор застывшей картинки
+        # при живом отдельном аудиопотоке (time-pos там растёт по аудио)
+        self._send(["get_property", "demuxer-cache-state"], request_id=22)
+
+    def video_cache_end(self) -> float | None:
+        return getattr(self, "_video_cache_end", None)
 
     def _on_ready(self) -> None:
         if self._socket is None:
@@ -11715,6 +11759,8 @@ class MpvEngine(QObject):
             self.duration_changed.emit(self._duration_ms)
         elif request == 3 and payload.get("data") is not None:
             self._paused = bool(payload["data"])
+        elif request == 22 and isinstance(payload.get("data"), dict):
+            self._video_cache_end = parse_video_cache_end(payload["data"])
         elif request == 4:
             log_video(f"mpv vo-configured={payload.get('data')}")
         elif request == 5:
@@ -11936,6 +11982,8 @@ class LyricsScreen(QWidget):
         self._buffering = False
         self._last_progress_ms = -1
         self._last_progress_at = time.monotonic()
+        self._video_cache_seen: float | None = None
+        self._video_cache_seen_at = time.monotonic()
         self._stall_timer = QTimer(self)
         self._stall_timer.setInterval(2000)
         self._stall_timer.timeout.connect(self._check_stream_stall)
@@ -12804,6 +12852,8 @@ class LyricsScreen(QWidget):
         self._mpv.load(path, audio_source, headers)
         self._last_progress_ms = -1
         self._last_progress_at = time.monotonic()
+        self._video_cache_seen = None
+        self._video_cache_seen_at = time.monotonic()
         if self._stream_source:
             self._stall_timer.start()
         else:
@@ -13166,6 +13216,7 @@ class LyricsScreen(QWidget):
         self.btn_similar.setChecked(False)
         self.btn_similar.blockSignals(False)
         self._stall_timer.stop()
+        self._reset_video_cache_watch()
         self._buffering = False
         if self._mpv is not None:
             # процесс mpv не убиваем: иначе следующее видео стартует
@@ -13281,26 +13332,47 @@ class LyricsScreen(QWidget):
         elif self.lbl_video_status.text() == "Буферизация…":
             self.set_video_status("")
 
-    def _check_stream_stall(self) -> None:
-        """Сторожок: позиция не растёт - считаем поток зависшим и переподключаем."""
-        if (
-            not self._stream_source
-            or self._mpv is None
-            or self._mpv.paused
-            or not (self._video_active or self._video_loading)
-        ):
-            self._last_progress_at = time.monotonic()
-            return
-        stalled = time.monotonic() - self._last_progress_at
-        limit = 25.0 if self._video_loading else (20.0 if self._buffering else 12.0)
-        if stalled < limit:
-            return
-        position = max(0, self._mpv.position_ms())
-        log_video(
-            f"stream stalled {stalled:.1f}s at {position} ms "
-            f"buffering={self._buffering}"
+    def _reset_video_cache_watch(self) -> None:
+        self._video_cache_seen = None
+        self._video_cache_seen_at = time.monotonic()
+
+    def _video_is_frozen(self) -> bool:
+        """Картинка замерла, а звук идёт: конец кэша видео-демuxer-а не движется,
+        хотя позиция (аудиочасы) уходит вперёд. Видеопоток умер (403/EOF прокси),
+        отдельный аудиопоток продолжает играть — обычный сторожок по time-pos
+        этот случай не видит. Только для VOD-стримов (не live, не локальные)."""
+        if self._stream_live or not self._video_active or self._buffering:
+            self._reset_video_cache_watch()
+            return False
+        getter = getattr(self._mpv, "video_cache_end", None)
+        if getter is None:
+            return False
+        try:
+            cache_end = getter()
+        except Exception:
+            return False
+        if cache_end is None:
+            return False
+        now = time.monotonic()
+        seen = getattr(self, "_video_cache_seen", None)
+        if seen is None or abs(cache_end - seen) > 0.05:
+            self._video_cache_seen = cache_end
+            self._video_cache_seen_at = now
+            return False
+        age = now - getattr(self, "_video_cache_seen_at", now)
+        return video_stalled(
+            self._mpv.position_ms() / 1000.0,
+            cache_end,
+            age,
+            paused=getattr(self._mpv, "paused", False),
+            buffering=self._buffering,
         )
+
+    def _retry_stream_now(self, position: int, reason: str) -> None:
+        """Общий путь восстановления: свежий resolve с текущей позиции (до 5 раз)."""
+        log_video(reason)
         self._last_progress_at = time.monotonic()
+        self._reset_video_cache_watch()
         if self._stream_retries >= 5:
             self.set_video_status("Канал не отвечает")
             self.video_finished.emit()
@@ -13310,6 +13382,37 @@ class LyricsScreen(QWidget):
             f"Поток завис — переподключаю ({self._stream_retries}/5)…"
         )
         self.stream_retry.emit(position)
+
+    def _check_stream_stall(self) -> None:
+        """Сторожок: позиция не растёт - считаем поток зависшим и переподключаем."""
+        if (
+            not self._stream_source
+            or self._mpv is None
+            or self._mpv.paused
+            or not (self._video_active or self._video_loading)
+        ):
+            self._last_progress_at = time.monotonic()
+            self._reset_video_cache_watch()
+            return
+        if self._video_is_frozen():
+            position = max(0, self._mpv.position_ms())
+            cache_end = self._mpv.video_cache_end()
+            self._retry_stream_now(
+                position,
+                f"video frozen: cache_end={cache_end} at {position} ms "
+                f"(audio keeps playing, video stream dead)",
+            )
+            return
+        stalled = time.monotonic() - self._last_progress_at
+        limit = 25.0 if self._video_loading else (20.0 if self._buffering else 12.0)
+        if stalled < limit:
+            return
+        position = max(0, self._mpv.position_ms())
+        self._retry_stream_now(
+            position,
+            f"stream stalled {stalled:.1f}s at {position} ms "
+            f"buffering={self._buffering}",
+        )
 
     def _on_video_duration(self, ms: int) -> None:
         self.slider_pos.setRange(0, int(ms))
