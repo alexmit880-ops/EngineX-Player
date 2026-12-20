@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 import os
 import queue
+import hashlib
 import threading
 import time
 import contextlib
@@ -141,7 +142,11 @@ WAVE_MOODS = (
     ("Вечеринка", "party"),
     ("Ночь", "night"),
 )
-VIDEO_OUTPUT_EXTS = (".playable.mp4", ".mp4", ".mkv", ".webm", ".mov")
+VIDEO_OUTPUT_EXTS = (".mp4", ".mkv", ".webm", ".mov")
+# видео, которое без потерь кладётся в MP4 (копируем поток, не перекодируем)
+VIDEO_MP4_COPY_CODECS = ("h264", "hevc")
+# аудио, совместимое с MP4 (тоже копируется без перекодирования)
+VIDEO_MP4_AUDIO_COPY_CODECS = ("aac", "mp3")
 AUDIO_CACHE_EXTS = (
     ".opus",
     ".webm",
@@ -6567,17 +6572,49 @@ def video_transcode_args(
     src: str,
     dst: str,
 ) -> list[str]:
-    """Аргументы ffmpeg: перепаковка для совместимых кодеков, иначе перекодирование."""
+    """Аргументы ffmpeg для подготовки видео к MP4.
+
+    Видео H.264/HEVC совместимо с MP4 — копируем поток как есть; в AAC
+    перекодируем только несовместимый звук (AC3/EAC3/DTS/Opus). Полное
+    перекодирование в libx264 — только для несовместимого видео (VP9 и т.п.).
+    """
     ffmpeg = _find_ffmpeg()
     exe = (
         str(Path(ffmpeg) / ("ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"))
         if ffmpeg
         else "ffmpeg"
     )
-    base = [exe, "-y", "-v", "error", "-i", src]
-    if video_codec == "h264" and audio_codec in ("aac", "mp3"):
-        # уже совместимо: только перепаковка (быстро)
-        return base + ["-c", "copy", "-movflags", "+faststart", dst]
+    base = [
+        exe,
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        src,
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-sn",
+    ]
+    if video_codec in VIDEO_MP4_COPY_CODECS:
+        if audio_codec is None:
+            return base + ["-c:v", "copy", "-an", "-movflags", "+faststart", dst]
+        if audio_codec in VIDEO_MP4_AUDIO_COPY_CODECS:
+            # уже совместимо: только перепаковка (быстро)
+            return base + ["-c", "copy", "-movflags", "+faststart", dst]
+        # видео копируем, конвертируем только звук (секунды-минуты)
+        return base + [
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            dst,
+        ]
     return base + [
         "-c:v",
         "libx264",
@@ -6597,48 +6634,322 @@ def video_transcode_args(
     ]
 
 
-def ensure_playable_video(path: str, out_dir: str) -> Optional[str]:
-    """Готовит видео к воспроизведению: H.264/AAC (как VLC с кодеками)."""
+def _is_valid_video_file(path) -> bool:
+    """Проверка готовности медиафайла через ffprobe: есть видеопоток и длительность.
+
+    Без ffprobe доверяем только ненулевому размеру; недокодированный файл
+    (без moov-атома или обрезанный) ffprobe отвергает."""
+    candidate = Path(path)
+    try:
+        if not candidate.is_file() or candidate.stat().st_size < 1024:
+            return False
+    except OSError:
+        return False
+    ffprobe = _ffprobe_bin()
+    if not ffprobe:
+        return True
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration:stream=codec_type",
+                "-of",
+                "json",
+                str(candidate),
+            ],
+            capture_output=True,
+            text=True,
+            creationflags=_hidden_process_flags(),
+            timeout=30,
+        )
+        if proc.returncode != 0:
+            return False
+        data = json.loads(proc.stdout or "{}")
+    except Exception:
+        return False
+    streams = [s for s in data.get("streams") or [] if isinstance(s, dict)]
+    if not any(s.get("codec_type") == "video" for s in streams):
+        return False
+    raw_duration = (data.get("format") or {}).get("duration")
+    if raw_duration is None:
+        return True
+    try:
+        return float(raw_duration) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _playable_cache_target(path: str, out_dir: str) -> Optional[Path]:
+    """Ключ кэша подготовленного видео: путь + размер + mtime исходника."""
+    src = Path(path)
+    try:
+        stat = src.stat()
+        resolved = os.path.normcase(str(src.resolve()))
+    except OSError:
+        return None
+    raw = f"{resolved}|{stat.st_size}|{stat.st_mtime_ns}"
+    digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
+    stem = src.stem[:80] or "video"
+    return Path(out_dir) / f"{stem}.{digest}.playable.mp4"
+
+
+def _pipe_progress_percent(line: str, duration: float) -> Optional[int]:
+    """Процент готовности из строки ffmpeg -progress (out_time_ms — микросекунды)."""
+    if not duration or duration <= 0 or not line.startswith("out_time_ms="):
+        return None
+    raw = line.split("=", 1)[1].strip()
+    if raw in ("", "N/A", "nan"):
+        return None
+    try:
+        value_us = int(raw)
+    except ValueError:
+        return None
+    if value_us <= 0:
+        return 0
+    pct = int(min(99.0, (value_us / 1_000_000.0) / duration * 100.0))
+    return max(0, pct)
+
+
+def _run_transcode_process(
+    args: list[str],
+    *,
+    duration: float = 0.0,
+    progress=None,
+    cancel_event: Optional[threading.Event] = None,
+    timeout: float = 14400.0,
+) -> tuple[bool, str]:
+    """Запуск ffmpeg с прогрессом, отменой и таймаутом. (успех, причина сбоя)."""
+    cmd = [args[0], "-progress", "pipe:1", "-nostats", *args[1:]]
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=_hidden_process_flags(),
+        )
+    except OSError as exc:
+        return False, f"ffmpeg не запустился: {exc}"
+    state = {"cancelled": False, "timed_out": False}
+    deadline = time.monotonic() + timeout
+
+    def watchdog() -> None:
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                state["cancelled"] = True
+                break
+            if time.monotonic() > deadline:
+                state["timed_out"] = True
+                break
+            time.sleep(0.2)
+        if proc.poll() is None:
+            with contextlib.suppress(Exception):
+                proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                with contextlib.suppress(Exception):
+                    proc.kill()
+
+    threading.Thread(target=watchdog, daemon=True).start()
+    tail: list[str] = []
+    try:
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            line = raw.strip()
+            if not line:
+                continue
+            tail.append(line)
+            if len(tail) > 40:
+                del tail[:-20]
+            if progress is not None:
+                pct = _pipe_progress_percent(line, duration)
+                if pct is not None:
+                    with contextlib.suppress(Exception):
+                        progress(pct)
+        proc.wait(timeout=10)
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            proc.kill()
+        return False, f"ffmpeg прерван: {exc}"
+    if state["cancelled"]:
+        return False, "cancelled"
+    if state["timed_out"]:
+        return False, f"превышено время ({int(timeout)} с)"
+    if proc.returncode != 0:
+        detail = " | ".join(tail[-4:])[:260]
+        return False, f"ffmpeg код {proc.returncode}: {detail}"
+    return True, ""
+
+
+_PLAYABLE_GUARD = threading.Lock()
+_PLAYABLE_INFLIGHT: dict[str, threading.Event] = {}
+_PLAYABLE_ENCODE_SEM = threading.Semaphore(1)
+
+
+def ensure_playable_video(
+    path: str,
+    out_dir: str,
+    *,
+    progress=None,
+    cancel_event: Optional[threading.Event] = None,
+) -> Optional[str]:
+    """Готовит видео к воспроизведению без лишнего перекодирования.
+
+    Пишет во временный .part.mp4, проверяет код возврата ffmpeg и результат
+    через ffprobe, затем атомарно переименовывает в кэш (путь+размер+mtime
+    исходника). Повторные вызовы для того же файла ждут уже идущую задачу
+    (single-flight); полное перекодирование выполняется не больше одного разом.
+    """
     if path.endswith(".playable.mp4"):
-        return path  # уже подготовлено
+        if _is_valid_video_file(path):
+            return path
+        log_video(f"invalid prepared video removed: {Path(path).name}")
+        with contextlib.suppress(OSError):
+            Path(path).unlink(missing_ok=True)
+        return None
     video_codec, audio_codec = probe_media_codecs(path)
     log_video(f"codecs video={video_codec} audio={audio_codec}")
     if video_codec is None:
         return path  # не смогли определить - играем как есть
     if (
-        video_codec == "h264"
-        and audio_codec in ("aac", "mp3")
+        video_codec in VIDEO_MP4_COPY_CODECS
+        and audio_codec in VIDEO_MP4_AUDIO_COPY_CODECS
         and Path(path).suffix.lower() in (".mp4", ".m4v", ".mov")
     ):
         log_video("already playable - no remux")
         return path
-    Path(out_dir).mkdir(parents=True, exist_ok=True)
-    target = Path(out_dir) / (Path(path).stem + ".playable.mp4")
-    if target.exists():
-        return str(target)
-    args = video_transcode_args(video_codec, audio_codec, path, str(target))
     try:
-        subprocess.run(
-            args,
-            check=True,
-            creationflags=_hidden_process_flags(),
-            timeout=1800,
-        )
-    except Exception as exc:
-        log_video(f"transcode failed: {exc}")
-        with contextlib.suppress(OSError):
-            target.unlink(missing_ok=True)
+        Path(out_dir).mkdir(parents=True, exist_ok=True)
+    except OSError:
         return path
-    return str(target) if target.exists() else path
+    target = _playable_cache_target(path, out_dir)
+    if target is None:
+        return path
+    key = os.path.normcase(str(target))
+    part = target.with_name(target.stem + ".part.mp4")
+
+    # Один файл готовит одна задача; остальные ждут её результат и не запускают
+    # параллельное перекодирование того же фильма.
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            return path
+        if target.exists():
+            if _is_valid_video_file(target):
+                return str(target)
+            log_video(f"stale prepared video removed: {target.name}")
+            with contextlib.suppress(OSError):
+                target.unlink(missing_ok=True)
+        with _PLAYABLE_GUARD:
+            existing = _PLAYABLE_INFLIGHT.get(key)
+            if existing is None:
+                waiter = threading.Event()
+                _PLAYABLE_INFLIGHT[key] = waiter
+                is_owner = True
+                break
+        is_owner = False
+        if existing.wait(timeout=0.5):
+            continue  # владелец закончил: перепроверим готовый файл
+        if cancel_event is not None and cancel_event.is_set():
+            return path
+
+    if not is_owner:  # pragma: no cover - цикл выходит только у владельца
+        return path
+
+    try:
+        if cancel_event is not None and cancel_event.is_set():
+            return path
+        with contextlib.suppress(OSError):
+            part.unlink(missing_ok=True)
+        args = video_transcode_args(video_codec, audio_codec, path, str(part))
+        duration = probe_media_duration(path) if progress is not None else 0.0
+        full_encode = video_codec not in VIDEO_MP4_COPY_CODECS
+        semaphore = _PLAYABLE_ENCODE_SEM if full_encode else contextlib.nullcontext()
+        with semaphore:
+            ok, error = _run_transcode_process(
+                args,
+                duration=duration,
+                progress=progress,
+                cancel_event=cancel_event,
+                timeout=14400.0 if full_encode else 900.0,
+            )
+        if not ok:
+            if error != "cancelled":
+                log_video(f"prepare video failed: {error}")
+            with contextlib.suppress(OSError):
+                part.unlink(missing_ok=True)
+            return path
+        if not _is_valid_video_file(part):
+            log_video("prepare video failed: результат не прошёл проверку ffprobe")
+            with contextlib.suppress(OSError):
+                part.unlink(missing_ok=True)
+            return path
+        os.replace(part, target)
+        log_video(f"video prepared: {target.name}")
+        return str(target)
+    except Exception as exc:
+        log_video(f"prepare video error: {exc}")
+        with contextlib.suppress(OSError):
+            part.unlink(missing_ok=True)
+        return path
+    finally:
+        with _PLAYABLE_GUARD:
+            if _PLAYABLE_INFLIGHT.get(key) is waiter:
+                _PLAYABLE_INFLIGHT.pop(key, None)
+        waiter.set()
 
 
 def _find_video_file(out_dir_p: Path, name: str) -> Optional[Path]:
-    """Ищет уже готовый видеофайл (yt-dlp может сохранить не только в mp4)."""
+    """Ищет уже готовый видеофайл (yt-dlp может сохранить не только в mp4).
+
+    Подготовленные кэши проверяются ffprobe: битые .playable.mp4 от прошлых
+    версий удаляются и не подсовываются плееру как готовые.
+    """
     for ext in VIDEO_OUTPUT_EXTS:
         candidate = out_dir_p / f"{name}{ext}"
         if candidate.exists() and has_video_stream(str(candidate)):
             return candidate
+    prepared = [out_dir_p / f"{name}.playable.mp4"]
+    prepared += sorted(out_dir_p.glob(f"{name}.*.playable.mp4"))
+    for candidate in prepared:
+        if not candidate.exists():
+            continue
+        if _is_valid_video_file(candidate):
+            return candidate
+        log_video(f"broken prepared video removed: {candidate.name}")
+        with contextlib.suppress(OSError):
+            candidate.unlink(missing_ok=True)
     return None
+
+
+def cleanup_broken_playables(folder: Path) -> int:
+    """Удаляет при старте недокодированные .part.mp4 и невалидные .playable.mp4."""
+    removed = 0
+    try:
+        entries = list(folder.glob("*.mp4"))
+    except OSError:
+        return 0
+    for candidate in entries:
+        if candidate.name.endswith(".part.mp4"):
+            with contextlib.suppress(OSError):
+                candidate.unlink(missing_ok=True)
+                removed += 1
+            continue
+        if not candidate.name.endswith(".playable.mp4"):
+            continue
+        if _is_valid_video_file(candidate):
+            continue
+        log_video(f"broken prepared video removed at startup: {candidate.name}")
+        with contextlib.suppress(OSError):
+            candidate.unlink(missing_ok=True)
+            removed += 1
+    return removed
 
 
 _SPEED_CACHE = {"ts": 0.0, "bps": 0.0}
@@ -8717,14 +9028,23 @@ class RadioStationsWorker(QThread):
 
 
 class VideoPrepareWorker(QThread):
-    """Перекодирует локальное видео в H.264/AAC, докачивая ffmpeg при нужде."""
+    """Готовит локальное видео к воспроизведению (ремукс/перекодирование),
+    докачивая ffmpeg при нужде. Поддерживает прогресс и отмену."""
 
     finished = pyqtSignal(object)  # (source, prepared|None, error|None)
+    progress = pyqtSignal(str)
 
     def __init__(self, path: str, out_dir: str) -> None:
         super().__init__()
         self.path = path
         self.out_dir = out_dir
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def _on_progress(self, pct: int) -> None:
+        self.progress.emit(f"Подготовка видео… {pct}%")
 
     def run(self) -> None:
         try:
@@ -8732,7 +9052,15 @@ class VideoPrepareWorker(QThread):
             if not folder:
                 self.finished.emit((self.path, None, "ffmpeg не найден"))
                 return
-            prepared = ensure_playable_video(self.path, self.out_dir)
+            prepared = ensure_playable_video(
+                self.path,
+                self.out_dir,
+                progress=self._on_progress,
+                cancel_event=self._cancel,
+            )
+            if self._cancel.is_set():
+                self.finished.emit((self.path, None, "отменено"))
+                return
             if not prepared:
                 self.finished.emit((self.path, None, "не удалось подготовить видео"))
                 return
@@ -15707,6 +16035,11 @@ class MusicWidget(QMainWindow):
             if tag
         ]
         self._local_video_worker: Optional[VideoPrepareWorker] = None
+        # локальное видео: исходник, который пробуем во встроенном Qt, и признак
+        # уже выполненной подготовки (fallback: Qt на исходнике -> ремукс)
+        self._local_recovery_path = ""
+        self._local_recovery_tried = False
+        self._local_prepare_path = ""
         self._video_pending_id: Optional[str] = None
         self._audio_dir = str(Path(self._temp_dir) / "audio")
         self._video_dir = str(_video_cache_dir())
@@ -19699,8 +20032,8 @@ class MusicWidget(QMainWindow):
         prev = getattr(self, "_quality_prev", None)
         if not prev or getattr(self, "_quality_fallback_used", False):
             return False
-        if not self.current_song:
-            return False
+        if not self.current_song or self.current_song.source != "youtube":
+            return False  # откат качества есть только у YouTube-видео
         self._quality_fallback_used = True
         self._video_quality = prev
         self._quality_request = prev
@@ -20166,6 +20499,8 @@ class MusicWidget(QMainWindow):
 
     def _maybe_autocrop(self, path: str) -> None:
         """Фоновая автообрезка полос, если включена в настройках."""
+        if _find_mpv() is None:
+            return  # обрезка кадра есть только у mpv-движка, Qt её не применяет
         if str(self.settings.value("autocrop", "true")).lower() != "true":
             return
         key = self._crop_cache_key(path)
@@ -20195,7 +20530,18 @@ class MusicWidget(QMainWindow):
         self._lyrics_screen.apply_autocrop(crop)
 
     def _prepare_local_video(self, path: str) -> None:
-        """Открывает локальный файл: mpv играет как есть, Qt - после подготовки."""
+        """Открывает локальный файл: mpv -> встроенный Qt на исходнике -> подготовка.
+
+        Встроенный QMediaPlayer (FFmpeg-бэкенд) читает MKV/AC3/EAC3/HEVC
+        напрямую, поэтому без mpv исходник сначала пробуем как есть; ремукс
+        или перекодирование включаются только если Qt не смог открыть файл.
+        """
+        old = self.__dict__.get("_local_video_worker")
+        if old is not None and old.isRunning():
+            old.cancel()  # переключились на другое видео — старая подготовка не нужна
+        self._local_prepare_path = ""
+        self._local_recovery_path = ""
+        self._local_recovery_tried = False
         if _find_mpv():
             # mpv сам декодирует HEVC/VP9/AV1/DTS/AC-3 и т.п. - без перекодирования
             self.lbl_status.setText("")
@@ -20203,28 +20549,61 @@ class MusicWidget(QMainWindow):
             if self._lyrics_screen is not None:
                 self._lyrics_screen.play_video(path)
             return
-        self.lbl_status.setText("Подготавливаю видео (H.264/AAC)…")
+        self._local_recovery_path = path
+        self.lbl_status.setText("")
+        self._video_active = True
+        if self._lyrics_screen is not None:
+            self._lyrics_screen.play_video(path)
+
+    def _start_local_video_prepare(self, path: str) -> None:
+        """Фоновая подготовка локального видео (ремукс/перекодирование)."""
+        old = self.__dict__.get("_local_video_worker")
+        if old is not None and old.isRunning():
+            old.cancel()  # одно кодирование на файл и никаких лишних процессов
+        self._local_prepare_path = path
+        self.lbl_status.setText("Подготавливаю видео (быстрый ремукс)…")
         if self._lyrics_screen is not None:
             self._lyrics_screen.begin_video_load()
             self._lyrics_screen.set_video_status("Подготавливаю видео…")
-        self._local_video_worker = VideoPrepareWorker(path, self._video_dir)
-        self._local_video_worker.finished.connect(self._on_local_video_prepared)
-        self._track_worker(self._local_video_worker)
-        self._local_video_worker.start()
+        worker = VideoPrepareWorker(path, self._video_dir)
+        self._local_video_worker = worker
+        worker.finished.connect(self._on_local_video_prepared)
+        worker.progress.connect(self._on_local_prepare_progress)
+        self._track_worker(worker)
+        worker.start()
+
+    def _on_local_prepare_progress(self, text: str) -> None:
+        if not self.__dict__.get("_local_prepare_path", ""):
+            return
+        self.lbl_status.setText(text)
+        if self._lyrics_screen is not None:
+            self._lyrics_screen.set_video_status(text)
 
     def _on_local_video_prepared(self, result) -> None:
         source, prepared, error = result
-        if error or not prepared:
-            reason = (error or "неизвестная ошибка")[:120]
-            self.lbl_status.setText(f"Видео недоступно: {reason}")
+        if source != self.__dict__.get("_local_prepare_path", source):
+            return  # устаревшая подготовка: пользователь уже открыл другое видео
+        self._local_prepare_path = ""
+        same_file = bool(
+            prepared
+            and os.path.normcase(os.path.abspath(str(prepared)))
+            == os.path.normcase(os.path.abspath(str(source)))
+        )
+        if error or not prepared or same_file:
+            # исходник уже пробовали во встроенном Qt и он не открылся,
+            # а подготовка не дала нового файла — честный откат на звук
+            if error and error != "отменено":
+                log_video(f"local prepare failed: {str(error)[:160]}")
+            self._local_recovery_path = ""
             self._video_active = False
             if self._lyrics_screen is not None:
                 self._lyrics_screen.stop_video()
+            self._on_video_failed()
             return
         if self._lyrics_screen is not None:
             self._video_active = True
             self._lyrics_screen.play_video(prepared)
-        self.lbl_status.setText("Видео H.264/AAC")
+        self.lbl_status.setText("Видео (подготовлено)")
 
     def _request_video(self) -> None:
         if not self.current_song:
@@ -20295,6 +20674,21 @@ class MusicWidget(QMainWindow):
             break
 
     def _on_video_failed(self) -> None:
+        # локальное видео без mpv: встроенный Qt не открыл исходник —
+        # пробуем быстрый ремукс/подготовку, а не сразу откат на звук
+        recovery = self.__dict__.get("_local_recovery_path", "")
+        if (
+            recovery
+            and not self.__dict__.get("_local_recovery_tried", False)
+            and self.current_song is not None
+            and self.current_song.source == "local"
+            and self.current_song.source_url == recovery
+        ):
+            self._local_recovery_tried = True
+            self._video_active = False
+            log_video(f"local video: direct Qt failed, preparing: {recovery}")
+            self._start_local_video_prepare(recovery)
+            return
         if self._try_iptv_mirror():
             return
         # провал воспроизведения после смены качества: один откат на
@@ -22180,6 +22574,7 @@ def main() -> None:
     sweep_orphan_mpv()
     _clean_old_temp_dirs()
     prune_video_cache(_video_cache_dir())
+    cleanup_broken_playables(_video_cache_dir())
     prune_audio_cache(_audio_cache_dir())
 
     server = QLocalServer()
