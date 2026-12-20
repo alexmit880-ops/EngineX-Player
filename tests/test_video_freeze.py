@@ -4,6 +4,8 @@
 cache-end застывает, paused-for-cache=False — сторожок по time-pos молчит.
 """
 
+import time
+
 import main
 
 
@@ -59,6 +61,32 @@ def test_engine_poll_requests_cache_state_and_parses():
     assert engine.video_cache_end() == 10.83
     engine._handle({"request_id": 22, "data": {"ts-per-stream": [{"cache-end": 12.0}]}})
     assert engine.video_cache_end() == 12.0
+    engine._handle({"request_id": 22, "data": None})
+    assert engine.video_cache_end() is None
+
+
+def test_freeze_watch_resets_when_cache_unavailable():
+    scr = main.LyricsScreen.__new__(main.LyricsScreen)
+    scr._stream_live = False
+    scr._video_active = True
+    scr._buffering = False
+
+    class Mpv:
+        paused = False
+
+        def video_cache_end(self):
+            return None
+
+        def position_ms(self):
+            return 50000
+
+    scr._mpv = Mpv()
+    scr._video_cache_seen = 10.0
+    scr._video_cache_seen_at = time.monotonic() - 100
+    assert scr._video_is_frozen() is False
+    assert (
+        scr._video_cache_seen is None
+    )  # старый watch сброшен, ложного срабатывания нет
 
 
 def test_engine_on_connected_requests_warn_logs():

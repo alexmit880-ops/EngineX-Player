@@ -2811,61 +2811,79 @@ def _ffmpeg_tools_dir() -> Path:
     return base / "ffmpeg"
 
 
-def ensure_ffmpeg() -> Optional[str]:
-    """Находит ffmpeg; если его нет — скачивает и проверяет SHA256."""
-    existing = _find_ffmpeg()
-    if existing:
-        return existing
-    folder = _ffmpeg_tools_dir()
-    exe_name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
-    probe_name = "ffprobe.exe" if sys.platform == "win32" else "ffprobe"
-    exe = folder / exe_name
-    probe = folder / probe_name
-    if exe.exists() and probe.exists():
-        return str(folder)
-    try:
-        import hashlib
-        import zipfile
+_FFMPEG_ENSURE_LOCK = threading.Lock()
 
-        folder.mkdir(parents=True, exist_ok=True)
-        expected = (
-            http_session()
-            .get(_FFMPEG_SHA_URL, timeout=(10, 30))
-            .text.strip()
-            .split()[0]
-            .lower()
-        )
-        part = folder.parent / "ffmpeg.zip.part"
-        digest = hashlib.sha256()
-        with http_session().get(
-            _FFMPEG_ZIP_URL, stream=True, timeout=(10, 60)
-        ) as response:
-            response.raise_for_status()
-            with open(part, "wb") as handle:
-                for chunk in response.iter_content(1024 * 1024):
-                    if chunk:
-                        handle.write(chunk)
-                        digest.update(chunk)
-        if digest.hexdigest().lower() != expected:
+
+def ensure_ffmpeg() -> Optional[str]:
+    """Находит ffmpeg и ffprobe; если нет — скачивает и проверяет SHA256.
+
+    Скачивание сериализовано (один поток), временные файлы уникальны и
+    подменяются атомарно: параллельные вызовы не портят ffmpeg.exe.
+    """
+    existing = _find_ffmpeg()
+    if existing and _ffprobe_bin():
+        return existing
+    with _FFMPEG_ENSURE_LOCK:
+        existing = _find_ffmpeg()
+        if existing and _ffprobe_bin():
+            return existing
+        folder = _ffmpeg_tools_dir()
+        exe_name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
+        probe_name = "ffprobe.exe" if sys.platform == "win32" else "ffprobe"
+        exe = folder / exe_name
+        probe = folder / probe_name
+        if exe.exists() and probe.exists():
+            return str(folder)
+        part = None
+        try:
+            import zipfile
+
+            folder.mkdir(parents=True, exist_ok=True)
+            expected = (
+                http_session()
+                .get(_FFMPEG_SHA_URL, timeout=(10, 30))
+                .text.strip()
+                .split()[0]
+                .lower()
+            )
+            part = (
+                folder.parent / f"ffmpeg.{os.getpid()}.{threading.get_ident()}.zip.part"
+            )
+            digest = hashlib.sha256()
+            with http_session().get(
+                _FFMPEG_ZIP_URL, stream=True, timeout=(10, 60)
+            ) as response:
+                response.raise_for_status()
+                with open(part, "wb") as handle:
+                    for chunk in response.iter_content(1024 * 1024):
+                        if chunk:
+                            handle.write(chunk)
+                            digest.update(chunk)
+            if digest.hexdigest().lower() != expected:
+                part.unlink(missing_ok=True)
+                log_video("ffmpeg auto-download: SHA256 не совпал")
+                return None
+            wanted = {exe_name, probe_name, "ffmpeg", "ffprobe"}
+            with zipfile.ZipFile(part) as archive:
+                for member in archive.namelist():
+                    name = Path(member).name
+                    if name not in wanted:
+                        continue
+                    tmp = folder / (f"{name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                    with archive.open(member) as src, open(tmp, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    if sys.platform != "win32":
+                        os.chmod(tmp, 0o755)
+                    os.replace(tmp, folder / name)
             part.unlink(missing_ok=True)
-            log_video("ffmpeg auto-download: SHA256 не совпал")
+            log_video(f"ffmpeg auto-download ok: {folder}")
+            return str(folder) if exe.exists() and probe.exists() else None
+        except Exception as exc:
+            log_video(f"ffmpeg auto-download failed: {exc}")
+            if part is not None:
+                with contextlib.suppress(OSError):
+                    part.unlink(missing_ok=True)
             return None
-        wanted = {exe_name, probe_name, "ffmpeg", "ffprobe"}
-        with zipfile.ZipFile(part) as archive:
-            for member in archive.namelist():
-                name = Path(member).name
-                if name not in wanted:
-                    continue
-                with archive.open(member) as src, open(folder / name, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
-                if sys.platform != "win32":
-                    os.chmod(folder / name, 0o755)
-        part.unlink(missing_ok=True)
-        log_video(f"ffmpeg auto-download ok: {folder}")
-        return str(folder) if exe.exists() else None
-    except Exception as exc:
-        log_video(f"ffmpeg auto-download failed: {exc}")
-        return None
 
 
 def _find_mpv() -> Optional[str]:
@@ -6539,17 +6557,7 @@ def has_video_stream(path: str) -> bool:
 
 
 def _find_ffprobe() -> Optional[str]:
-    exe = shutil.which("ffprobe")
-    if exe:
-        return exe
-    folder = _find_ffmpeg()
-    if folder:
-        candidate = Path(folder) / (
-            "ffprobe.exe" if sys.platform == "win32" else "ffprobe"
-        )
-        if candidate.exists():
-            return str(candidate)
-    return None
+    return _ffprobe_bin()
 
 
 def probe_media_codecs(path: str) -> tuple[Optional[str], Optional[str]]:
@@ -6812,8 +6820,19 @@ def _run_transcode_process(
 
 
 _PLAYABLE_GUARD = threading.Lock()
-_PLAYABLE_INFLIGHT: dict[str, threading.Event] = {}
+_PLAYABLE_INFLIGHT: dict[str, "_PlayableJob"] = {}
 _PLAYABLE_ENCODE_SEM = threading.Semaphore(1)
+
+
+class _PlayableJob:
+    """Одна задача подготовки файла: все ожидающие получают её результат."""
+
+    __slots__ = ("event", "outcome", "result")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.outcome = ""  # done | failed | cancelled
+        self.result: Optional[str] = None
 
 
 def ensure_playable_video(
@@ -6827,8 +6846,10 @@ def ensure_playable_video(
 
     Пишет во временный .part.mp4, проверяет код возврата ffmpeg и результат
     через ffprobe, затем атомарно переименовывает в кэш (путь+размер+mtime
-    исходника). Повторные вызовы для того же файла ждут уже идущую задачу
-    (single-flight); полное перекодирование выполняется не больше одного разом.
+    исходника). Повторные вызовы для того же файла ждут уже идущую задачу и
+    получают её результат (ошибка не повторяется каждым ожидающим); проверка
+    и удаление общего target делает только владелец задачи. Полное
+    перекодирование выполняется не больше одного раза одновременно.
     """
     if path.endswith(".playable.mp4"):
         if _is_valid_video_file(path):
@@ -6863,31 +6884,41 @@ def ensure_playable_video(
     while True:
         if cancel_event is not None and cancel_event.is_set():
             return path
-        if target.exists():
-            if _is_valid_video_file(target):
-                return str(target)
-            log_video(f"stale prepared video removed: {target.name}")
-            with contextlib.suppress(OSError):
-                target.unlink(missing_ok=True)
         with _PLAYABLE_GUARD:
             existing = _PLAYABLE_INFLIGHT.get(key)
             if existing is None:
-                waiter = threading.Event()
-                _PLAYABLE_INFLIGHT[key] = waiter
-                is_owner = True
+                job = _PlayableJob()
+                _PLAYABLE_INFLIGHT[key] = job
                 break
-        is_owner = False
-        if existing.wait(timeout=0.5):
-            continue  # владелец закончил: перепроверим готовый файл
+        if existing.event.wait(timeout=0.5):
+            if (
+                existing.outcome == "done"
+                and existing.result
+                and Path(existing.result).exists()
+            ):
+                return existing.result
+            if existing.outcome == "failed":
+                return existing.result or path
+            # владелец отменил подготовку — попробуем взять задачу на себя
+            continue
         if cancel_event is not None and cancel_event.is_set():
             return path
 
-    if not is_owner:  # pragma: no cover - цикл выходит только у владельца
-        return path
-
+    job.outcome = "cancelled"
+    job.result = path
     try:
         if cancel_event is not None and cancel_event.is_set():
             return path
+        # target проверяем и удаляем только под ключом inflight: никто другой
+        # из ожидающих его не трогает и не получит PermissionError на Windows
+        if target.exists():
+            if _is_valid_video_file(target):
+                job.outcome = "done"
+                job.result = str(target)
+                return job.result
+            log_video(f"stale prepared video removed: {target.name}")
+            with contextlib.suppress(OSError):
+                target.unlink(missing_ok=True)
         with contextlib.suppress(OSError):
             part.unlink(missing_ok=True)
         args = video_transcode_args(video_codec, audio_codec, path, str(part))
@@ -6905,27 +6936,32 @@ def ensure_playable_video(
         if not ok:
             if error != "cancelled":
                 log_video(f"prepare video failed: {error}")
+                job.outcome = "failed"
             with contextlib.suppress(OSError):
                 part.unlink(missing_ok=True)
             return path
         if not _is_valid_video_file(part):
             log_video("prepare video failed: результат не прошёл проверку ffprobe")
+            job.outcome = "failed"
             with contextlib.suppress(OSError):
                 part.unlink(missing_ok=True)
             return path
         os.replace(part, target)
         log_video(f"video prepared: {target.name}")
-        return str(target)
+        job.outcome = "done"
+        job.result = str(target)
+        return job.result
     except Exception as exc:
         log_video(f"prepare video error: {exc}")
+        job.outcome = "failed"
         with contextlib.suppress(OSError):
             part.unlink(missing_ok=True)
         return path
     finally:
         with _PLAYABLE_GUARD:
-            if _PLAYABLE_INFLIGHT.get(key) is waiter:
+            if _PLAYABLE_INFLIGHT.get(key) is job:
                 _PLAYABLE_INFLIGHT.pop(key, None)
-        waiter.set()
+        job.event.set()
 
 
 def _find_video_file(out_dir_p: Path, name: str) -> Optional[Path]:
@@ -7006,15 +7042,17 @@ def _auto_video_height(video_id: str) -> int:
 
 
 def _ffprobe_bin() -> Optional[str]:
-    """Путь к ffprobe (системный или рядом с ffmpeg)."""
+    """Путь к ffprobe: системный, рядом с ffmpeg или в папке tools."""
     found = shutil.which("ffprobe")
     if found:
         return found
+    probe_name = "ffprobe.exe" if sys.platform == "win32" else "ffprobe"
+    candidates: list[Path] = []
     folder = _find_ffmpeg()
     if folder:
-        candidate = Path(folder) / (
-            "ffprobe.exe" if sys.platform == "win32" else "ffprobe"
-        )
+        candidates.append(Path(folder) / probe_name)
+    candidates.append(_ffmpeg_tools_dir() / probe_name)
+    for candidate in candidates:
         if candidate.exists():
             return str(candidate)
     return None
@@ -9083,7 +9121,13 @@ class VideoPrepareWorker(QThread):
 
     def run(self) -> None:
         try:
+            if self._cancel.is_set():
+                self.finished.emit((self.path, None, "отменено"))
+                return
             folder = ensure_ffmpeg()
+            if self._cancel.is_set():
+                self.finished.emit((self.path, None, "отменено"))
+                return
             if not folder:
                 self.finished.emit((self.path, None, "ffmpeg не найден"))
                 return
@@ -12135,8 +12179,12 @@ class MpvEngine(QObject):
                 # пауза могла быть переключена из меню mpv (не нашими кнопками)
                 if not getattr(self, "_await_audio_start", False):
                     self.playing_changed.emit(not paused_now)
-        elif request == 22 and isinstance(payload.get("data"), dict):
-            self._video_cache_end = parse_video_cache_end(payload["data"])
+        elif request == 22:
+            # mpv может вернуть ошибку/None на время seek — не держим старое значение
+            state = payload.get("data")
+            self._video_cache_end = (
+                parse_video_cache_end(state) if isinstance(state, dict) else None
+            )
         elif request == 4:
             log_video(f"mpv vo-configured={payload.get('data')}")
         elif request == 5:
@@ -13752,12 +13800,16 @@ class LyricsScreen(QWidget):
             return False
         getter = getattr(self._mpv, "video_cache_end", None)
         if getter is None:
+            self._reset_video_cache_watch()
             return False
         try:
             cache_end = getter()
         except Exception:
+            self._reset_video_cache_watch()
             return False
         if cache_end is None:
+            # кэш временно недоступен (seek/переинициализация): не копим age
+            self._reset_video_cache_watch()
             return False
         now = time.monotonic()
         seen = getattr(self, "_video_cache_seen", None)
@@ -13826,6 +13878,7 @@ class LyricsScreen(QWidget):
 
     def _seek_video(self, value: int) -> None:
         if self._engine == "mpv" and self._mpv is not None:
+            self._reset_video_cache_watch()  # seek сбрасывает кэш: не ложное зависание
             self._mpv.seek(value / 1000.0)
             return
         if self._player is not None:
@@ -13844,6 +13897,7 @@ class LyricsScreen(QWidget):
 
     def _seek_by(self, delta_ms: int) -> None:
         if self._engine == "mpv" and self._mpv is not None:
+            self._reset_video_cache_watch()
             self._mpv.seek_relative(delta_ms / 1000.0)
             return
         if self._player is None:
@@ -13855,6 +13909,7 @@ class LyricsScreen(QWidget):
 
     def _stop_video_playback(self) -> None:
         if self._engine == "mpv" and self._mpv is not None:
+            self._reset_video_cache_watch()
             self._mpv.pause()
             self._mpv.seek(0)
             self._set_vplay_icon(False)
@@ -16371,7 +16426,9 @@ class MusicWidget(QMainWindow):
         self._lyrics_screen.video_failed.connect(self._on_video_failed)
         self._lyrics_screen.similar_chosen.connect(self._play_song)
         self._lyrics_screen.video_stopped.connect(self._on_video_stopped)
-        self._lyrics_screen.local_video_requested.connect(self._prepare_local_video)
+        self._lyrics_screen.local_video_requested.connect(
+            self._open_local_video_from_screen
+        )
         self._lyrics_screen.comments_requested.connect(self._on_comments_requested)
         self._lyrics_screen.stream_retry.connect(self._on_video_stream_retry)
         self._lyrics_screen.quality_changed.connect(self._on_quality_changed)
@@ -18789,6 +18846,8 @@ class MusicWidget(QMainWindow):
             self._open_audiobook(song)
             return
         log_video(f"play_song id={song.video_id} title={song.title}")
+        # смена трека отменяет фоновую подготовку прежнего локального видео
+        self._cancel_local_prepare()
         # ручной запуск: даём загрузке и потоку ещё один шанс
         self._dl_retry_tried.discard(song.video_id)
         self._direct_fallback_tried.discard(song.video_id)
@@ -18876,9 +18935,13 @@ class MusicWidget(QMainWindow):
             self._open_lyrics_screen()
         self._current_file = None
         self._current_video_file = None
-        if self._video_active and self._lyrics_screen is not None:
+        screen_loading = bool(
+            self._lyrics_screen is not None
+            and self._lyrics_screen.__dict__.get("_video_loading", False)
+        )
+        if (self._video_active or screen_loading) and self._lyrics_screen is not None:
             self._lyrics_screen.stop_video()
-            self._video_active = False
+        self._video_active = False
         self._remember_played(song)
         self.lbl_now_title.setStyleSheet("color:#fff; font-weight:700; font-size:14px;")
         self.lbl_now_title.setText(song.title)
@@ -20510,6 +20573,19 @@ class MusicWidget(QMainWindow):
         self._local_dub_badges = dict(badges or {})
         self._render_local_video_list()
 
+    def _open_local_video_from_screen(self, path: str) -> None:
+        """Локальный файл из меню экрана текста/видео: одиночная очередь.
+
+        Важно создавать Song и очередь как в _play_local_video_at: иначе
+        recovery-подготовка при отказе Qt не найдёт текущий локальный трек.
+        """
+        if not path or not Path(path).is_file():
+            return
+        self._showing_local_videos = False
+        self._local_video_queue = [path]
+        self._local_video_index = 0
+        self._play_local_video_at(0)
+
     def _open_local_video_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self,
@@ -20613,27 +20689,40 @@ class MusicWidget(QMainWindow):
             return  # уже играет другой файл
         self._lyrics_screen.apply_autocrop(crop)
 
+    def _cancel_local_prepare(self, *, keep_recovery: bool = False) -> None:
+        """Отменяет фоновую подготовку локального видео и инвалидирует её результат."""
+        old = self.__dict__.get("_local_video_worker")
+        if old is not None and old.isRunning():
+            with contextlib.suppress(Exception):
+                old.cancel()
+        self._local_prepare_path = ""
+        self._local_prepare_gen = self.__dict__.get("_local_prepare_gen", 0) + 1
+        if not keep_recovery:
+            self._local_recovery_path = ""
+            self._local_recovery_tried = False
+
+    def _local_prepare_still_valid(self, source: str) -> bool:
+        """Подготовка ещё актуальна: текущий трек — именно этот локальный файл.
+
+        При отключении видео _disable_video вызывает _cancel_local_prepare
+        (поколение и путь сбрасываются), поэтому отдельная проверка флага
+        не нужна и не мешает открыть локальное видео при выключенном YouTube-видео.
+        """
+        song = self.__dict__.get("current_song")
+        return bool(
+            song is not None
+            and song.source == "local"
+            and song.video_id == f"localvideo:{source}"
+        )
+
     def _prepare_local_video(self, path: str) -> None:
         """Открывает локальный файл: mpv -> встроенный Qt на исходнике -> подготовка.
 
         Встроенный QMediaPlayer (FFmpeg-бэкенд) читает MKV/AC3/EAC3/HEVC
         напрямую, поэтому без mpv исходник сначала пробуем как есть; ремукс
-        или перекодирование включаются только если Qt не смог открыть файл.
+        или перекодирование включаются только если ни mpv, ни Qt не открыли файл.
         """
-        old = self.__dict__.get("_local_video_worker")
-        if old is not None and old.isRunning():
-            old.cancel()  # переключились на другое видео — старая подготовка не нужна
-        self._local_prepare_path = ""
-        self._local_prepare_gen = self.__dict__.get("_local_prepare_gen", 0) + 1
-        self._local_recovery_path = ""
-        self._local_recovery_tried = False
-        if _find_mpv():
-            # mpv сам декодирует HEVC/VP9/AV1/DTS/AC-3 и т.п. - без перекодирования
-            self.lbl_status.setText("")
-            self._video_active = True
-            if self._lyrics_screen is not None:
-                self._lyrics_screen.play_video(path)
-            return
+        self._cancel_local_prepare()
         self._local_recovery_path = path
         self.lbl_status.setText("")
         self._video_active = True
@@ -20642,12 +20731,9 @@ class MusicWidget(QMainWindow):
 
     def _start_local_video_prepare(self, path: str) -> None:
         """Фоновая подготовка локального видео (ремукс/перекодирование)."""
-        old = self.__dict__.get("_local_video_worker")
-        if old is not None and old.isRunning():
-            old.cancel()  # одно кодирование на файл и никаких лишних процессов
+        self._cancel_local_prepare(keep_recovery=True)
         self._local_prepare_path = path
-        self._local_prepare_gen = self.__dict__.get("_local_prepare_gen", 0) + 1
-        gen = self._local_prepare_gen
+        gen = self.__dict__.get("_local_prepare_gen", 0)
         self.lbl_status.setText("Подготавливаю видео (быстрый ремукс)…")
         if self._lyrics_screen is not None:
             self._lyrics_screen.begin_video_load()
@@ -20667,7 +20753,8 @@ class MusicWidget(QMainWindow):
     def _on_local_prepare_progress(self, text: str, gen=None) -> None:
         if gen is not None and gen != self.__dict__.get("_local_prepare_gen"):
             return
-        if not self.__dict__.get("_local_prepare_path", ""):
+        path = self.__dict__.get("_local_prepare_path", "")
+        if not path or not self._local_prepare_still_valid(path):
             return
         self.lbl_status.setText(text)
         if self._lyrics_screen is not None:
@@ -20679,6 +20766,8 @@ class MusicWidget(QMainWindow):
         source, prepared, error = result
         if source != self.__dict__.get("_local_prepare_path", source):
             return  # устаревшая подготовка: пользователь уже открыл другое видео
+        if not self._local_prepare_still_valid(source):
+            return  # пользователь уже переключил трек или выключил видео
         self._local_prepare_path = ""
         same_file = bool(
             prepared
@@ -20717,6 +20806,7 @@ class MusicWidget(QMainWindow):
 
     def _disable_video(self) -> None:
         log_video_stack("disable_video")
+        self._cancel_local_prepare()
         self._video_enabled = False
         self.settings.setValue("video_enabled", "false")
         self._video_active = False
@@ -20808,6 +20898,9 @@ class MusicWidget(QMainWindow):
     def _on_video_stopped(self) -> None:
         """Видео выгружено: сбрасываем устаревший флаг «видео активно»."""
         self._video_active = False
+        # отменяем подготовку; recovery оставляем, т.к. stop_video приходит
+        # и перед сигналом video_failed (там подготовка ещё может стартовать)
+        self._cancel_local_prepare(keep_recovery=True)
 
     def _on_video_finished(self) -> None:
         if self._try_iptv_mirror():
