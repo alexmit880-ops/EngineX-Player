@@ -16076,6 +16076,7 @@ class MusicWidget(QMainWindow):
             ("Любимые", "heart_filled", "#ff2d55", "liked"),
             ("Аудиокниги", "book", "#f59e0b", "books"),
             ("Подписки", "bell", "#a78bfa", "subs"),
+            ("Загруженные", "download", "#38bdf8", "downloaded"),
             ("История", "clock", "#22d3ee", "history"),
             ("Replay", "repeat", "#7cfc5a", "replay"),
             ("Волна Rutube", "play", "#f97316", "rutube_wave"),
@@ -17368,6 +17369,7 @@ class MusicWidget(QMainWindow):
             "replay": "Replay Mix",
             "wave": "Волна",
             "subs": "Подписки",
+            "downloaded": "Загруженные",
         }
         if category == "liked":
             songs = list(self._liked_songs)
@@ -17379,6 +17381,8 @@ class MusicWidget(QMainWindow):
             songs = list(self._radio_queue)
         elif category == "subs":
             songs = self._subs_cached_songs()
+        elif category == "downloaded":
+            songs = downloaded_songs(events_db=self._events.path)
         else:
             songs = self._build_replay_mix()
         title = titles.get(category, "Библиотека")
@@ -17390,6 +17394,7 @@ class MusicWidget(QMainWindow):
             "rutube_wave": len(self._radio_queue),
             "subs": len(self._author_subscriptions()),
             "books": 0,
+            "downloaded": len(downloaded_songs(events_db=self._events.path)),
         }
         labels = {
             "liked": "Любимые",
@@ -17398,6 +17403,7 @@ class MusicWidget(QMainWindow):
             "rutube_wave": "Волна Rutube",
             "subs": "Подписки",
             "books": "Аудиокниги",
+            "downloaded": "Загруженные",
         }
         for cat, button in getattr(self, "_library_tiles", {}).items():
             number = counts.get(cat, 0)
@@ -21768,6 +21774,71 @@ def _app_data_dir() -> Path:
     )
     folder.mkdir(parents=True, exist_ok=True)
     return folder
+
+
+_DOWNLOAD_EXTS = {".mp3", ".webm", ".m4a", ".opus", ".ogg", ".flac", ".wav"}
+
+
+def downloaded_songs(cache_dir=None, events_db=None) -> list[Song]:
+    """Загруженные треки из постоянного аудио-кэша: имя файла = safe_name(video_id),
+    метаданные — последние события журнала по track_id. Новые загрузки сверху."""
+    folder = Path(cache_dir) if cache_dir else _audio_cache_dir()
+    meta: dict[str, dict] = {}
+    db_path = Path(events_db) if events_db else _app_data_dir() / "events.db"
+    if db_path.exists():
+        try:
+            import sqlite3
+
+            conn = sqlite3.connect(str(db_path))
+            try:
+                rows = conn.execute(
+                    "SELECT track_id, source, title, artist, duration_ms "
+                    "FROM events ORDER BY id"
+                ).fetchall()
+            finally:
+                conn.close()
+            for track_id, source, title, artist, duration_ms in rows:
+                meta[str(track_id)] = {
+                    "source": str(source or ""),
+                    "title": str(title or ""),
+                    "artist": str(artist or ""),
+                    "duration_ms": int(duration_ms or 0),
+                }
+            # в журнале ключи вида «источник:id» — добавим поиск по голому id
+            for key, value in list(meta.items()):
+                bare = key.split(":", 1)[-1]
+                if bare not in meta:
+                    meta[bare] = value
+        except Exception:
+            meta = {}
+    by_stem: dict[str, Path] = {}
+    try:
+        files = [
+            f
+            for f in folder.glob("*")
+            if f.is_file() and f.suffix.lower() in _DOWNLOAD_EXTS
+        ]
+    except OSError:
+        return []
+    for f in files:
+        prev = by_stem.get(f.stem)
+        if prev is None or f.stat().st_mtime > prev.stat().st_mtime:
+            by_stem[f.stem] = f
+    songs = []
+    for stem, path in by_stem.items():
+        m = meta.get(stem, {})
+        songs.append(
+            Song(
+                video_id=stem,
+                title=m.get("title") or stem,
+                artists=m.get("artist") or "",
+                duration=format_ms(m["duration_ms"]) if m.get("duration_ms") else "",
+                source="url",
+                source_url=str(path),
+            )
+        )
+    songs.sort(key=lambda s: by_stem[s.video_id].stat().st_mtime, reverse=True)
+    return songs
 
 
 def _audio_cache_dir() -> Path:
