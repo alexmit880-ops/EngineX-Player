@@ -151,13 +151,16 @@ if ($existing) {
     throw "Another EngineX Player instance is running (pids: $($existing.ProcessId -join ', ')). Close it before smoke (single-instance mutex blocks the second copy)."
 }
 Start-Process $exePath | Out-Null
-Start-Sleep -Seconds 12
-$wins = Get-CimInstance Win32_Process -Filter "Name='EngineX Player.exe'" |
-    Where-Object ExecutablePath -EQ $exePath
 $ok = $false
-foreach ($w in $wins) {
-    $g = Get-Process -Id $w.ProcessId -ErrorAction SilentlyContinue
-    if ($g -and $g.MainWindowTitle -eq "EngineX Player" -and $g.Responding) { $ok = $true }
+$wins = @()
+for ($waited = 0; $waited -lt 30 -and -not $ok; $waited += 3) {
+    Start-Sleep -Seconds 3
+    $wins = Get-CimInstance Win32_Process -Filter "Name='EngineX Player.exe'" |
+        Where-Object ExecutablePath -EQ $exePath
+    foreach ($w in $wins) {
+        $g = Get-Process -Id $w.ProcessId -ErrorAction SilentlyContinue
+        if ($g -and $g.MainWindowTitle -eq "EngineX Player" -and $g.Responding) { $ok = $true }
+    }
 }
 $wins | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 if (-not $ok) { throw "Smoke failed: app window did not come up healthy" }
