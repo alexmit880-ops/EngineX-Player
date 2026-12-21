@@ -309,6 +309,56 @@ class FakeWindow:
     _start_local_video_prepare = main.MusicWidget._start_local_video_prepare
     _on_local_video_prepared = main.MusicWidget._on_local_video_prepared
     _on_video_failed = main.MusicWidget._on_video_failed
+    open_external_file = main.MusicWidget.open_external_file
+
+
+def test_external_file_kind_and_argv(tmp_path):
+    video = tmp_path / "movie.mkv"
+    video.write_bytes(b"x")
+    audio = tmp_path / "song.flac"
+    audio.write_bytes(b"x")
+    other = tmp_path / "notes.txt"
+    other.write_bytes(b"x")
+    assert main.external_file_kind(str(video)) == "video"
+    assert main.external_file_kind(str(audio)) == "audio"
+    assert main.external_file_kind(str(other)) == ""
+    assert main.external_file_kind(str(tmp_path / "gone.mp4")) == ""
+    assert main.first_external_file(["app"]) == ""
+    assert main.first_external_file(["app", "--flag", str(audio)]) == str(audio)
+    assert main.first_external_file(["app", str(video), str(audio)]) == str(video)
+
+
+def test_open_external_file_routes_video_and_audio(tmp_path):
+    w = FakeWindow()
+    w.lbl_status = FakeLabel()
+    opened_video = []
+    played = []
+    w._open_local_video_path = opened_video.append
+    w._play_song = lambda song, _push_back=True, _from_radio=False: played.append(song)
+    video = tmp_path / "movie.mp4"
+    video.write_bytes(b"x")
+    audio = tmp_path / "song.mp3"
+    audio.write_bytes(b"x")
+
+    w.open_external_file(str(video))
+    assert opened_video == [str(video)]
+
+    w.open_external_file(str(audio))
+    assert len(played) == 1
+    song = played[0]
+    assert song.source == "local"
+    assert song.source_url == str(audio)
+    assert song.video_id.startswith("local:")
+    assert w._local_queue == [song]
+
+
+def test_open_external_file_unsupported_shows_status(tmp_path):
+    w = FakeWindow()
+    w.lbl_status = FakeLabel()
+    other = tmp_path / "notes.txt"
+    other.write_bytes(b"x")
+    w.open_external_file(str(other))
+    assert "Неподдерживаемый файл" in w.lbl_status.text
 
 
 def _local_window(tmp_path):

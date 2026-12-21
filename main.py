@@ -20880,12 +20880,37 @@ class MusicWidget(QMainWindow):
             self,
             "Открыть видео",
             "",
-            "Видео (*.mp4 *.mkv *.webm *.mov *.avi)",
+            "Видео (*.mp4 *.mkv *.webm *.mov *.avi *.ts *.m2ts *.flv *.wmv *.mpg *.mpeg *.m4v)",
         )
-        if not path:
-            return
+        if path:
+            self._open_local_video_path(path)
+
+    def open_external_file(self, path: str) -> None:
+        """Открывает файл из аргументов запуска (двойной клик в Проводнике)."""
+        kind = external_file_kind(path)
+        if kind == "video":
+            self._open_local_video_path(str(path))
+        elif kind == "audio":
+            candidate = Path(str(path))
+            song = Song(
+                video_id=f"local:{candidate}",
+                title=candidate.stem,
+                artists=candidate.parent.name or "Локально",
+                source="local",
+                source_url=str(candidate),
+            )
+            self._local_queue = [song]
+            self._local_index = 0
+            self._play_song(song, _push_back=False)
+        else:
+            with contextlib.suppress(Exception):
+                self.lbl_status.setText(
+                    f"Неподдерживаемый файл: {Path(str(path)).name}"
+                )
+
+    def _open_local_video_path(self, path: str) -> None:
         folder = Path(path).parent
-        exts = (".mp4", ".mkv", ".webm", ".mov", ".avi")
+        exts = VIDEO_FILE_EXTS
         wanted = os.path.normcase(os.path.abspath(path))
         queue: list[str] = []
         seen: set[str] = set()
@@ -22853,13 +22878,79 @@ def _acquire_single_instance() -> bool:
     return True
 
 
-def _notify_existing_instance(timeout_ms: int = 500) -> bool:
-    """Сообщает уже запущенной копии «покажи окно». True, если она ответила."""
+VIDEO_FILE_EXTS = (
+    ".mp4",
+    ".mkv",
+    ".webm",
+    ".mov",
+    ".avi",
+    ".ts",
+    ".m2ts",
+    ".flv",
+    ".wmv",
+    ".mpg",
+    ".mpeg",
+    ".m4v",
+    ".3gp",
+    ".ogv",
+    ".vob",
+    ".rmvb",
+    ".asf",
+    ".f4v",
+)
+AUDIO_FILE_EXTS = (
+    ".mp3",
+    ".flac",
+    ".ogg",
+    ".opus",
+    ".m4a",
+    ".aac",
+    ".wav",
+    ".wma",
+    ".aif",
+    ".aiff",
+)
+
+
+def external_file_kind(path) -> str:
+    """Тип файла, переданного в аргументах запуска: video | audio | ''."""
+    if not path:
+        return ""
+    try:
+        candidate = Path(str(path))
+        if not candidate.is_file():
+            return ""
+    except OSError:
+        return ""
+    ext = candidate.suffix.lower()
+    if ext in VIDEO_FILE_EXTS:
+        return "video"
+    if ext in AUDIO_FILE_EXTS:
+        return "audio"
+    return ""
+
+
+def first_external_file(argv) -> str:
+    """Первый существующий медиафайл в аргументах (открытие из Проводника)."""
+    for arg in list(argv or [])[1:]:
+        if arg and not str(arg).startswith("-") and external_file_kind(arg):
+            return str(arg)
+    return ""
+
+
+def _notify_existing_instance(timeout_ms: int = 500, path: str = "") -> bool:
+    """Сообщает запущенной копии «покажи окно» и, если задан, путь к файлу."""
     socket = QLocalSocket()
     socket.connectToServer(SINGLE_INSTANCE_KEY)
     if not socket.waitForConnected(timeout_ms):
         return False
-    socket.write(b"show")
+    if path:
+        payload = json.dumps(
+            {"action": "open", "path": str(path)}, ensure_ascii=False
+        ).encode("utf-8")
+    else:
+        payload = b"show"
+    socket.write(payload)
     socket.waitForBytesWritten(timeout_ms)
     socket.disconnectFromServer()
     return True
@@ -23071,9 +23162,12 @@ def main() -> None:
     font = QFont("Segoe UI", 10)
     app.setFont(font)
 
-    # единственный экземпляр: вторая копия показывает уже открытое окно
+    # единственный экземпляр: вторая копия показывает окно и открывает файл
     if not _acquire_single_instance():
-        if not (_notify_existing_instance() or _focus_existing_window()):
+        if not (
+            _notify_existing_instance(path=first_external_file(sys.argv))
+            or _focus_existing_window()
+        ):
             pass  # всё равно выходим: две копии не нужны
         return
 
@@ -23092,16 +23186,40 @@ def main() -> None:
     w = MusicWidget()
     w.show()
 
+    def _handle_instance_message(data: bytes) -> None:
+        text = data.decode("utf-8", "replace").strip()
+        if not text or text == "show":
+            return
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            return
+        if isinstance(payload, dict) and payload.get("action") == "open":
+            path = str(payload.get("path") or "")
+            if path:
+                w.open_external_file(path)
+
     def _on_new_connection() -> None:
         conn = server.nextPendingConnection()
-        if conn is not None:
-            conn.disconnected.connect(conn.deleteLater)
+        if conn is None:
+            return
         w.show_and_raise()
+
+        def _done(_conn=conn) -> None:
+            data = bytes(_conn.readAll())
+            _conn.deleteLater()
+            _handle_instance_message(data)
+
+        conn.disconnected.connect(_done)
 
     server.newConnection.connect(_on_new_connection)
 
     # поднимаем окно и ставим в видимую область экрана
     QTimer.singleShot(0, w.show_and_raise)
+    # файл из аргументов (двойной клик в Проводнике при запуске по умолчанию)
+    _arg_file = first_external_file(sys.argv)
+    if _arg_file:
+        QTimer.singleShot(0, lambda p=_arg_file: w.open_external_file(p))
     sys.exit(app.exec())
 
 

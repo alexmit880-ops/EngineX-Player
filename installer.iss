@@ -1,6 +1,6 @@
 ; Установщик EngineX Player (Inno Setup 6)
 #define AppName "EngineX Player"
-#define AppVersion "1.2.55"
+#define AppVersion "1.2.56"
 #define AppExe "EngineX Player.exe"
 
 [Setup]
@@ -37,3 +37,32 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopico
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Запустить {#AppName}"; Flags: nowait postinstall skipifsilent
+
+[Registry]
+; Проводник: «Открыть с помощью» и выбор по умолчанию (двойной клик открывает файл в EngineX)
+Root: HKLM; Subkey: "Software\Classes\EngineXPlayer.Video"; ValueType: string; ValueData: "EngineX Player Video"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\EngineXPlayer.Video\DefaultIcon"; ValueType: string; ValueData: "{app}\{#AppExe},0"
+Root: HKLM; Subkey: "Software\Classes\EngineXPlayer.Video\shell\open\command"; ValueType: string; ValueData: """{app}\{#AppExe}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\EngineXPlayer.Audio"; ValueType: string; ValueData: "EngineX Player Audio"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\EngineXPlayer.Audio\DefaultIcon"; ValueType: string; ValueData: "{app}\{#AppExe},0"
+Root: HKLM; Subkey: "Software\Classes\EngineXPlayer.Audio\shell\open\command"; ValueType: string; ValueData: """{app}\{#AppExe}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\.mp4\OpenWithProgids"; ValueName: "EngineXPlayer.Video"; ValueType: none; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Classes\.mkv\OpenWithProgids"; ValueName: "EngineXPlayer.Video"; ValueType: none; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Classes\.webm\OpenWithProgids"; ValueName: "EngineXPlayer.Video"; ValueType: none; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Classes\.mov\OpenWithProgids"; ValueName: "EngineXPlayer.Video"; ValueType: none; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Classes\.avi\OpenWithProgids"; ValueName: "EngineXPlayer.Video"; ValueType: none; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Classes\.ts\OpenWithProgids"; ValueName: "EngineXPlayer.Video"; ValueType: none; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Classes\.m2ts\OpenWithProgids"; ValueName: "EngineXPlayer.Video"; ValueType: none; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Classes\.flv\OpenWithProgids"; ValueName: "EngineXPlayer.Video"; ValueType: none; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Classes\.wmv\OpenWithProgids"; ValueName: "EngineXPlayer.Video"; ValueType: none; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Classes\.mpg\OpenWithProgids"; ValueName: "EngineXPlayer.Video"; ValueType: none; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Classes\.mpeg\OpenWithProgids"; ValueName: "EngineXPlayer.Video"; ValueType: none; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Classes\.m4v\OpenWithProgids"; ValueName: "EngineXPlayer.Video"; ValueType: none; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Classes\.mp3\OpenWithProgids"; ValueName: "EngineXPlayer.Audio"; ValueType: none; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Classes\.flac\OpenWithProgids"; ValueName: "EngineXPlayer.Audio"; ValueType: none; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Classes\.ogg\OpenWithProgids"; ValueName: "EngineXPlayer.Audio"; ValueType: none; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Classes\.opus\OpenWithProgids"; ValueName: "EngineXPlayer.Audio"; ValueType: none; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Classes\.m4a\OpenWithProgids"; ValueName: "EngineXPlayer.Audio"; ValueType: none; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Classes\.aac\OpenWithProgids"; ValueName: "EngineXPlayer.Audio"; ValueType: none; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Classes\.wav\OpenWithProgids"; ValueName: "EngineXPlayer.Audio"; ValueType: none; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Classes\.wma\OpenWithProgids"; ValueName: "EngineXPlayer.Audio"; ValueType: none; Flags: uninsdeletevalue
