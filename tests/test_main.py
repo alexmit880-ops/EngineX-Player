@@ -4338,6 +4338,53 @@ def test_quality_success_clears_prev_and_plays(monkeypatch):
     assert starts[-1] is False
 
 
+def test_quality_switch_captures_position_and_paused(monkeypatch):
+    """Смена качества запоминает секунду и паузу текущего видео."""
+    from types import SimpleNamespace
+
+    w, _ls_calls, _starts = _make_quality_widget(monkeypatch)
+    w._lyrics_screen = SimpleNamespace(
+        _video_active=True,
+        _engine="mpv",
+        _mpv=SimpleNamespace(paused=True),
+        _video_position_ms=lambda: 654321,
+        _pending_seek_ms=0,
+        _pending_paused=False,
+    )
+    w._capture_resume_position()
+    assert w._resume_position_ms == 654321
+    assert w._resume_paused is True
+    w._apply_resume_to_screen()
+    assert w._lyrics_screen._pending_seek_ms == 654321
+    assert w._lyrics_screen._pending_paused is True
+    assert w._resume_position_ms == 0 and w._resume_paused is False
+
+
+def test_video_downloaded_applies_resume_seek(monkeypatch):
+    """Скачанное новое качество открывается с запомненной секунды, не с нуля."""
+    from types import SimpleNamespace
+
+    w, _ls_calls, _starts = _make_quality_widget(monkeypatch)
+    played = []
+    w._lyrics_screen = SimpleNamespace(
+        play_video=lambda p: played.append(p),
+        raise_=lambda: None,
+        activateWindow=lambda: None,
+        _pending_seek_ms=0,
+        _pending_paused=False,
+    )
+    w._video_worker = SimpleNamespace(art_track=False)
+    w._quality_request = None
+    w._maybe_autocrop = lambda path: None
+    w._resume_position_ms = 42000
+    w._resume_paused = True
+    w._on_video_downloaded(("abc123", "C:/tmp/v.mp4", "", 720, None))
+    assert played == ["C:/tmp/v.mp4"]
+    assert w._lyrics_screen._pending_seek_ms == 42000
+    assert w._lyrics_screen._pending_paused is True
+    assert w._resume_position_ms == 0 and w._resume_paused is False
+
+
 def test_quality_stale_resolve_restarted_not_played(monkeypatch):
     w, ls_calls, starts = _make_quality_widget(monkeypatch)
     w._on_quality_changed("720p")

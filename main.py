@@ -12642,6 +12642,7 @@ class LyricsScreen(QWidget):
         self._lyrics_normal_qss = ""
         self._mpv_subtitles = False
         self._pending_seek_ms = 0
+        self._pending_paused = False  # после смены качества остаться на паузе
         self._buffering = False
         self._last_progress_ms = -1
         self._last_progress_at = time.monotonic()
@@ -13738,9 +13739,14 @@ class LyricsScreen(QWidget):
         else:
             self._stream_retries = 0
         if self._pending_seek_ms and self._mpv is not None:
-            # продолжаем с той же секунды после переподключения
+            # продолжаем с той же секунды после переподключения/смены качества
             self._mpv.seek(self._pending_seek_ms / 1000.0)
             self._pending_seek_ms = 0
+        if getattr(self, "_pending_paused", False):
+            self._pending_paused = False
+            if self._mpv is not None:
+                self._mpv.pause()
+                self._set_vplay_icon(False)
         self.video.show()
         self._layout_video_overlays()
         self.lbl_cover.hide()
@@ -13921,6 +13927,8 @@ class LyricsScreen(QWidget):
 
     def stop_video(self) -> None:
         self._video_stopping = True  # поздний file-loaded не должен «оживить» видео
+        self._pending_seek_ms = 0  # забытая позиция не применяется к следующему видео
+        self._pending_paused = False
         _LOUDNESS_HOLD.clear()
         self.panel_comments.hide()
         self.btn_comments.blockSignals(True)
@@ -14011,6 +14019,13 @@ class LyricsScreen(QWidget):
             if self._player is not None and self._player.hasVideo():
                 self._video_active = True
                 self._video_loading = False
+                if self.__dict__.get("_pending_seek_ms", 0):
+                    self._player.setPosition(int(self._pending_seek_ms))
+                    self._pending_seek_ms = 0
+                if self.__dict__.get("_pending_paused", False):
+                    self._pending_paused = False
+                    self._player.pause()
+                    self._set_vplay_icon(False)
                 self.video.show()
                 self.video.raise_()
                 self.lbl_cover.hide()
@@ -19138,6 +19153,8 @@ class MusicWidget(QMainWindow):
         # смена трека отменяет фоновую подготовку прежнего локального видео
         self._cancel_local_prepare()
         # ручной запуск: даём загрузке и потоку ещё один шанс
+        self._resume_position_ms = 0  # позиция прошлого трека новому не нужна
+        self._resume_paused = False
         self._dl_retry_tried.discard(song.video_id)
         self._direct_fallback_tried.discard(song.video_id)
         self._finish_play_log()
@@ -20451,6 +20468,7 @@ class MusicWidget(QMainWindow):
             self._quality_prev = prev if prev != value else None
             self._quality_fallback_used = False
             self._quality_request = value
+            self._capture_resume_position()  # новый поток продолжит с той же секунды
             # Ссылки в кэше могли протухнуть (подпись/привязка к IP): после
             # смены качества резолвим свежую, иначе mpv получит мёртвый URL.
             cache = self.__dict__.get("_stream_url_cache")
@@ -20482,12 +20500,50 @@ class MusicWidget(QMainWindow):
                 ls.cmb_quality.setCurrentIndex(idx)
                 ls.cmb_quality.blockSignals(False)
         log_video(f"quality fallback to {prev}")
+        self._capture_resume_position()
         cache = self.__dict__.get("_stream_url_cache")
         if cache:
             for key in [k for k in cache if k[0] == self.current_song.video_id]:
                 cache.pop(key, None)
         self._start_video_download(self.current_song)
         return True
+
+    def _capture_resume_position(self) -> None:
+        """Запоминает позицию и паузу текущего видео перед сменой качества.
+
+        Новый поток/файл продолжит с той же секунды (как на YouTube), а не с нуля.
+        """
+        screen = self._lyrics_screen
+        if screen is None or not getattr(screen, "_video_active", False):
+            return
+        try:
+            position = int(screen._video_position_ms())
+        except Exception:
+            return
+        if position <= 0:
+            return
+        self._resume_position_ms = position
+        paused = False
+        engine = getattr(screen, "_engine", "")
+        if engine == "mpv" and getattr(screen, "_mpv", None) is not None:
+            paused = bool(getattr(screen._mpv, "paused", False))
+        elif getattr(screen, "_player", None) is not None:
+            state = screen._player.playbackState()
+            paused = state == QMediaPlayer.PlaybackState.PausedState
+        self._resume_paused = paused
+        log_video(f"quality switch: resume at {position} ms paused={paused}")
+
+    def _apply_resume_to_screen(self) -> None:
+        """Переносит запомненные позицию/паузу в экран нового видео и сбрасывает."""
+        screen = self._lyrics_screen
+        if screen is None:
+            return
+        if self.__dict__.get("_resume_position_ms", 0):
+            screen._pending_seek_ms = int(self._resume_position_ms)
+            self._resume_position_ms = 0
+        if self.__dict__.get("_resume_paused", False):
+            screen._pending_paused = True
+            self._resume_paused = False
 
     def _on_text_toggled(self, enabled: bool) -> None:
         self._text_enabled = enabled
@@ -20777,9 +20833,7 @@ class MusicWidget(QMainWindow):
                 video_url, audio_url, headers, subtitle_path=captions
             )
             self._mark_playing_kind("video")  # стрим-видео тоже помечаем типом
-            if self._resume_position_ms:
-                self._lyrics_screen._pending_seek_ms = self._resume_position_ms
-                self._resume_position_ms = 0
+            self._apply_resume_to_screen()
         self.lbl_status.setText("")
         self._schedule_stream_prefetch()
 
@@ -20817,6 +20871,7 @@ class MusicWidget(QMainWindow):
         self._radio_waiting = False
         if self._lyrics_screen is not None:
             self._lyrics_screen.play_video(path)
+            self._apply_resume_to_screen()  # смена качества продолжает с той же секунды
             self._lyrics_screen.raise_()
             self._lyrics_screen.activateWindow()
         self._mark_playing_kind("video")
