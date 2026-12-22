@@ -21391,6 +21391,9 @@ class MusicWidget(QMainWindow):
             return
         if self._local_step(-1):
             return
+        if self._downloaded_only_enabled():
+            self._downloaded_step(-1)
+            return
         if not getattr(self, "_radio_enabled", False) and self._list_step(-1):
             return
         while self._back_stack:
@@ -21486,6 +21489,49 @@ class MusicWidget(QMainWindow):
         self._play_song(songs[target])
         return True
 
+    def _downloaded_only_enabled(self) -> bool:
+        """Режим «Только загруженные»: переходы и волна — лишь по аудио-кэшу."""
+        try:
+            value = self.settings.value("downloaded_only", "false")
+        except Exception:
+            return False
+        return str(value or "false").lower() in ("true", "1", "yes")
+
+    def _downloaded_songs_now(self) -> list:
+        events = getattr(self, "_events", None)
+        return downloaded_songs(events_db=getattr(events, "path", None) or None)
+
+    def _downloaded_step(self, delta: int, *, stopped: bool = False) -> bool:
+        """Шаг по загруженным. True — обработано (в т.ч. конец списка)."""
+        song = downloaded_neighbor(
+            self._downloaded_songs_now(), getattr(self, "current_song", None), delta
+        )
+        if song is None:
+            self.lbl_status.setText(
+                "Загруженные закончились"
+                if delta > 0
+                else "Загруженные: предыдущий нет"
+            )
+            if stopped:
+                self._set_play_icon(False)
+            return True
+        self._play_song(song, _push_back=False, _from_radio=True)
+        return True
+
+    def _set_downloaded_only(self, enabled: bool) -> None:
+        self.settings.setValue("downloaded_only", "true" if enabled else "false")
+        log_video(f"downloaded_only={enabled}")
+        if enabled:
+            count = len(self._downloaded_songs_now())
+            self.lbl_status.setText(
+                f"Только загруженные: {count} треков — играю без сети и дозагрузки"
+                if count
+                else "Только загруженные: кэш пуст — нечего играть"
+            )
+            self._clear_prefetch()
+        else:
+            self.lbl_status.setText("Режим «Только загруженные» выключен")
+
     def _next(self) -> None:
         self._user_switched = True
         if self._repeat == 2 and self.current_song:
@@ -21496,6 +21542,9 @@ class MusicWidget(QMainWindow):
         if self._station_step(1):
             return
         if self._local_step(1):
+            return
+        if self._downloaded_only_enabled():
+            self._downloaded_step(1)
             return
         # Явный контекст списка (подборка/поиск/библиотека) важнее подсказок
         # другого источника: не смешиваем Rutube с YouTube-похожими.
@@ -21619,6 +21668,13 @@ class MusicWidget(QMainWindow):
         self.btn_radio.setChecked(True)
         self.btn_radio.blockSignals(False)
         self._radio_queue.clear()
+        if self._downloaded_only_enabled():
+            # волна только из кэша: очередь видна в библиотеке, играет сосед по списку
+            self._radio_queue.extend(self._downloaded_songs_now())
+            self._clear_prefetch()
+            self.lbl_status.setText("Волна: только загруженные")
+            self._play_next_radio(refetch=False)
+            return
         self._radio_waiting = True  # первый готовый трек запустится сам
         self._clear_prefetch()
         self.lbl_status.setText(
@@ -21911,6 +21967,9 @@ class MusicWidget(QMainWindow):
         self._was_playing = playing
 
     def _play_next_radio(self, refetch: bool = True) -> None:
+        if self._downloaded_only_enabled():
+            self._downloaded_step(1, stopped=True)
+            return
         song = self._take_next_from_radio_queue() or self._take_next_similar()
         if song:
             self._play_song(song, _from_radio=True)
@@ -23554,6 +23613,10 @@ class MusicWidget(QMainWindow):
         lf_action.triggered.connect(self._connect_lastfm)
         stats_action = menu.addAction("Статистика прослушивания…")
         stats_action.triggered.connect(self._show_stats)
+        downloaded_only_action = menu.addAction("Только загруженные")
+        downloaded_only_action.setCheckable(True)
+        downloaded_only_action.setChecked(self._downloaded_only_enabled())
+        downloaded_only_action.toggled.connect(self._set_downloaded_only)
         import_action = menu.addAction("Импортировать плейлист по ссылке…")
         import_action.triggered.connect(self._import_playlist_by_link)
         menu.addSeparator()
@@ -23740,6 +23803,11 @@ class MusicWidget(QMainWindow):
             current = getattr(self, "current_song", None)
             if current is None:
                 return False
+            if self._downloaded_only_enabled():
+                return (
+                    downloaded_neighbor(self._downloaded_songs_now(), current, 1)
+                    is not None
+                )
             if getattr(self, "_local_video_queue", None) and str(
                 getattr(current, "video_id", "")
             ).startswith("localvideo:"):
@@ -25011,6 +25079,34 @@ def _app_data_dir() -> Path:
 
 
 _DOWNLOADED_SOURCES = ("youtube", "rutube", "soundcloud")
+
+
+def downloaded_neighbor(songs, current, delta: int):
+    """Сосед текущего трека в списке загруженных (без перехода по кругу).
+
+    Совпадение — по track_id, затем по video_id. Текущий не в списке:
+    следующий — первый загруженный, предыдущий — последний.
+    """
+    songs = list(songs or [])
+    if not songs or current is None or not delta:
+        return None
+    index = -1
+    for key in (
+        lambda s: str(getattr(s, "track_id", "") or ""),
+        lambda s: str(getattr(s, "video_id", "") or ""),
+    ):
+        wanted = key(current)
+        if not wanted:
+            continue
+        index = next((i for i, s in enumerate(songs) if key(s) == wanted), -1)
+        if index >= 0:
+            break
+    if index < 0:
+        return songs[0] if delta > 0 else songs[-1]
+    target = index + (1 if delta > 0 else -1)
+    if target < 0 or target >= len(songs):
+        return None
+    return songs[target]
 
 
 def downloaded_songs(cache_dir=None, events_db=None) -> list[Song]:
