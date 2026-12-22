@@ -11192,6 +11192,16 @@ class SongRow(QFrame):
         info = menu.addAction("Инфо…")
         download = menu.addAction("Скачать")
         copy = menu.addAction("Скопировать ссылку")
+        share_menu = menu.addMenu("Поделиться картинкой")
+        share_song = share_menu.addAction("Трек")
+        share_album = (
+            share_menu.addAction(f"Альбом: {self.song.album}")
+            if getattr(self.song, "album", "").strip()
+            else None
+        )
+        share_artist = (
+            share_menu.addAction(f"Артист: {artist_name}") if artist_name else None
+        )
         menu.addSeparator()
         hide = menu.addAction("Скрыть (дизлайк)")
         chosen = menu.exec(
@@ -11209,6 +11219,11 @@ class SongRow(QFrame):
             actions[artist_act] = "artist"
         if subscribe_act is not None:
             actions[subscribe_act] = "subscribe"
+        actions[share_song] = "share_song"
+        if share_album is not None:
+            actions[share_album] = "share_album"
+        if share_artist is not None:
+            actions[share_artist] = "share_artist"
         action = actions.get(chosen)
         if action:
             self.action_requested.emit(self.song, action)
@@ -16356,6 +16371,330 @@ class IptvDialog(QDialog):
         )
 
 
+SHARE_CARD_SIZE = (1200, 630)
+SHARE_KIND_LABELS = {
+    "song": "ТРЕК",
+    "album": "АЛЬБОМ",
+    "artist": "АРТИСТ",
+    "playlist": "ПЛЕЙЛИСТ",
+}
+
+
+def share_card_default_name(kind: str, title: str) -> str:
+    """Безопасное имя PNG по умолчанию (кириллица сохраняется)."""
+    import re
+
+    labels = {
+        "song": "трек",
+        "album": "альбом",
+        "artist": "артист",
+        "playlist": "подборка",
+    }
+    label = labels.get(str(kind or ""), "карточка")
+    clean = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", str(title or ""))
+    clean = re.sub(r"\s+", " ", clean).strip(" .")[:50].strip(" .")
+    return f"EngineX {label} - {clean or 'карточка'}.png"
+
+
+def share_card_payload(song: Song, kind: str = "song") -> dict:
+    """Данные карточки трека/альбома/артиста из Song."""
+    kind = kind if kind in ("song", "album", "artist") else "song"
+    artist = first_artist_name(song) or str(getattr(song, "artists", "") or "").strip()
+    artists = str(getattr(song, "artists", "") or "").strip() or artist
+    album = str(getattr(song, "album", "") or "").strip()
+    title = str(getattr(song, "title", "") or "").strip()
+    lines: list[str] = []
+    if kind == "song":
+        card_title = title or "Без названия"
+        subtitle = artists
+        if album:
+            lines.append(f"Альбом: {album}")
+        if getattr(song, "duration", ""):
+            lines.append(f"Длительность: {song.duration}")
+        link = str(getattr(song, "source_url", "") or "")
+        if not link and getattr(song, "source", "") == "youtube":
+            vid = str(getattr(song, "video_id", "") or "")
+            if vid and not vid.startswith(("url:", "tv:", "radio:", "localvideo:")):
+                link = f"https://music.youtube.com/watch?v={vid}"
+        if link.startswith(("http://", "https://")):
+            lines.append(link)
+    elif kind == "album":
+        card_title = album or title or "Альбом"
+        subtitle = artists
+        if title:
+            lines.append(f"Трек: {title}")
+        if getattr(song, "duration", ""):
+            lines.append(f"Длительность: {song.duration}")
+    else:
+        card_title = artist or artists or "Артист"
+        subtitle = "Артист"
+        if title:
+            lines.append(f"Трек: {title}")
+        if album:
+            lines.append(f"Альбом: {album}")
+    return {
+        "kind": kind,
+        "title": card_title,
+        "subtitle": subtitle,
+        "lines": [str(line) for line in lines if line],
+        "cover": thumbnail_url(song) or None,
+    }
+
+
+def share_card_payload_from_pick(pick: dict) -> dict:
+    """Данные карточки подборки из элемента меню «Подборки»."""
+    pick = dict(pick or {})
+    title = str(pick.get("title") or "Подборка").strip() or "Подборка"
+    byline = str(pick.get("byline") or "").strip()
+    source = str(pick.get("source") or "")
+    source_label = {
+        "youtube": "YouTube Music",
+        "ytcat": "YouTube",
+        "rutube": "Rutube",
+        "soundcloud": "SoundCloud",
+    }.get(source, "")
+    subtitle = "Плейлист" + (f" · {byline}" if byline else "")
+    lines: list[str] = []
+    if source_label:
+        lines.append(f"Источник: {source_label}")
+    pid = str(pick.get("id") or pick.get("load_id") or "")
+    if source == "youtube" and pid.startswith("PL"):
+        lines.append(f"https://music.youtube.com/playlist?list={pid}")
+    return {
+        "kind": "playlist",
+        "title": title,
+        "subtitle": subtitle,
+        "lines": lines,
+        "cover": str(pick.get("thumbnail") or "") or None,
+    }
+
+
+def share_card_payload_artist_stats(artist: str, stats: dict) -> dict:
+    """Данные карточки артиста из статистики прослушиваний."""
+    stats = dict(stats or {})
+    name = str(artist or stats.get("artist") or "Артист").strip() or "Артист"
+    lines: list[str] = []
+    first_at = stats.get("first_at")
+    if first_at:
+        lines.append(f"Впервые прослушан: {format_event_date(first_at)}")
+    lines.append(
+        f"Прослушиваний: {int(stats.get('plays', 0) or 0)}"
+        f" · {format_listening_minutes(int(stats.get('total_ms', 0) or 0))}"
+    )
+    top = stats.get("top_track")
+    if top:
+        lines.append(f"Любимый трек: {top[0]}")
+    return {
+        "kind": "artist",
+        "title": name,
+        "subtitle": "Артист",
+        "lines": lines,
+        "cover": None,
+    }
+
+
+def _share_font(size: int, bold: bool = True):
+    from PIL import ImageFont
+
+    names = (
+        ("arialbd.ttf", "segoeuib.ttf", "arial.ttf")
+        if bold
+        else ("arial.ttf", "segoeui.ttf")
+    )
+    for name in names:
+        for folder in (r"C:\Windows\Fonts", "/usr/share/fonts/truetype/dejavu"):
+            path = Path(folder) / name
+            if path.exists():
+                try:
+                    return ImageFont.truetype(str(path), size)
+                except OSError:
+                    continue
+    return ImageFont.load_default()
+
+
+def _share_wrap(text: str, font, max_width: int, max_lines: int) -> list[str]:
+    words = str(text or "").split()
+    if not words:
+        return []
+    lines: list[str] = []
+    current = ""
+    for word in words:
+        trial = f"{current} {word}".strip()
+        if not current or font.getlength(trial) <= max_width:
+            current = trial
+        else:
+            lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        last = lines[-1]
+        while last and font.getlength(last + "…") > max_width:
+            last = last[:-1]
+        lines[-1] = last + "…"
+    # одно длинное слово без пробелов тоже обрезаем
+    out: list[str] = []
+    for line in lines:
+        while line and font.getlength(line) > max_width:
+            line = line[:-1]
+        out.append(line)
+    return out
+
+
+def _load_share_cover(cover):
+    """Загружает обложку для карточки (URL/путь/bytes/PIL Image); None при сбое."""
+    if cover is None:
+        return None
+    try:
+        if isinstance(cover, Image.Image):
+            return cover.convert("RGB").copy()
+        if isinstance(cover, (bytes, bytearray)):
+            data = bytes(cover)
+        else:
+            value = str(cover)
+            if value.startswith(("http://", "https://")):
+                response = http_session().get(value, timeout=(4, 8))
+                response.raise_for_status()
+                data = response.content
+            elif value.startswith("file:"):
+                data = Path(value[5:]).read_bytes()
+            elif Path(value).exists():
+                data = Path(value).read_bytes()
+            else:
+                return None
+        return Image.open(BytesIO(data)).convert("RGB")
+    except Exception:
+        return None
+
+
+def _share_placeholder_cover(size: int, title: str):
+    """Градиентная обложка-заглушка с первой буквой названия."""
+    from PIL import ImageDraw
+
+    digest = hashlib.sha1((title or "?").encode("utf-8")).digest()
+    c1 = (80 + digest[0] % 110, 30 + digest[1] % 80, 80 + digest[2] % 120)
+    c2 = (24, 24, 34)
+    img = Image.new("RGB", (size, size), c2)
+    draw = ImageDraw.Draw(img)
+    for y in range(size):
+        t = y / max(1, size - 1)
+        draw.line(
+            [(0, y), (size, y)],
+            fill=tuple(int(c2[i] * (1 - t) + c1[i] * t) for i in range(3)),
+        )
+    draw.text(
+        (size // 2, size // 2),
+        cover_letter(title),
+        font=_share_font(170),
+        fill=(245, 245, 250),
+        anchor="mm",
+    )
+    return img
+
+
+def build_share_card(payload: dict, out_path) -> Path:
+    """PNG-карточка 1200x630 для шаринга трека/альбома/артиста/плейлиста."""
+    from PIL import ImageDraw, ImageOps
+
+    payload = dict(payload or {})
+    kind = str(payload.get("kind") or "song")
+    if kind not in SHARE_KIND_LABELS:
+        kind = "song"
+    title = str(payload.get("title") or "Без названия").strip() or "Без названия"
+    subtitle = str(payload.get("subtitle") or "").strip()
+    lines = [str(x) for x in (payload.get("lines") or []) if str(x).strip()]
+    width, height = SHARE_CARD_SIZE
+    accent = (244, 63, 126)
+    gray = (155, 160, 172)
+    white = (245, 245, 250)
+    img = Image.new("RGB", (width, height), (13, 13, 18))
+    d = ImageDraw.Draw(img)
+    d.rectangle([0, 0, width, 10], fill=accent)
+
+    # обложка слева или градиентная заглушка с буквой
+    side = 360
+    left, top = 64, 135
+    cover = _load_share_cover(payload.get("cover"))
+    if cover is not None:
+        try:
+            cover = ImageOps.fit(cover, (side, side), centering=(0.5, 0.5))
+        except Exception:
+            cover = None
+    if cover is None:
+        cover = _share_placeholder_cover(side, title)
+    mask = Image.new("L", (side, side), 0)
+    ImageDraw.Draw(mask).rounded_rectangle(
+        [0, 0, side - 1, side - 1], radius=28, fill=255
+    )
+    img.paste(cover, (left, top), mask)
+
+    right_x = 480
+    right_w = width - right_x - 64
+    d.text((right_x, 58), "EngineX Player", font=_share_font(34), fill=white)
+    kind_label = SHARE_KIND_LABELS.get(kind, "КАРТОЧКА")
+    kind_font = _share_font(21)
+    pill_w = int(kind_font.getlength(kind_label)) + 32
+    d.rounded_rectangle(
+        [right_x, 112, right_x + pill_w, 148], radius=18, fill=(58, 24, 42)
+    )
+    d.text((right_x + 16, 119), kind_label, font=kind_font, fill=accent)
+
+    title_len = len(title)
+    title_size = 60 if title_len <= 30 else (50 if title_len <= 60 else 42)
+    title_font = _share_font(title_size)
+    title_lines = _share_wrap(title, title_font, right_w, 3)
+    y = 174
+    line_h = int(title_size * 1.18)
+    for line in title_lines:
+        d.text((right_x, y), line, font=title_font, fill=white)
+        y += line_h
+    if subtitle:
+        sub_font = _share_font(27, bold=False)
+        sub_lines = _share_wrap(subtitle, sub_font, right_w, 2)
+        y += 4
+        for line in sub_lines:
+            d.text((right_x, y), line, font=sub_font, fill=gray)
+            y += 36
+    y += 10
+    detail_font = _share_font(22, bold=False)
+    max_details = max(0, min(3, (560 - y) // 32))
+    for index, line in enumerate(lines[:max_details]):
+        text = f"• {line}"
+        while text and detail_font.getlength(text) > right_w:
+            text = text[:-2] + "…" if len(text) > 2 else text[:-1]
+        d.text((right_x, y), text, font=detail_font, fill=white)
+        y += 32
+    d.text(
+        (left, 590),
+        "EngineX Player · поделиться музыкой",
+        font=_share_font(20, bold=False),
+        fill=gray,
+    )
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out)
+    return out
+
+
+class ShareCardWorker(QThread):
+    """Фоновая загрузка обложки и рендер PNG-карточки (не тормозит плеер)."""
+
+    finished = pyqtSignal(object)  # (путь | "", ошибка | "")
+
+    def __init__(self, payload: dict, out_path: str) -> None:
+        super().__init__()
+        self.payload = dict(payload or {})
+        self.out_path = out_path
+
+    def run(self) -> None:
+        try:
+            out = build_share_card(self.payload, self.out_path)
+            self.finished.emit((str(out), ""))
+        except Exception as exc:
+            self.finished.emit(("", str(exc)))
+
+
 def build_recap_card(summary: dict, out_path) -> Path:
     """PNG-карточка статистики 1200x630 для шаринга («год в музыке»)."""
     from PIL import Image, ImageDraw, ImageFont
@@ -16509,9 +16848,39 @@ class ArtistStatsDialog(QDialog):
         widget.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         layout.addWidget(widget)
 
+        self._share_payload = share_card_payload_artist_stats(
+            str(base.get("artist", "")), base
+        )
+        self.btn_share = QPushButton("Поделиться картинкой (PNG)")
+        self.btn_share.clicked.connect(self._save_share_card)
+        layout.addWidget(self.btn_share)
+
         close_btn = QPushButton("Закрыть")
         close_btn.clicked.connect(self.accept)
         layout.addWidget(close_btn)
+
+    def _save_share_card(self) -> bool:
+        """Сохраняет PNG-карточку артиста (без обложки — рендер мгновенный)."""
+        from PyQt6.QtWidgets import QFileDialog, QMessageBox
+
+        payload = getattr(self, "_share_payload", {}) or {}
+        default = str(
+            Path.home()
+            / "Documents"
+            / share_card_default_name("artist", str(payload.get("title") or ""))
+        )
+        chosen, _ = QFileDialog.getSaveFileName(
+            self, "Сохранить карточку артиста", default, "PNG (*.png)"
+        )
+        if not chosen:
+            return False
+        try:
+            out = build_share_card(payload, chosen)
+        except Exception as exc:
+            QMessageBox.critical(self, "Карточка артиста", str(exc))
+            return False
+        QMessageBox.information(self, "Карточка артиста", f"Сохранено:\n{out}")
+        return True
 
 
 class StatsDialog(QDialog):
@@ -19142,7 +19511,8 @@ class MusicWidget(QMainWindow):
             for pick in items:
                 title = str(pick.get("title") or "Подборка")
                 byline = str(pick.get("byline") or "")
-                action = menu.addAction(f"{title}  ·  {byline}" if byline else title)
+                sub = menu.addMenu(f"{title}  ·  {byline}" if byline else title)
+                action = sub.menuAction()
                 thumb_url = str(pick.get("thumbnail") or "")
                 if thumb_url:
 
@@ -19158,8 +19528,15 @@ class MusicWidget(QMainWindow):
                         apply_icon, Qt.ConnectionType.QueuedConnection
                     )
                     loader.request(thumb_url)
-                action.triggered.connect(
+                open_action = sub.addAction("Открыть")
+                open_action.triggered.connect(
                     lambda _=False, pid=str(pick["id"]): self._load_home_playlist(pid)
+                )
+                share_action = sub.addAction("Поделиться картинкой…")
+                share_action.triggered.connect(
+                    lambda _=False, p=dict(pick): self._save_share_card(
+                        share_card_payload_from_pick(p)
+                    )
                 )
         menu.exec(
             self.btn_home_picks.mapToGlobal(self.btn_home_picks.rect().bottomLeft())
@@ -21225,6 +21602,42 @@ class MusicWidget(QMainWindow):
         elif not refetch:
             self.lbl_status.setText("Радио: похожие треки не найдены")
 
+    def _save_share_card(self, payload: dict) -> None:
+        """Диалог сохранения PNG-карточки; рендер — в фоне (обложка тянется по сети)."""
+        from PyQt6.QtWidgets import QFileDialog
+
+        payload = dict(payload or {})
+        default = str(
+            Path.home()
+            / "Documents"
+            / share_card_default_name(
+                str(payload.get("kind") or "song"), str(payload.get("title") or "")
+            )
+        )
+        chosen, _ = QFileDialog.getSaveFileName(
+            self, "Сохранить карточку", default, "PNG (*.png)"
+        )
+        if not chosen:
+            return
+        self.lbl_status.setText("Создаю картинку…")
+        worker = ShareCardWorker(payload, chosen)
+        self._share_card_worker = worker
+        worker.finished.connect(self._on_share_card_done)
+        self._track_worker(worker)
+        worker.start()
+
+    def _on_share_card_done(self, result) -> None:
+        path, error = (
+            result
+            if isinstance(result, tuple) and len(result) == 2
+            else ("", str(result))
+        )
+        if error:
+            self.lbl_status.setText(f"Карточка не создана: {str(error)[:80]}")
+        else:
+            self.lbl_status.setText(f"Карточка сохранена: {path}")
+        log_video(f"share card: path={path} error={error}")
+
     def _on_row_action(self, song: Song, action: str) -> None:
         """Действия из «⋮»-меню строки трека."""
         if action == "like":
@@ -21265,6 +21678,12 @@ class MusicWidget(QMainWindow):
                 self._disliked_songs.insert(0, song)
                 self._save_disliked_songs()
             self.lbl_status.setText("Скрыт из рекомендаций")
+        elif action in ("share", "share_song", "share_album", "share_artist"):
+            kind = {
+                "share_album": "album",
+                "share_artist": "artist",
+            }.get(action, "song")
+            self._save_share_card(share_card_payload(song, kind))
         elif action == "download":
             if self.current_song and self.current_song.video_id == song.video_id:
                 self._save_current_media()
