@@ -565,6 +565,77 @@ def filter_disliked(songs: list[Song], disliked_ids: set[str]) -> list[Song]:
     return [s for s in songs if s.video_id not in disliked_ids]
 
 
+BLOCKED_ARTISTS_MAX = 200
+
+
+def parse_blocked_artists(text) -> list[str]:
+    """Список заблокированных авторов (видимые имена) из JSON настроек."""
+    try:
+        data = json.loads(str(text or ""))
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in data:
+        name = str(item or "").strip()
+        key = normalize_artist(name)
+        if name and key and key not in seen:
+            seen.add(key)
+            out.append(name)
+    return out[:BLOCKED_ARTISTS_MAX]
+
+
+def blocked_artist_keys(blocked) -> set[str]:
+    """Нормализованные ключи заблокированных авторов."""
+    return {
+        key
+        for key in (normalize_artist(str(name or "")) for name in (blocked or []))
+        if key
+    }
+
+
+def song_artist_names(song) -> list[str]:
+    """Все имена авторов трека из поля artists (и запасного artist)."""
+    raw = str(getattr(song, "artists", "") or "").strip()
+    names = [part.strip() for part in raw.split(",") if part.strip()]
+    if not names:
+        fallback = str(getattr(song, "artist", "") or "").strip()
+        if fallback:
+            names = [fallback]
+    return names
+
+
+def song_artist_blocked(song, blocked) -> bool:
+    """True, если любой автор трека в заблокированных."""
+    keys = blocked_artist_keys(blocked)
+    if not keys:
+        return False
+    return any(normalize_artist(name) in keys for name in song_artist_names(song))
+
+
+def filter_blocked_artists(songs, blocked) -> list:
+    """Убирает треки заблокированных авторов из рекомендаций/радио/волны."""
+    songs = list(songs or [])
+    if not blocked:
+        return songs
+    return [s for s in songs if not song_artist_blocked(s, blocked)]
+
+
+def toggle_blocked_artist(blocked, name: str):
+    """(новый список, True если заблокировали / False если разблокировали)."""
+    display = str(name or "").strip()
+    key = normalize_artist(display)
+    current = parse_blocked_artists(json.dumps(list(blocked or []), ensure_ascii=False))
+    if not key:
+        return current, False
+    kept = [n for n in current if normalize_artist(n) != key]
+    if len(kept) != len(current):
+        return kept, False
+    return [display, *current][:BLOCKED_ARTISTS_MAX], True
+
+
 def mark_liked_songs(songs: list[Song], liked_ids: set[str]) -> list[Song]:
     """Проставить liked по списку избранных id (для UI)."""
     out: list[Song] = []
@@ -11348,6 +11419,25 @@ class SongRow(QFrame):
         share_artist = (
             share_menu.addAction(f"Артист: {artist_name}") if artist_name else None
         )
+        block_act = None
+        if artist_name:
+            try:
+                blocked_now = parse_blocked_artists(
+                    str(
+                        QSettings("SubQ", "YouTubeMusicWidget").value(
+                            "blocked_artists", ""
+                        )
+                        or ""
+                    )
+                )
+            except Exception:
+                blocked_now = []
+            verb = (
+                "Разблокировать"
+                if song_artist_blocked(self.song, blocked_now)
+                else "Заблокировать"
+            )
+            block_act = menu.addAction(f"{verb} автора: {artist_name}")
         menu.addSeparator()
         hide = menu.addAction("Скрыть (дизлайк)")
         chosen = menu.exec(
@@ -11370,6 +11460,8 @@ class SongRow(QFrame):
             actions[share_album] = "share_album"
         if share_artist is not None:
             actions[share_artist] = "share_artist"
+        if block_act is not None:
+            actions[block_act] = "block_artist"
         action = actions.get(chosen)
         if action:
             self.action_requested.emit(self.song, action)
@@ -19464,6 +19556,40 @@ class MusicWidget(QMainWindow):
     def _disliked_ids(self) -> set[str]:
         return {s.video_id for s in self._disliked_songs}
 
+    def _blocked_artists(self) -> list[str]:
+        """Заблокированные авторы из настроек (fail-open: пустой список при сбое)."""
+        try:
+            return parse_blocked_artists(
+                str(self.settings.value("blocked_artists", "") or "")
+            )
+        except Exception:
+            return []
+
+    def _save_blocked_artists(self, blocked: list[str]) -> None:
+        self.settings.setValue(
+            "blocked_artists", json.dumps(list(blocked or []), ensure_ascii=False)
+        )
+
+    def _artist_blocked(self, song) -> bool:
+        return song_artist_blocked(song, self._blocked_artists())
+
+    def _filter_recommendations(self, songs) -> list:
+        """Дизлайки + заблокированные авторы — для ленты, радио, волны, похожих."""
+        return filter_blocked_artists(
+            filter_disliked(list(songs or []), self._disliked_ids()),
+            self._blocked_artists(),
+        )
+
+    def _toggle_blocked_artist(self, name: str) -> bool:
+        """Блокирует/разблокировывает автора; возвращает новое состояние."""
+        updated, added = toggle_blocked_artist(self._blocked_artists(), name)
+        self._save_blocked_artists(updated)
+        # очередь радио могли собрать до блокировки — вычищаем заблокированное
+        if added and getattr(self, "_radio_queue", None):
+            self._radio_queue = filter_blocked_artists(self._radio_queue, updated)
+        log_video(f"blocked artist toggle: {name} -> {added}")
+        return added
+
     def _recover_favorites_if_empty(self) -> None:
         """Ключ liked_songs уже пропадал из реестра без следа: если оба
         списка пусты, пересобираем их из журнала событий и сохраняем."""
@@ -19625,6 +19751,7 @@ class MusicWidget(QMainWindow):
             self.lbl_home_top.setText("Рекомендации недоступны")
             return
         songs, playlists = result
+        songs = self._filter_recommendations(songs)
         self._home_loaded = True
         self.lbl_home_top.setText(f"Топ треки · {len(songs)}")
         self.home_list.clear()
@@ -19731,7 +19858,7 @@ class MusicWidget(QMainWindow):
             (p["title"] for p in self._home_playlists if p["id"] == playlist_id),
             "Подборка",
         )
-        songs = filter_disliked(payload, self._disliked_ids())
+        songs = self._filter_recommendations(payload)
         self.lbl_home_top.setText(f"{title} · {len(songs)}")
         self.home_list.clear()
         for song in songs:
@@ -21232,7 +21359,7 @@ class MusicWidget(QMainWindow):
             self._radio_waiting = False
             self.lbl_status.setText("Похожие недоступны")
             return
-        filtered = filter_disliked(payload, self._disliked_ids())
+        filtered = self._filter_recommendations(payload)
         self.list_similar.clear()
         for s in filtered:
             self.list_similar.add_song(s)
@@ -21419,6 +21546,9 @@ class MusicWidget(QMainWindow):
                 continue
             # не перезапускаем текущий трек
             if self.current_song and song.video_id == self.current_song.video_id:
+                continue
+            blocked_check = getattr(self, "_artist_blocked", None)
+            if callable(blocked_check) and blocked_check(song):
                 continue
             return song
         return None
@@ -21699,7 +21829,7 @@ class MusicWidget(QMainWindow):
         added = 0
         for candidate in result:
             song = song_from_wave_candidate(candidate)
-            if song is None:
+            if song is None or self._artist_blocked(song):
                 continue
             self._wave_candidates[song.video_id] = candidate
             self._radio_queue.append(song)
@@ -21808,9 +21938,8 @@ class MusicWidget(QMainWindow):
         if isinstance(result, Exception):
             self._radio_waiting = False
             return
-        songs = filter_disliked(
-            [s for s in result if isinstance(s, Song) and s.video_id],
-            self._disliked_ids(),
+        songs = self._filter_recommendations(
+            [s for s in result if isinstance(s, Song) and s.video_id]
         )
         existing = {s.video_id for s in self._radio_queue}
         if self.current_song:
@@ -22056,6 +22185,15 @@ class MusicWidget(QMainWindow):
                 self.lbl_status.setText("Ссылка скопирована")
             else:
                 self.lbl_status.setText("У трека нет ссылки")
+        elif action == "block_artist":
+            artist_name = first_artist_name(song)
+            if artist_name:
+                added = self._toggle_blocked_artist(artist_name)
+                self.lbl_status.setText(
+                    f"Автор «{artist_name}» заблокирован: убран из ленты, радио и волны"
+                    if added
+                    else f"Автор «{artist_name}» разблокирован"
+                )
         elif action == "hide":
             song.disliked = True
             if song.video_id not in self._disliked_ids():
@@ -23391,9 +23529,8 @@ class MusicWidget(QMainWindow):
         if isinstance(result, Exception):
             QMessageBox.critical(self, "Радио", f"Не удалось собрать радио: {result}")
             return
-        songs = filter_disliked(
-            [s for s in result if isinstance(s, Song) and s.video_id],
-            self._disliked_ids(),
+        songs = self._filter_recommendations(
+            [s for s in result if isinstance(s, Song) and s.video_id]
         )
         if not songs:
             QMessageBox.information(
@@ -23428,6 +23565,10 @@ class MusicWidget(QMainWindow):
                 and song.video_id
                 and (
                     not self.current_song or song.video_id != self.current_song.video_id
+                )
+                and not (
+                    callable(getattr(self, "_artist_blocked", None))
+                    and self._artist_blocked(song)
                 )
             ):
                 return song
@@ -23622,6 +23763,8 @@ class MusicWidget(QMainWindow):
         menu.addSeparator()
         disliked = menu.addAction("Дизлайки…")
         disliked.triggered.connect(self._show_disliked)
+        blocked_artists_action = menu.addAction("Заблокированные авторы…")
+        blocked_artists_action.triggered.connect(self._show_blocked_artists)
         shortcuts = menu.addAction("Горячие клавиши…")
         shortcuts.triggered.connect(self._show_shortcuts)
         about = menu.addAction("О виджете…")
@@ -23669,6 +23812,43 @@ class MusicWidget(QMainWindow):
     def _show_disliked(self) -> None:
         self._set_view("library")
         self._show_library("disliked")
+
+    def _show_blocked_artists(self) -> None:
+        """Диалог заблокированных авторов: список и разблокировка по одному."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Заблокированные авторы")
+        dialog.resize(420, 360)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(
+            QLabel(
+                "Треки этих авторов не попадают в ленту, радио, волну и похожие.\n"
+                "Ручной запуск из поиска по-прежнему работает."
+            )
+        )
+        list_widget = QListWidget()
+        layout.addWidget(list_widget, 1)
+        for name in self._blocked_artists():
+            list_widget.addItem(name)
+        if list_widget.count() == 0:
+            list_widget.addItem("Пока никого нет")
+
+        def _unblock() -> None:
+            item = list_widget.currentItem()
+            if item is None or item.text() == "Пока никого нет":
+                return
+            self._toggle_blocked_artist(item.text())
+            list_widget.takeItem(list_widget.row(item))
+            if list_widget.count() == 0:
+                list_widget.addItem("Пока никого нет")
+            self.lbl_status.setText(f"Автор «{item.text()}» разблокирован")
+
+        unblock_btn = QPushButton("Разблокировать выбранного")
+        unblock_btn.clicked.connect(_unblock)
+        layout.addWidget(unblock_btn)
+        close_btn = QPushButton("Закрыть")
+        close_btn.clicked.connect(dialog.accept)
+        layout.addWidget(close_btn)
+        dialog.exec()
 
     def _set_audio_profile(self, profile: str) -> None:
         if profile not in AUDIO_PROFILE_FILTERS:
