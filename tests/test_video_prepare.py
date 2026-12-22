@@ -309,6 +309,7 @@ class FakeWindow:
     _start_local_video_prepare = main.MusicWidget._start_local_video_prepare
     _on_local_video_prepared = main.MusicWidget._on_local_video_prepared
     _on_video_failed = main.MusicWidget._on_video_failed
+    _apply_resume_to_screen = main.MusicWidget._apply_resume_to_screen
     open_external_file = main.MusicWidget.open_external_file
 
 

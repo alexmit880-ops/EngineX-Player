@@ -3551,6 +3551,32 @@ def format_sleep_remaining(seconds: float) -> str:
     return f"{minutes}:{secs:02d}"
 
 
+def format_sleep_songs(left: int) -> str:
+    """«1 трек», «2 трека», «5 треков» — остаток режима «после N треков»."""
+    n = max(0, int(left or 0))
+    if n % 10 == 1 and n % 100 != 11:
+        word = "трек"
+    elif n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14):
+        word = "трека"
+    else:
+        word = "треков"
+    return f"{n} {word}"
+
+
+def sleep_tooltip(
+    mode: str, preset_min: int = 0, songs_left: int = 0, remaining_s=None
+) -> str:
+    """Подсказка кнопки настроек о включённом таймере сна."""
+    if mode == "queue":
+        return "Таймер сна: до конца очереди"
+    if mode == "songs":
+        return f"Таймер сна: осталось {format_sleep_songs(songs_left)}"
+    if mode == "minutes" and preset_min > 0:
+        shown = remaining_s if remaining_s is not None else preset_min * 60
+        return f"Таймер сна: осталось {format_sleep_remaining(shown)}"
+    return ""
+
+
 # ---------------- Скробблинг: ListenBrainz + Last.fm ----------------
 
 LB_API_URL = "https://api.listenbrainz.org/1/submit-listens"
@@ -17872,8 +17898,11 @@ class MusicWidget(QMainWindow):
         self._ryd_queue: queue.Queue = queue.Queue()
         self._ryd_cache: dict[str, str] = {}
         self._foreign_guard_last = 0.0
-        # таймер сна: обратный отсчёт на монотонных часах + затухание в последние 30 с
+        # таймер сна: обратный отсчёт на монотонных часах + затухание в последние 30 с;
+        # режимы songs/queue считают завершения треков, а не минуты
         self._sleep_preset_min = 0
+        self._sleep_mode = ""
+        self._sleep_songs_left = 0
         self._sleep_deadline = 0.0
         self._sleep_start_volume = 0
         self._sleep_warned = False
@@ -20957,6 +20986,8 @@ class MusicWidget(QMainWindow):
     def _begin_play_log(self, song: Song) -> None:
         """Фиксирует начало прослушивания в журнале (с via волны)."""
         self._finish_play_log()
+        if self.__dict__.get("_sleep_ramped", False):
+            self._sleep_restore_volume()  # новый трек не наследует затухание
         candidate = self._wave_candidates.get(song.video_id)
         via = getattr(candidate, "via", "") if candidate is not None else ""
         self._play_event_id = self._events.start(
@@ -21481,15 +21512,25 @@ class MusicWidget(QMainWindow):
         if song:
             self._play_song(song, _from_radio=True)
             # подгружаем ещё, если очередь почти пуста
-            if self._radio_enabled and len(self._radio_queue) < 5:
+            if (
+                self._radio_enabled
+                and len(self._radio_queue) < 5
+                and not self._sleep_queue_mode()
+            ):
                 self._refill_radio_queue_async()
         else:
             if self._list_step(1):
                 return
-            if self._radio_enabled and self.current_song:
+            if (
+                self._radio_enabled
+                and self.current_song
+                and not self._sleep_queue_mode()
+            ):
                 self._radio_waiting = True
                 self._refill_radio_queue_async()
-            elif self._repeat == 1 and self._local_queue:
+            elif (
+                self._repeat == 1 and self._local_queue and not self._sleep_queue_mode()
+            ):
                 self._play_local_at(0)
             else:
                 self.lbl_status.setText("Нет следующего трека")
@@ -21796,6 +21837,10 @@ class MusicWidget(QMainWindow):
         path = self._prefetched_file or ""
         self._prefetched_song = None
         self._prefetched_file = None
+        if self._sleep_track_completed():
+            self._finish_play_log(complete=True)
+            self._expire_sleep_timer()
+            return
         if self._radio_queue and self._radio_queue[0].video_id == song.video_id:
             self._radio_queue.pop(0)
         self._finish_play_log(complete=True)
@@ -21823,7 +21868,11 @@ class MusicWidget(QMainWindow):
             self._load_lyrics(song.video_id)
             if path:
                 self._start_envelope(song.video_id, path)
-        if self._radio_enabled and len(self._radio_queue) < 5:
+        if (
+            self._radio_enabled
+            and len(self._radio_queue) < 5
+            and not self._sleep_queue_mode()
+        ):
             self._refill_radio_queue_async()
         self._begin_play_log(song)
 
@@ -21851,6 +21900,12 @@ class MusicWidget(QMainWindow):
                 # поток радио оборвался (станция умерла/сеть)
                 self._set_play_icon(False)
                 self.lbl_status.setText("Радио остановилось")
+            elif self._sleep_track_completed() or (
+                self._sleep_queue_mode() and not self._sleep_has_finite_next()
+            ):
+                # таймер сна по трекам/очереди: естественный конец — дальше не идём
+                self._finish_play_log()
+                self._expire_sleep_timer()
             elif self._radio_enabled:
                 self._play_next_radio()
         self._was_playing = playing
@@ -21859,7 +21914,11 @@ class MusicWidget(QMainWindow):
         song = self._take_next_from_radio_queue() or self._take_next_similar()
         if song:
             self._play_song(song, _from_radio=True)
-            if self._radio_enabled and len(self._radio_queue) < 5:
+            if (
+                self._radio_enabled
+                and len(self._radio_queue) < 5
+                and not self._sleep_queue_mode()
+            ):
                 self._refill_radio_queue_async()
             return
         if refetch and self.current_song:
@@ -23013,6 +23072,12 @@ class MusicWidget(QMainWindow):
             log_video("video_finished -> autoplay off")
             self._set_play_icon(False)
             return
+        if self._sleep_track_completed() or (
+            self._sleep_queue_mode() and not self._sleep_has_finite_next()
+        ):
+            self._finish_play_log()
+            self._expire_sleep_timer()
+            return
         log_video("video_finished -> next")
         self._next()
 
@@ -23455,10 +23520,34 @@ class MusicWidget(QMainWindow):
         ):
             sleep_action = sleep_menu.addAction(label)
             sleep_action.setCheckable(True)
-            sleep_action.setChecked(self._sleep_preset_min == mins)
+            sleep_action.setChecked(
+                self.__dict__.get("_sleep_mode", "") in ("", "minutes")
+                and self._sleep_preset_min == mins
+            )
             sleep_action.triggered.connect(
                 lambda _checked=False, m=mins: self._set_sleep_timer(m)
             )
+        sleep_menu.addSeparator()
+        for count in (1, 2, 3, 5, 10):
+            songs_action = sleep_menu.addAction(
+                f"После {format_sleep_songs(count)}"
+                if count > 1
+                else "После этого трека"
+            )
+            songs_action.setCheckable(True)
+            songs_action.setChecked(
+                self.__dict__.get("_sleep_mode", "") == "songs"
+                and int(self.__dict__.get("_sleep_songs_left", 0) or 0) == count
+            )
+            songs_action.triggered.connect(
+                lambda _checked=False, c=count: self._set_sleep_songs(c)
+            )
+        queue_action = sleep_menu.addAction("В конце очереди")
+        queue_action.setCheckable(True)
+        queue_action.setChecked(self.__dict__.get("_sleep_mode", "") == "queue")
+        queue_action.triggered.connect(
+            lambda _checked=False: self._set_sleep_to_queue_end()
+        )
         lb_action = menu.addAction("Скробблинг ListenBrainz… (токен)")
         lb_action.triggered.connect(self._prompt_lb_token)
         lf_action = menu.addAction("Скробблинг Last.fm… (подключить)")
@@ -23573,27 +23662,118 @@ class MusicWidget(QMainWindow):
 
     # ---------------- таймер сна ----------------
 
-    def _set_sleep_timer(self, minutes: int) -> None:
-        if minutes <= 0:
-            was_ramped = self._sleep_ramped
-            self._sleep_preset_min = 0
-            self._sleep_deadline = 0.0
-            self._sleep_timer.stop()
-            if was_ramped:
-                self._sleep_restore_volume()
-            self.btn_settings.setToolTip("")
-            self.lbl_status.setText("Таймер сна: выключен")
-            return
-        self._sleep_preset_min = int(minutes)
-        self._sleep_deadline = time.monotonic() + minutes * 60
+    def _cancel_sleep(self, *, status: str = "Таймер сна: выключен") -> None:
+        """Выключает любой режим таймера сна и возвращает громкость после fade."""
+        was_ramped = self.__dict__.get("_sleep_ramped", False)
+        self._sleep_preset_min = 0
+        self._sleep_mode = ""
+        self._sleep_songs_left = 0
+        self._sleep_deadline = 0.0
+        self._sleep_timer.stop()
+        if was_ramped:
+            self._sleep_restore_volume()
+        self.btn_settings.setToolTip("")
+        if status:
+            self.lbl_status.setText(status)
+
+    def _arm_sleep(self, mode: str, songs_left: int = 0) -> None:
+        self._sleep_mode = mode
+        self._sleep_songs_left = int(songs_left)
         self._sleep_start_volume = int(self._volume)
         self._sleep_warned = False
         self._sleep_ramped = False
         self._sleep_timer.start()
         self.btn_settings.setToolTip(
-            f"Таймер сна: осталось {format_sleep_remaining(minutes * 60)}"
+            sleep_tooltip(mode, self._sleep_preset_min, self._sleep_songs_left)
         )
+
+    def _set_sleep_timer(self, minutes: int) -> None:
+        if minutes <= 0:
+            self._cancel_sleep()
+            return
+        self._sleep_preset_min = int(minutes)
+        self._sleep_deadline = time.monotonic() + minutes * 60
+        self._arm_sleep("minutes")
         self.lbl_status.setText(f"Таймер сна: {minutes} мин")
+
+    def _set_sleep_songs(self, count: int) -> None:
+        """Остановиться после count естественно завершившихся треков (включая текущий)."""
+        count = int(count or 0)
+        if count <= 0:
+            self._cancel_sleep()
+            return
+        self._sleep_preset_min = 0
+        self._sleep_deadline = 0.0
+        self._arm_sleep("songs", count)
+        self.lbl_status.setText(
+            f"Таймер сна: остановлю после {format_sleep_songs(count)}"
+            if count == 1
+            else f"Таймер сна: осталось {format_sleep_songs(count)}"
+        )
+
+    def _set_sleep_to_queue_end(self) -> None:
+        """Остановиться, когда конечная очередь/список исчерпаны (без дозагрузки)."""
+        self._sleep_preset_min = 0
+        self._sleep_deadline = 0.0
+        self._arm_sleep("queue")
+        self.lbl_status.setText("Таймер сна: до конца очереди")
+
+    def _sleep_queue_mode(self) -> bool:
+        return self.__dict__.get("_sleep_mode", "") == "queue"
+
+    def _sleep_track_completed(self) -> bool:
+        """Естественное завершение трека. True — таймер истёк, дальше не идём."""
+        if self.__dict__.get("_sleep_mode", "") != "songs":
+            return False
+        left = int(self.__dict__.get("_sleep_songs_left", 0) or 0) - 1
+        self._sleep_songs_left = max(0, left)
+        if left > 0:
+            self.btn_settings.setToolTip(
+                sleep_tooltip("songs", 0, self._sleep_songs_left)
+            )
+            return False
+        return True
+
+    def _sleep_has_finite_next(self) -> bool:
+        """Есть ли следующий трек в конечных источниках (без refill/повтора по кругу)."""
+        try:
+            current = getattr(self, "current_song", None)
+            if current is None:
+                return False
+            if getattr(self, "_local_video_queue", None) and str(
+                getattr(current, "video_id", "")
+            ).startswith("localvideo:"):
+                return int(getattr(self, "_local_video_index", 0) or 0) + 1 < len(
+                    self._local_video_queue
+                )
+            if (
+                getattr(self, "_local_queue", None)
+                and getattr(current, "source", "") == "local"
+            ):
+                return int(getattr(self, "_local_index", 0) or 0) + 1 < len(
+                    self._local_queue
+                )
+            context = getattr(self, "_play_context_songs", None) or []
+            for index, song in enumerate(context):
+                if getattr(song, "video_id", None) == getattr(
+                    current, "video_id", None
+                ):
+                    if index + 1 < len(context):
+                        return True
+                    break  # список исчерпан — ниже ещё радио-очередь/похожие
+            if getattr(self, "_radio_queue", None):
+                return True
+            similar = getattr(self, "list_similar", None)
+            return bool(similar is not None and similar.count() > 0)
+        except Exception:
+            return False
+
+    def _sleep_current_remaining_s(self):
+        """Сколько осталось до конца текущего трека; None — неизвестно (поток)."""
+        duration = self._long_resume_duration(getattr(self, "current_song", None))
+        if duration <= 0:
+            return None
+        return max(0.0, (duration - self._current_position_ms()) / 1000.0)
 
     def _sleep_restore_volume(self) -> None:
         self._sleep_ramped = False
@@ -23604,7 +23784,22 @@ class MusicWidget(QMainWindow):
             screen._mpv.set_property("volume", self._volume)
 
     def _on_sleep_tick(self) -> None:
-        if self._sleep_preset_min <= 0:
+        mode = self.__dict__.get("_sleep_mode", "")
+        if mode == "songs":
+            self.btn_settings.setToolTip(
+                sleep_tooltip(
+                    "songs", 0, int(self.__dict__.get("_sleep_songs_left", 0) or 0)
+                )
+            )
+            if int(self.__dict__.get("_sleep_songs_left", 0) or 0) <= 1:
+                self._sleep_fade_tick()
+            return
+        if mode == "queue":
+            self.btn_settings.setToolTip(sleep_tooltip("queue"))
+            if not self._sleep_has_finite_next():
+                self._sleep_fade_tick()
+            return
+        if mode != "minutes" or self._sleep_preset_min <= 0:
             return
         remaining = self._sleep_deadline - time.monotonic()
         if remaining <= 0:
@@ -23617,16 +23812,32 @@ class MusicWidget(QMainWindow):
             self._sleep_warned = True
             self.lbl_status.setText("Таймер сна: осталась минута")
         if remaining <= 30.0:
-            volume = sleep_ramp_volume(self._sleep_start_volume, remaining)
-            self._sleep_ramped = True
-            if hasattr(self.player, "set_volume"):
-                self.player.set_volume(volume)
-            screen = self._lyrics_screen
-            if screen is not None and getattr(screen, "_mpv", None) is not None:
-                screen._mpv.set_property("volume", volume)
+            self._sleep_apply_fade(remaining)
+
+    def _sleep_fade_tick(self) -> None:
+        """Fade в последние 30 с последнего трека (режимы songs/queue)."""
+        remaining = self._sleep_current_remaining_s()
+        if remaining is None:
+            return
+        if remaining <= 60.0 and not self._sleep_warned:
+            self._sleep_warned = True
+            self.lbl_status.setText("Таймер сна: осталась минута")
+        if remaining <= 30.0:
+            self._sleep_apply_fade(remaining)
+
+    def _sleep_apply_fade(self, remaining: float) -> None:
+        volume = sleep_ramp_volume(self._sleep_start_volume, remaining)
+        self._sleep_ramped = True
+        if hasattr(self.player, "set_volume"):
+            self.player.set_volume(volume)
+        screen = getattr(self, "_lyrics_screen", None)
+        if screen is not None and getattr(screen, "_mpv", None) is not None:
+            screen._mpv.set_property("volume", volume)
 
     def _expire_sleep_timer(self) -> None:
         self._sleep_preset_min = 0
+        self._sleep_mode = ""
+        self._sleep_songs_left = 0
         self._sleep_deadline = 0.0
         self._sleep_timer.stop()
         self.btn_settings.setToolTip("")
