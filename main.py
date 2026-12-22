@@ -52,6 +52,9 @@ from PyQt6.QtGui import (
     QPainterPath,
     QLinearGradient,
     QRadialGradient,
+    QTextDocument,
+    QTextCursor,
+    QTextCharFormat,
 )
 from PyQt6.QtWidgets import (
     QApplication,
@@ -65,6 +68,8 @@ from PyQt6.QtWidgets import (
     QGraphicsOpacityEffect,
     QListWidget,
     QListWidgetItem,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QAbstractItemView,
     QCompleter,
     QFrame,
@@ -3141,7 +3146,10 @@ def apply_theme_to_tree(root, light: bool = False, brand: Optional[str] = None) 
                 pass
 
 
-INFO_USER_AGENT = "EngineXPlayer/1.0 (alexmit880@gmail.com)"
+INFO_USER_AGENT = (
+    "EngineXPlayer/1.0 (https://github.com/alexmit880-ops/EngineX-Player; "
+    "alexmit880@gmail.com)"
+)
 
 
 _MEDIA_NOISE = None
@@ -4128,6 +4136,490 @@ def lookup_lyrics_ovh(artist: str, title: str, get_json=http_get_json) -> str:
         return parse_lyrics_ovh(get_json(url))
     except Exception:
         return ""
+
+
+LYRICS_MATCH_SECONDS = 5.0
+KRC_XOR_KEY = bytes(
+    [64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105]
+)
+
+
+@dataclass
+class LyricResult:
+    """Найденный текст: строки с таймкодами и (опционально) пословные тайминги."""
+
+    lines: list[tuple[float, str]] = field(default_factory=list)
+    words: list[list[tuple[float, float, str]]] = field(default_factory=list)
+    plain: str = ""
+    source: str = ""
+
+
+def _lyrics_artist_matches(artist: str, candidate: str) -> bool:
+    """Совпадает ли исполнитель кандидата (в т.ч. один из перечисленных через запятую)."""
+    import re
+
+    wanted = _norm_track_name(artist)
+    if not wanted:
+        return False
+    raw = str(candidate or "")
+    parts = [raw] + re.split(
+        r"[,&/]|(?:\bfeat\.?|\bft\.?|\bfeaturing)\b", raw, flags=re.I
+    )
+    for part in parts:
+        got = _norm_track_name(part)
+        if got and (wanted == got or wanted in got or got in wanted):
+            return True
+    return False
+
+
+def _lyrics_hit_distance(
+    candidate_artist: str,
+    candidate_title: str,
+    artist: str,
+    title: str,
+    duration_s: float,
+    candidate_duration_s: float,
+) -> Optional[float]:
+    """Дистанция по длительности, если кандидат подходит по артисту/названию."""
+    if not _lyrics_artist_matches(artist, candidate_artist):
+        return None
+    if not _titles_match(candidate_title, title):
+        return None
+    if duration_s > 0 and candidate_duration_s and candidate_duration_s > 0:
+        diff = abs(float(candidate_duration_s) - float(duration_s))
+        if diff > LYRICS_MATCH_SECONDS:
+            return None
+        return diff
+    return 999.0
+
+
+def krc_decrypt(content: str) -> str:
+    """Декодирует содержимое KuGou (KRC: krc1 + XOR + zlib, либо base64 текста)."""
+    import base64
+    import zlib
+
+    raw = base64.b64decode(str(content or ""))
+    if raw[:4] == b"krc1":
+        body = bytearray(raw[4:])
+        for index in range(len(body)):
+            body[index] ^= KRC_XOR_KEY[index % 16]
+        raw = zlib.decompress(bytes(body))
+    return raw.decode("utf-8", errors="replace")
+
+
+_KRC_LINE_RE = __import__("re").compile(r"^\[(\d+),(\d+)\](.*)$")
+_KRC_WORD_RE = __import__("re").compile(r"<(-?\d+),(-?\d+),\d+>([^<]*)")
+_KRC_CREDIT_RE = __import__("re").compile(
+    r"^(lyrics|composed|arranged|produced?|written|mixed|mastered|music|words?|"
+    r"lyricist|composer|arranger|producer|vocals?|recorded|engineer(?:ed)?)\b"
+    r"[^:：]{0,30}[:：]|^(作词|作曲|编曲|制作人?|监制|演唱|词|曲)\s*[:：]",
+    __import__("re").I,
+)
+
+
+def parse_krc(
+    text: str,
+) -> tuple[list[tuple[float, str]], list[list[tuple[float, float, str]]]]:
+    """KRC KuGou -> (строки, пословные тайминги). Времена слов абсолютные, в секундах."""
+    import re
+
+    source = str(text or "")
+    offset_ms = 0
+    offset = re.search(r"^\[offset:(-?\d+)\]", source, re.M)
+    if offset:
+        offset_ms = int(offset.group(1))
+    lines: list[tuple[float, str]] = []
+    words_out: list[list[tuple[float, float, str]]] = []
+    for raw in source.splitlines():
+        match = _KRC_LINE_RE.match(raw.strip())
+        if not match:
+            continue
+        line_start_ms = max(0, int(match.group(1)) + offset_ms)
+        chunks: list[tuple[float, float, str]] = []
+        joined = ""
+        for word_match in _KRC_WORD_RE.finditer(match.group(3)):
+            chunk_text = word_match.group(3)
+            if not chunk_text:
+                continue
+            start_s = round(
+                (line_start_ms + max(0, int(word_match.group(1)))) / 1000.0, 3
+            )
+            end_s = round(start_s + max(0, int(word_match.group(2))) / 1000.0, 3)
+            if end_s <= start_s:
+                end_s = round(start_s + 0.25, 3)
+            chunks.append((start_s, end_s, chunk_text))
+            joined += chunk_text
+        line_text = joined.strip()
+        if not line_text or _KRC_CREDIT_RE.match(line_text):
+            continue
+        lines.append((line_start_ms / 1000.0, line_text))
+        words_out.append(chunks)
+    return lines, words_out
+
+
+_LRC_LINE_STAMP_RE = __import__("re").compile(r"\[(\d+):(\d{1,2})(?:[.:](\d+))?\]")
+_LRCRED_WORD_TAG_RE = __import__("re").compile(r"<(\d+):(\d{1,2})(?:[.:](\d+))?>")
+
+
+def _lyric_stamp_seconds(match) -> float:
+    fraction = match.group(3) or ""
+    extra = float(f"0.{fraction}") if fraction else 0.0
+    return int(match.group(1)) * 60 + int(match.group(2)) + extra
+
+
+def parse_lrcred_lrc(
+    text: str,
+) -> tuple[list[tuple[float, str]], list[list[tuple[float, float, str]]]]:
+    """LRC lrc.red: пословные теги <mm:ss.xx> и обычные строки [mm:ss.xx]."""
+    raw_entries: list[tuple[float, list[list], Optional[float]]] = []
+    for raw in str(text or "").splitlines():
+        row = raw.strip()
+        stamp = _LRC_LINE_STAMP_RE.match(row)
+        if not stamp:
+            continue
+        line_start = _lyric_stamp_seconds(stamp)
+        body = row[stamp.end() :]
+        tags = list(_LRCRED_WORD_TAG_RE.finditer(body))
+        if not tags:
+            line_text = body.strip()
+            if line_text:
+                raw_entries.append((line_start, [], line_text))  # type: ignore[arg-type]
+            continue
+        pieces: list[list] = []
+        prefix = body[: tags[0].start()]
+        if prefix.strip():
+            pieces.append([line_start, prefix])
+        trailing_end: Optional[float] = None
+        for index, tag in enumerate(tags):
+            tag_time = _lyric_stamp_seconds(tag)
+            piece_end = tags[index + 1].start() if index + 1 < len(tags) else len(body)
+            piece_text = body[tag.end() : piece_end]
+            if piece_text:
+                pieces.append([tag_time, piece_text])
+            else:
+                trailing_end = tag_time
+        if not pieces:
+            continue
+        line_text = "".join(str(piece[1]) for piece in pieces).strip()
+        if not line_text:
+            continue
+        raw_entries.append((line_start, pieces, trailing_end, line_text))  # type: ignore[arg-type]
+    lines: list[tuple[float, str]] = []
+    words_out: list[list[tuple[float, float, str]]] = []
+    for index, entry in enumerate(raw_entries):
+        line_start = entry[0]
+        pieces = entry[1]
+        if not pieces:
+            lines.append((line_start, str(entry[2])))
+            words_out.append([])
+            continue
+        trailing_end = entry[2]
+        line_text = str(entry[3])
+        next_start = raw_entries[index + 1][0] if index + 1 < len(raw_entries) else None
+        next_line = next_start if next_start and next_start > line_start else None
+        chunks: list[tuple[float, float, str]] = []
+        for p_index, piece in enumerate(pieces):
+            start_s = float(piece[0])
+            if p_index + 1 < len(pieces):
+                end_s = float(pieces[p_index + 1][0])
+            elif trailing_end and trailing_end > start_s:
+                end_s = trailing_end
+            elif next_line:
+                end_s = next_line
+            else:
+                end_s = start_s + 1.5
+            if end_s <= start_s:
+                end_s = start_s + 0.25
+            if next_line and end_s > next_line:
+                end_s = max(start_s + 0.05, next_line)
+            chunks.append((start_s, end_s, str(piece[1])))
+        lines.append((line_start, line_text))
+        words_out.append(chunks)
+    return lines, words_out
+
+
+def _lyrics_json(url: str):
+    return http_get_json(url, headers={"User-Agent": INFO_USER_AGENT})
+
+
+def _lyrics_text(url: str) -> str:
+    response = http_session().get(
+        url, headers={"User-Agent": INFO_USER_AGENT}, timeout=(8, 20)
+    )
+    response.raise_for_status()
+    return response.text
+
+
+def lookup_lrcred(
+    artist: str,
+    title: str,
+    duration_s: int = 0,
+    get_json=None,
+    get_text=None,
+) -> LyricResult:
+    """Синхронизированный текст с lrc.red (пословный, если он есть у трека)."""
+    from urllib.parse import urlencode
+
+    artist = str(artist or "").strip()
+    title = str(title or "").strip()
+    if not artist or not title:
+        return LyricResult()
+    get_json = get_json or _lyrics_json
+    get_text = get_text or _lyrics_text
+    queries: list[str] = []
+    for query in (
+        f"{title} {artist}",
+        f"{clean_lyrics_title(title)} {artist}",
+        clean_lyrics_title(title),
+    ):
+        query = " ".join(str(query or "").split())
+        if query and query not in queries:
+            queries.append(query)
+    candidates: list[tuple[float, str]] = []
+    seen: set[str] = set()
+    for query in queries:
+        try:
+            data = get_json("https://lrc.red/search.json?" + urlencode({"q": query}))
+        except Exception:
+            continue
+        hits = data.get("hits") if isinstance(data, dict) else None
+        for hit in hits or []:
+            if not isinstance(hit, dict):
+                continue
+            isrc = str(hit.get("isrc") or "").strip()
+            if not isrc or isrc in seen:
+                continue
+            distance = _lyrics_hit_distance(
+                hit.get("artist") or "",
+                hit.get("title") or "",
+                artist,
+                title,
+                duration_s,
+                hit.get("duration") or 0,
+            )
+            if distance is None:
+                continue
+            seen.add(isrc)
+            candidates.append((distance, isrc))
+        if candidates:
+            break
+    candidates.sort(key=lambda item: item[0])
+    for _distance, isrc in candidates[:5]:
+        try:
+            text = get_text(f"https://lrc.red/s/{isrc}.lrc")
+        except Exception:
+            continue
+        lines, words = parse_lrcred_lrc(text)
+        if lines:
+            return LyricResult(lines=lines, words=words, source="lrc.red")
+    return LyricResult()
+
+
+def lookup_kugou(
+    artist: str,
+    title: str,
+    duration_s: int = 0,
+    get_json=None,
+) -> LyricResult:
+    """KRC-текст KuGou (пословная синхронизация) по совпавшему кандидату."""
+    from urllib.parse import urlencode
+
+    artist = str(artist or "").strip()
+    title = str(title or "").strip()
+    if not artist or not title:
+        return LyricResult()
+    get_json = get_json or _lyrics_json
+    keyword = f"{artist} - {clean_lyrics_title(title) or title}"
+    params = {
+        "ver": "1",
+        "man": "yes",
+        "client": "mobi",
+        "keyword": keyword,
+        "duration": str(int(duration_s) * 1000) if duration_s > 0 else "",
+        "hash": "",
+        "album_audio_id": "",
+    }
+    try:
+        data = get_json("https://lyrics.kugou.com/search?" + urlencode(params))
+    except Exception:
+        return LyricResult()
+    raw_candidates = data.get("candidates") if isinstance(data, dict) else None
+    candidates: list[tuple[float, int, dict]] = []
+    for candidate in raw_candidates or []:
+        if not isinstance(candidate, dict):
+            continue
+        duration_ms = candidate.get("duration") or 0
+        try:
+            candidate_duration = float(duration_ms) / 1000.0 if duration_ms else 0.0
+        except (TypeError, ValueError):
+            candidate_duration = 0.0
+        distance = _lyrics_hit_distance(
+            candidate.get("singer") or "",
+            candidate.get("song") or "",
+            artist,
+            title,
+            duration_s,
+            candidate_duration,
+        )
+        if distance is None:
+            continue
+        try:
+            score = int(candidate.get("score") or 0)
+        except (TypeError, ValueError):
+            score = 0
+        candidates.append((distance, -score, candidate))
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    for _distance, _neg_score, candidate in candidates[:3]:
+        lyric_id = candidate.get("id")
+        accesskey = candidate.get("accesskey")
+        if not lyric_id or not accesskey:
+            continue
+        download_params = {
+            "ver": "1",
+            "client": "mobi",
+            "id": str(lyric_id),
+            "accesskey": str(accesskey),
+            "fmt": "krc",
+            "charset": "utf8",
+        }
+        try:
+            payload = get_json(
+                "https://lyrics.kugou.com/download?" + urlencode(download_params)
+            )
+            content = payload.get("content") if isinstance(payload, dict) else ""
+            if not content:
+                continue
+            decoded = krc_decrypt(str(content))
+        except Exception:
+            continue
+        lines, words = parse_krc(decoded)
+        if not lines:
+            lines = parse_lrc(decoded)
+            words = []
+        if lines:
+            return LyricResult(lines=lines, words=words, source="kugou")
+    return LyricResult()
+
+
+def collect_lyrics(
+    artist: str,
+    title: str,
+    duration_s: int = 0,
+    allow_plain: bool = False,
+    words_only: bool = False,
+    lrclib_lookup=None,
+    lrcred_lookup=None,
+    kugou_lookup=None,
+    plain_lookup=None,
+) -> LyricResult:
+    """Текст из источников по приоритету: LRCLIB, затем lrc.red и KuGou.
+
+    Строчная синхронизация LRCLIB заменяется пословной от lrc.red/KuGou;
+    обычный текст берётся только если синхронизации нет и allow_plain=True.
+    words_only=True ищет только пословную версию (для апгрейда уже
+    показанного строчного текста от YouTube Music).
+    """
+    artist = str(artist or "").strip()
+    title = str(title or "").strip()
+    if not artist or not title:
+        return LyricResult()
+    lrclib_lookup = lrclib_lookup or (lambda a, t, d: lookup_lrclib(a, t, d))
+    lrcred_lookup = lrcred_lookup or (lambda a, t, d: lookup_lrcred(a, t, d))
+    kugou_lookup = kugou_lookup or (lambda a, t, d: lookup_kugou(a, t, d))
+    result = LyricResult()
+    if not words_only:
+        try:
+            base_lines = lrclib_lookup(artist, title, duration_s) or []
+        except Exception:
+            base_lines = []
+        if base_lines:
+            result = LyricResult(lines=list(base_lines), source="lrclib")
+    for lookup, name in ((lrcred_lookup, "lrc.red"), (kugou_lookup, "kugou")):
+        if result.words:
+            break
+        try:
+            found = lookup(artist, title, duration_s)
+        except Exception:
+            found = None
+        if not found or not found.lines:
+            continue
+        if found.words:
+            result = LyricResult(
+                lines=list(found.lines),
+                words=[list(line) for line in found.words],
+                source=found.source or name,
+            )
+            break
+        if not result.lines and not words_only:
+            result = LyricResult(
+                lines=list(found.lines),
+                words=[],
+                source=found.source or name,
+            )
+    if not result.lines and not words_only and allow_plain:
+        plain = ""
+        if plain_lookup is not None:
+            try:
+                plain = plain_lookup(artist, title, duration_s) or ""
+            except Exception:
+                plain = ""
+        else:
+            try:
+                plain = lookup_lrclib_plain(artist, title, duration_s) or ""
+            except Exception:
+                plain = ""
+            if not plain:
+                try:
+                    plain = lookup_lyrics_ovh(artist, title) or ""
+                except Exception:
+                    plain = ""
+        if plain:
+            result.plain = str(plain).strip()
+    return result
+
+
+def word_line_layout(
+    words: list[tuple[float, float, str]],
+) -> tuple[str, list[tuple[int, int, float, float]]]:
+    """Текст строки из пословных кусков и диапазоны символов для подсветки."""
+    raw = "".join(str(word[2]) for word in words)
+    stripped = raw.strip()
+    if not stripped:
+        return "", []
+    left = len(raw) - len(raw.lstrip())
+    right = len(raw.rstrip())
+    ranges: list[tuple[int, int, float, float]] = []
+    cursor = 0
+    for start_s, end_s, chunk in words:
+        chunk_text = str(chunk)
+        char_start, char_end = cursor, cursor + len(chunk_text)
+        cursor = char_end
+        visible_start = max(char_start, left)
+        visible_end = min(char_end, right)
+        if visible_end > visible_start:
+            ranges.append(
+                (
+                    visible_start - left,
+                    visible_end - left,
+                    float(start_s),
+                    float(end_s),
+                )
+            )
+    return stripped, ranges
+
+
+def lyrics_word_state(
+    ranges: list[tuple[int, int, float, float]], position_s: float
+) -> tuple[int, int]:
+    """Сколько кусков уже пропето и индекс текущего куска (-1, если пауза)."""
+    sung = 0
+    current = -1
+    for index, (_cs, _ce, start_s, end_s) in enumerate(ranges):
+        if position_s >= end_s:
+            sung += 1
+        elif position_s >= start_s:
+            current = index
+    return sung, current
 
 
 def has_network(timeout: float = 1.5) -> bool:
@@ -9588,9 +10080,9 @@ class WaveSourceWrapper:
 
 
 class LrcLibWorker(QThread):
-    """Ищет синхронизированный текст в LRCLIB."""
+    """Ищет текст: LRCLIB, затем lrc.red и KuGou (пословная синхронизация)."""
 
-    finished = pyqtSignal(object)  # (video_id, timed_lines, plain_text)
+    finished = pyqtSignal(object)  # (video_id, timed_lines, plain_text, words, source)
 
     def __init__(
         self,
@@ -9599,6 +10091,7 @@ class LrcLibWorker(QThread):
         title: str,
         duration_s: int,
         allow_plain: bool = False,
+        words_only: bool = False,
     ) -> None:
         super().__init__()
         self.video_id = video_id
@@ -9606,25 +10099,25 @@ class LrcLibWorker(QThread):
         self.title = title
         self.duration_s = duration_s
         self.allow_plain = allow_plain
+        self.words_only = words_only
 
     def run(self) -> None:
-        lines: list = []
-        plain = ""
-        try:
-            lines = lookup_lrclib(self.artist, self.title, self.duration_s)
-        except Exception:
-            lines = []
-        if not lines and self.allow_plain:
-            try:
-                plain = lookup_lrclib_plain(self.artist, self.title, self.duration_s)
-            except Exception:
-                plain = ""
-            if not plain:
-                try:
-                    plain = lookup_lyrics_ovh(self.artist, self.title)
-                except Exception:
-                    plain = ""
-        self.finished.emit((self.video_id, lines, plain))
+        result = collect_lyrics(
+            self.artist,
+            self.title,
+            self.duration_s,
+            allow_plain=self.allow_plain,
+            words_only=self.words_only,
+        )
+        self.finished.emit(
+            (
+                self.video_id,
+                result.lines,
+                result.plain,
+                result.words,
+                result.source,
+            )
+        )
 
 
 class WaveWorker(QThread):
@@ -12599,6 +13092,70 @@ def _is_physical_letter(event, letter: str) -> bool:
         return False
 
 
+class LyricsWordDelegate(QStyledItemDelegate):
+    """Активная строка пословного текста: пропето / текущее слово / ещё не спето."""
+
+    def __init__(self, screen) -> None:
+        owner = getattr(screen, "list_lyrics", None) or screen
+        super().__init__(owner)
+        self._screen = screen
+
+    def paint(self, painter, option, index) -> None:  # type: ignore[override]
+        screen = self._screen
+        row = index.row()
+        word_ranges = getattr(screen, "_word_ranges", [])
+        ranges = word_ranges[row] if 0 <= row < len(word_ranges) else []
+        if row != getattr(screen, "_active", -1) or not ranges:
+            super().paint(painter, option, index)
+            return
+        timed = getattr(screen, "_timed", [])
+        text = timed[row][1] if 0 <= row < len(timed) else ""
+        if not text:
+            super().paint(painter, option, index)
+            return
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        font = QFont(opt.font)
+        font.setBold(True)
+        pos_s = max(0, int(getattr(screen, "_last_position_ms", 0) or 0)) / 1000.0
+        colors = ("#ffffff", "#ff5c7a", "#8a8a94")
+        char_state = [2] * len(text)
+        for char_start, char_end, start_s, end_s in ranges:
+            if pos_s >= end_s:
+                state = 0
+            elif pos_s >= start_s:
+                state = 1
+            else:
+                state = 2
+            for char_index in range(max(0, char_start), min(len(text), char_end)):
+                char_state[char_index] = state
+        width = max(20.0, float(opt.rect.width() - 20))
+        doc = QTextDocument()
+        doc.setDocumentMargin(0)
+        doc.setDefaultFont(font)
+        doc.setTextWidth(width)
+        cursor = QTextCursor(doc)
+        index_char = 0
+        while index_char < len(text):
+            state = char_state[index_char]
+            end_char = index_char + 1
+            while end_char < len(text) and char_state[end_char] == state:
+                end_char += 1
+            text_format = QTextCharFormat()
+            text_format.setForeground(QColor(colors[state]))
+            text_format.setFont(font)
+            cursor.insertText(text[index_char:end_char], text_format)
+            index_char = end_char
+        painter.save()
+        painter.setClipRect(opt.rect)
+        painter.translate(opt.rect.left() + 10, opt.rect.top() + 7)
+        doc.drawContents(
+            painter,
+            QRectF(0, 0, width, max(1.0, float(opt.rect.height() - 14))),
+        )
+        painter.restore()
+
+
 class LyricsScreen(QWidget):
     """Экран с обложкой/видео, текстом песни и пульсирующим под музыку фоном."""
 
@@ -12624,6 +13181,11 @@ class LyricsScreen(QWidget):
         self._breath = 0.0
         self._envelope: list[float] = []
         self._timed: list[tuple[float, str]] = []
+        self._words: list[list[tuple[float, float, str]]] = []
+        self._word_ranges: list[list[tuple[int, int, float, float]]] = []
+        self._word_state: tuple[int, int] = (0, -1)
+        self._last_position_ms = -1
+        self._lyrics_credit_html = ""
         self._active = -1
         self._video_active = False
         self._video_stopping = False
@@ -13055,6 +13617,8 @@ class LyricsScreen(QWidget):
             QListWidget::item { padding:7px 10px; }
         """
         )
+        self._lyrics_delegate = LyricsWordDelegate(self)
+        self.list_lyrics.setItemDelegate(self._lyrics_delegate)
         # высоту видео и текста можно тянуть мышкой, как в MPC
         self.split_video = QSplitter(Qt.Orientation.Vertical)
         self.split_video.setChildrenCollapsible(False)
@@ -13070,6 +13634,18 @@ class LyricsScreen(QWidget):
         lay.addWidget(self.split_video, 1)
         self.split_video.setSizes([0, 1] if self._embedded else [300, 160])
 
+        self.lbl_lyrics_credit = QLabel("")
+        self.lbl_lyrics_credit.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_lyrics_credit.setOpenExternalLinks(True)
+        self.lbl_lyrics_credit.setStyleSheet("color:#666; font-size:10px;")
+        self.lbl_lyrics_credit.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        self.lbl_lyrics_credit.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextBrowserInteraction
+        )
+        self.lbl_lyrics_credit.hide()
+        lay.addWidget(self.lbl_lyrics_credit)
         self.lbl_empty = QLabel("Загружаю текст…")
         self.lbl_empty.setStyleSheet("color:#777; font-size:12px;")
         self.lbl_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -13162,14 +13738,36 @@ class LyricsScreen(QWidget):
         self.list_lyrics.addItem(item)
 
     def set_lyrics(
-        self, plain: str, timed: list[tuple[float, str]], message: str = ""
+        self,
+        plain: str,
+        timed: list[tuple[float, str]],
+        message: str = "",
+        words: Optional[list[list[tuple[float, float, str]]]] = None,
+        source: str = "",
     ) -> None:
-        self._timed = list(timed)
+        """Показывает текст; words - пословные тайминги, выровненные по строкам timed."""
+        self._words = [list(line) for line in (words or [])]
+        self._word_ranges = []
+        timed_lines: list[tuple[float, str]] = []
+        for index, item in enumerate(timed):
+            start_s, text = float(item[0]), str(item[1])
+            word_line = self._words[index] if index < len(self._words) else []
+            if word_line:
+                layout_text, ranges = word_line_layout(word_line)
+                if layout_text:
+                    text = layout_text
+                self._word_ranges.append(ranges)
+            else:
+                self._word_ranges.append([])
+            timed_lines.append((start_s, text))
+        self._timed = timed_lines
         self._active = -1
+        self._word_state = (0, -1)
+        self._last_position_ms = -1
         self.list_lyrics.clear()
         lines = (
-            [text for _, text in timed]
-            if timed
+            [text for _, text in self._timed]
+            if self._timed
             else [line for line in plain.splitlines() if line.strip()]
         )
         self._art_mode = not lines
@@ -13183,6 +13781,7 @@ class LyricsScreen(QWidget):
             self._fill_art_item()
             self.lbl_empty.setText(message or "")
             self.lbl_empty.hide()
+        self._set_lyrics_credit(source if lines else "")
         self.list_lyrics.scrollToTop()
         self._apply_mpv_subtitles()
         if self._video_active:
@@ -13194,7 +13793,38 @@ class LyricsScreen(QWidget):
         elif not self._text_enabled:
             self.list_lyrics.hide()
             self.lbl_empty.hide()
+        self._update_credit_visibility()
         self._sync_presence()
+
+    def _set_lyrics_credit(self, source: str) -> None:
+        """Подпись источника текста (lrc.red требует ссылку на сайт)."""
+        credit = {
+            "lrc.red": (
+                'Текст: <a href="https://lrc.red" style="color:#8a8a94; '
+                'text-decoration:none;">lrc.red</a>'
+            ),
+            "lrclib": (
+                'Текст: <a href="https://lrclib.net" style="color:#8a8a94; '
+                'text-decoration:none;">LRCLIB</a>'
+            ),
+            "kugou": "Текст: KuGou",
+        }.get(str(source or ""), "")
+        self._lyrics_credit_html = credit
+        label = self.__dict__.get("lbl_lyrics_credit")
+        if label is not None:
+            label.setText(credit)
+
+    def _update_credit_visibility(self) -> None:
+        label = self.__dict__.get("lbl_lyrics_credit")
+        if label is None:
+            return
+        show = bool(self.__dict__.get("_lyrics_credit_html", "")) and bool(
+            self.__dict__.get("_timed", [])
+        )
+        show = show and bool(self.__dict__.get("_text_enabled", False))
+        show = show and not bool(self.__dict__.get("_video_active", False))
+        show = show and not bool(self.__dict__.get("_video_loading", False))
+        label.setVisible(show)
 
     def set_envelope(self, envelope: list[float]) -> None:
         self._envelope = list(envelope or [])
@@ -13213,12 +13843,23 @@ class LyricsScreen(QWidget):
                 position = int(self._position())
             except Exception:
                 position = -1
+        self._last_position_ms = position
         lyric_changed = False
         if self._timed:
             index = active_lyric_index(self._timed, position)
             if index != self._active:
                 self._set_active(index)
                 lyric_changed = True
+            word_ranges = getattr(self, "_word_ranges", [])
+            if 0 <= index < len(word_ranges) and word_ranges[index]:
+                state = lyrics_word_state(word_ranges[index], max(0, position) / 1000.0)
+                if state != getattr(self, "_word_state", (0, -1)):
+                    self._word_state = state
+                    item = self.list_lyrics.item(index)
+                    if item is not None:
+                        self.list_lyrics.viewport().update(
+                            self.list_lyrics.visualItemRect(item)
+                        )
             # при видео текст песни не рисуем: только субтитры ролика (CC)
         if self._video_active or self._video_loading:
             return  # без пульсации, чтобы не мешать видео
@@ -13240,6 +13881,7 @@ class LyricsScreen(QWidget):
         self.update()
 
     def _set_active(self, index: int) -> None:
+        self._word_state = (0, -1)
         if 0 <= self._active < self.list_lyrics.count():
             item = self.list_lyrics.item(self._active)
             font = item.font()
@@ -13368,6 +14010,7 @@ class LyricsScreen(QWidget):
             self.list_lyrics.hide()
             self.lbl_empty.hide()
             self._set_lyrics_overlay(False)
+            self._update_credit_visibility()
             return
         if self._video_active:
             # При видео кнопка управляет только субтитрами самого ролика
@@ -13377,6 +14020,7 @@ class LyricsScreen(QWidget):
             self.list_lyrics.hide()
             self.lbl_empty.hide()
             self.lbl_subtitle.hide()
+            self._update_credit_visibility()
             return
         self._set_lyrics_overlay(False)
         self.list_lyrics.show()
@@ -13384,6 +14028,7 @@ class LyricsScreen(QWidget):
             self.lbl_empty.hide()
         else:
             self.lbl_empty.show()
+        self._update_credit_visibility()
         self._sync_presence()
         sizes = self.split_video.sizes()
         if len(sizes) == 2 and sizes[1] < 40:
@@ -14340,6 +14985,7 @@ class LyricsScreen(QWidget):
         # под новую геометрию видео, иначе они остаются на старом месте и
         # перекрывают видео после перехода к следующему треку/видео
         self._layout_video_overlays()
+        self._update_credit_visibility()
 
     def _normal_video_height(self) -> int:
         return 120 if self._embedded else 220
@@ -21377,16 +22023,27 @@ class MusicWidget(QMainWindow):
             return
         timed = data.get("timed", [])
         self._lyrics_screen.set_lyrics(data.get("plain", ""), timed)
-        if not timed:
-            # нет таймингов - ищем синхронизированный текст в LRCLIB
+        if timed:
+            # Уже есть строчная синхронизация (YouTube Music): ищем только
+            # пословную в lrc.red/KuGou, строчную не трогаем, если не нашли.
+            self._start_lrclib(self.current_song, words_only=True)
+        else:
+            # Нет таймингов - ищем синхронизированный текст в LRCLIB и запасных.
             self._start_lrclib(self.current_song)
 
-    def _start_lrclib(self, song: Song, allow_plain: bool = False) -> None:
+    def _start_lrclib(
+        self, song: Song, allow_plain: bool = False, words_only: bool = False
+    ) -> None:
         if not song.artists or not song.title:
             return
         duration_s = duration_to_ms(song.duration) // 1000
         self._lrclib_worker = LrcLibWorker(
-            song.video_id, song.artists, song.title, duration_s, allow_plain=allow_plain
+            song.video_id,
+            song.artists,
+            song.title,
+            duration_s,
+            allow_plain=allow_plain,
+            words_only=words_only,
         )
         self._lrclib_worker.finished.connect(self._on_lrclib_loaded)
         self._track_worker(self._lrclib_worker)
@@ -21395,6 +22052,8 @@ class MusicWidget(QMainWindow):
     def _on_lrclib_loaded(self, result) -> None:
         video_id, lines = result[0], result[1]
         plain_fallback = result[2] if len(result) > 2 else ""
+        words = result[3] if len(result) > 3 else []
+        source = result[4] if len(result) > 4 else ""
         if (
             self.current_song is None
             or self.current_song.video_id != video_id
@@ -21403,8 +22062,13 @@ class MusicWidget(QMainWindow):
             return
         if lines:
             plain = "\n".join(text for _, text in lines)
-            self._lyrics_screen.set_lyrics(plain, lines)
-            log_video(f"lrclib synced lyrics: {len(lines)} lines")
+            self._lyrics_screen.set_lyrics(
+                plain, lines, words=words or None, source=source
+            )
+            log_video(
+                f"lyrics synced ({source or 'unknown'}): {len(lines)} lines, "
+                f"word_sync={bool(words)}"
+            )
         elif plain_fallback:
             self._lyrics_screen.set_lyrics(plain_fallback, [])
             log_video("lyrics plain fallback shown")
