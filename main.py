@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 import os
+import datetime
 import queue
 import hashlib
 import threading
@@ -596,6 +597,136 @@ def summarize_listening(rows, now=None) -> dict:
         "by_weekday_ms": by_weekday_ms,
         "sources": sources,
     }
+
+
+def parse_event_moment(value) -> "datetime.datetime | None":
+    """ISO-метка события журнала -> datetime; нечитаемая строка -> None."""
+    import datetime
+
+    try:
+        return datetime.datetime.fromisoformat(str(value or ""))
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_date(value):
+    """date | datetime | ISO-строка -> date (или None)."""
+    import datetime
+
+    if value is None:
+        return None
+    if isinstance(value, datetime.datetime):
+        return value.date()
+    if isinstance(value, datetime.date):
+        return value
+    try:
+        return datetime.date.fromisoformat(str(value)[:10])
+    except ValueError:
+        return None
+
+
+def filter_listening_rows(rows, start_date=None, end_date=None) -> list[dict]:
+    """Отбирает прослушивания по включительному диапазону дат.
+
+    Строки с нечитаемой датой при заданном диапазоне отбрасываются; без границ
+    возвращаются все строки (их всё равно отфильтрует summarize_listening).
+    """
+    rows = [row for row in (rows or []) if isinstance(row, dict)]
+    start = _as_date(start_date)
+    end = _as_date(end_date)
+    if start is not None and end is not None and start > end:
+        start, end = end, start
+    if start is None and end is None:
+        return rows
+    out: list[dict] = []
+    for row in rows:
+        moment = parse_event_moment(row.get("created_at"))
+        if moment is None:
+            continue
+        moment_date = moment.date()
+        if start is not None and moment_date < start:
+            continue
+        if end is not None and moment_date > end:
+            continue
+        out.append(row)
+    return out
+
+
+def listening_date_bounds(rows) -> tuple:
+    """Самый ранний и самый поздний день прослушиваний: (date|None, date|None)."""
+    dates = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        moment = parse_event_moment(row.get("created_at"))
+        if moment is not None:
+            dates.append(moment.date())
+    if not dates:
+        return None, None
+    return min(dates), max(dates)
+
+
+def summarize_artist(rows, artist: str) -> dict:
+    """Карточка артиста по строкам прослушиваний: первое прослушивание,
+    всего времени/прослушиваний, уникальные треки и самый частый трек."""
+    key = str(artist or "").strip().casefold()
+    plays = 0
+    total_ms = 0
+    first_at = None
+    last_at = None
+    tracks: dict[str, list[int]] = {}
+    spellings: dict[str, int] = {}
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        display = str(row.get("artist") or "").strip()
+        if not display or display.casefold() != key:
+            continue
+        moment = parse_event_moment(row.get("created_at"))
+        if moment is None:
+            continue
+        played_ms = max(0, int(row.get("played_ms") or 0))
+        plays += 1
+        total_ms += played_ms
+        if first_at is None or moment < first_at:
+            first_at = moment
+        if last_at is None or moment > last_at:
+            last_at = moment
+        spellings[display] = spellings.get(display, 0) + 1
+        title = str(row.get("title") or "").strip() or str(row.get("track_id") or "—")
+        agg = tracks.setdefault(title, [0, 0])
+        agg[0] += 1
+        agg[1] += played_ms
+    if spellings:
+        display_name = sorted(spellings.items(), key=lambda item: (-item[1], item[0]))[
+            0
+        ][0]
+    else:
+        display_name = str(artist or "").strip() or "—"
+    ordered = sorted(
+        ((title, counts[0], counts[1]) for title, counts in tracks.items()),
+        key=lambda item: (-item[1], -item[2], item[0]),
+    )
+    return {
+        "artist": display_name,
+        "plays": plays,
+        "total_ms": total_ms,
+        "first_at": first_at,
+        "last_at": last_at,
+        "unique_tracks": len(tracks),
+        "top_track": ordered[0] if ordered else None,
+        "tracks": ordered[:10],
+    }
+
+
+def format_event_date(moment) -> str:
+    """datetime -> «21.12.2026» (для карточки артиста)."""
+    if moment is None:
+        return "—"
+    try:
+        return moment.strftime("%d.%m.%Y")
+    except (AttributeError, ValueError):
+        return "—"
 
 
 class EventLog:
@@ -16307,29 +16438,252 @@ def build_recap_card(summary: dict, out_path) -> Path:
     return out
 
 
-class StatsDialog(QDialog):
-    """Статистика прослушиваний из журнала events.db."""
+class ArtistStatsDialog(QDialog):
+    """Карточка артиста: когда впервые слушали, сколько всего и любимый трек."""
 
-    def __init__(self, summary: dict, parent=None) -> None:
+    def __init__(
+        self,
+        stats: dict,
+        parent=None,
+        lifetime: dict | None = None,
+        period_label: str = "",
+    ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Статистика прослушивания")
-        self.resize(560, 640)
         from PyQt6.QtWidgets import (
-            QFileDialog,
             QHeaderView,
-            QLabel,
-            QMessageBox,
             QPushButton,
             QTableWidget,
             QTableWidgetItem,
             QVBoxLayout,
         )
 
-        self._summary = summary
+        base = lifetime or stats
+        self.setWindowTitle(f"Артист: {base.get('artist', '—')}")
+        self.resize(520, 420)
         layout = QVBoxLayout(self)
+        title = QLabel(str(base.get("artist", "—")))
+        title.setStyleSheet("font-size: 16px; font-weight: 600;")
+        layout.addWidget(title)
+
+        for line in (
+            f"Впервые прослушан: {format_event_date(base.get('first_at'))}",
+            f"Всего: {base.get('plays', 0)} прослушиваний"
+            f" · {format_listening_minutes(base.get('total_ms', 0))}"
+            f" · треков: {base.get('unique_tracks', 0)}",
+        ):
+            layout.addWidget(QLabel(line))
+
+        top = base.get("top_track")
+        if top:
+            top_title, top_plays, top_ms = top
+            top_line = (
+                f"Самый частый трек: {top_title} — {top_plays} прослушиваний"
+                f" · {format_listening_minutes(top_ms)}"
+            )
+        else:
+            top_line = "Самый частый трек: —"
+        layout.addWidget(QLabel(top_line))
+
+        if stats is not base and (
+            stats.get("plays", 0),
+            stats.get("total_ms", 0),
+        ) != (base.get("plays", 0), base.get("total_ms", 0)):
+            suffix = f" ({period_label})" if period_label else ""
+            layout.addWidget(
+                QLabel(
+                    f"За выбранный период{suffix}: {stats.get('plays', 0)}"
+                    f" · {format_listening_minutes(stats.get('total_ms', 0))}"
+                )
+            )
+
+        layout.addWidget(QLabel("Топ треков артиста"))
+        tracks = base.get("tracks") or []
+        widget = QTableWidget(len(tracks), 3)
+        widget.setHorizontalHeaderLabels(["Трек", "Прослушиваний", "Время"])
+        widget.verticalHeader().setVisible(False)
+        for r, (track_title, plays, ms) in enumerate(tracks):
+            widget.setItem(r, 0, QTableWidgetItem(str(track_title)))
+            widget.setItem(r, 1, QTableWidgetItem(str(plays)))
+            widget.setItem(r, 2, QTableWidgetItem(format_listening_minutes(ms)))
+        widget.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        widget.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        layout.addWidget(widget)
+
+        close_btn = QPushButton("Закрыть")
+        close_btn.clicked.connect(self.accept)
+        layout.addWidget(close_btn)
+
+
+class StatsDialog(QDialog):
+    """Статистика прослушиваний из журнала events.db с выбором периода."""
+
+    RANGE_PRESETS = [
+        ("Всё время", "all"),
+        ("Последние 7 дней", "7"),
+        ("Последние 30 дней", "30"),
+        ("Последние 90 дней", "90"),
+        ("Этот год", "year"),
+        ("Произвольный период", "custom"),
+    ]
+
+    def __init__(self, rows, parent=None, now=None) -> None:
+        super().__init__(parent)
+        import datetime
+
+        from PyQt6.QtCore import QDate
+        from PyQt6.QtWidgets import QDateEdit
+
+        self.setWindowTitle("Статистика прослушивания")
+        self.resize(640, 760)
+        self._rows = [dict(row) for row in (rows or []) if isinstance(row, dict)]
+        self._now = now or datetime.datetime.now()
+        self._today = self._now.date()
+        min_date, max_date = listening_date_bounds(self._rows)
+        self._min_date = min_date or self._today
+        self._max_date = max_date or self._today
+        self._filtered_rows = list(self._rows)
+        self._summary = summarize_listening(self._rows, now=self._now)
+        self._all_summary = self._summary
+
+        layout = QVBoxLayout(self)
+        controls = QHBoxLayout()
+        controls.addWidget(QLabel("Период:"))
+        self.range_combo = QComboBox()
+        for label, key in self.RANGE_PRESETS:
+            self.range_combo.addItem(label, key)
+        controls.addWidget(self.range_combo)
+        self.date_from = QDateEdit()
+        self.date_to = QDateEdit()
+        min_qdate = QDate(1970, 1, 1)
+        max_qdate = QDate(self._today.year + 1, 12, 31)
+
+        def to_qdate(value):
+            return QDate(value.year, value.month, value.day)
+
+        for edit in (self.date_from, self.date_to):
+            edit.setCalendarPopup(True)
+            edit.setDisplayFormat("dd.MM.yyyy")
+            edit.setDateRange(min_qdate, max_qdate)
+        self.date_from.setDate(to_qdate(self._min_date))
+        self.date_to.setDate(to_qdate(self._max_date))
+        self.date_from.setEnabled(False)
+        self.date_to.setEnabled(False)
+        controls.addWidget(self.date_from)
+        controls.addWidget(QLabel("—"))
+        controls.addWidget(self.date_to)
+        controls.addStretch(1)
+        layout.addLayout(controls)
+
+        self._content = QWidget(self)
+        self._content_layout = QVBoxLayout(self._content)
+        self._content_layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self._content, 1)
+
+        self.range_combo.currentIndexChanged.connect(self._on_range_changed)
+        self.date_from.dateChanged.connect(self._on_custom_date_changed)
+        self.date_to.dateChanged.connect(self._on_custom_date_changed)
+        self._on_range_changed()
+
+    def _range_key(self) -> str:
+        return str(self.range_combo.currentData() or "all")
+
+    def _preset_dates(self, key: str):
+        import datetime
+
+        today = self._today
+        if key == "all":
+            return self._min_date, self._max_date
+        if key == "7":
+            return today - datetime.timedelta(days=6), today
+        if key == "30":
+            return today - datetime.timedelta(days=29), today
+        if key == "90":
+            return today - datetime.timedelta(days=89), today
+        if key == "year":
+            return datetime.date(today.year, 1, 1), today
+        return None, None
+
+    def _current_dates(self):
+        key = self._range_key()
+        if key == "custom":
+            start = self.date_from.date().toPyDate()
+            end = self.date_to.date().toPyDate()
+            if start > end:
+                start, end = end, start
+            return start, end
+        return self._preset_dates(key)
+
+    def _range_label(self) -> str:
+        key = self._range_key()
+        if key == "all":
+            return "всё время"
+        if key == "year":
+            return "этот год"
+        start, end = self._current_dates()
+        if start is None or end is None:
+            return ""
+        return f"{start.strftime('%d.%m.%Y')} — {end.strftime('%d.%m.%Y')}"
+
+    def _on_range_changed(self, *_args) -> None:
+        from PyQt6.QtCore import QDate
+
+        key = self._range_key()
+        if key != "custom":
+            start, end = self._preset_dates(key)
+            start = start or self._min_date
+            end = end or self._max_date
+            if start > end:
+                start = end
+            for edit, value in ((self.date_from, start), (self.date_to, end)):
+                edit.blockSignals(True)
+                edit.setDate(QDate(value.year, value.month, value.day))
+                edit.blockSignals(False)
+        custom = key == "custom"
+        self.date_from.setEnabled(custom)
+        self.date_to.setEnabled(custom)
+        self._rebuild()
+
+    def _on_custom_date_changed(self, *_args) -> None:
+        if self._range_key() == "custom":
+            self._rebuild()
+
+    def _make_table(self, title: str, headers: list[str], data_rows) -> object:
+        from PyQt6.QtWidgets import (
+            QHeaderView,
+            QTableWidget,
+            QTableWidgetItem,
+        )
+
+        self._content_layout.addWidget(QLabel(title))
+        widget = QTableWidget(len(data_rows), len(headers))
+        widget.setHorizontalHeaderLabels(headers)
+        widget.verticalHeader().setVisible(False)
+        for r, row in enumerate(data_rows):
+            for c, value in enumerate(row):
+                widget.setItem(r, c, QTableWidgetItem(str(value)))
+        widget.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        widget.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self._content_layout.addWidget(widget)
+        return widget
+
+    def _rebuild(self) -> None:
+        from PyQt6.QtWidgets import QPushButton
+
+        while self._content_layout.count():
+            item = self._content_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        start, end = self._current_dates()
+        filtered = filter_listening_rows(self._rows, start, end)
+        summary = summarize_listening(filtered, now=self._now)
+        self._filtered_rows = filtered
+        self._summary = summary
+        key = self._range_key()
+        label = self._range_label()
         completions = summary.get("completions", {})
-        layout.addWidget(
-            QLabel(
+        if key == "all":
+            header = (
                 f"Всего прослушиваний: {summary.get('plays', 0)}"
                 f" · Время: {format_listening_minutes(summary.get('total_ms', 0))}\n"
                 f"За 7 дней: {summary.get('last7_plays', 0)}"
@@ -16340,23 +16694,19 @@ class StatsDialog(QDialog):
                 f" · Частично: {completions.get('play', 0)}"
                 f" · Пропущено: {completions.get('skip', 0)}"
             )
-        )
-
-        def table(title, headers, data_rows):
-            layout.addWidget(QLabel(title))
-            widget = QTableWidget(len(data_rows), len(headers))
-            widget.setHorizontalHeaderLabels(headers)
-            widget.verticalHeader().setVisible(False)
-            for r, row in enumerate(data_rows):
-                for c, value in enumerate(row):
-                    widget.setItem(r, c, QTableWidgetItem(str(value)))
-            widget.horizontalHeader().setSectionResizeMode(
-                QHeaderView.ResizeMode.Stretch
+        else:
+            header = (
+                f"За период ({label}): прослушиваний {summary.get('plays', 0)}"
+                f" · время {format_listening_minutes(summary.get('total_ms', 0))}\n"
+                f"Полностью: {completions.get('complete', 0)}"
+                f" · Частично: {completions.get('play', 0)}"
+                f" · Пропущено: {completions.get('skip', 0)}"
             )
-            widget.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-            layout.addWidget(widget)
+        header_label = QLabel(header)
+        header_label.setWordWrap(True)
+        self._content_layout.addWidget(header_label)
 
-        table(
+        self._artists_table = self._make_table(
             "Топ артистов по времени",
             ["Артист", "Прослушиваний", "Время"],
             [
@@ -16364,7 +16714,18 @@ class StatsDialog(QDialog):
                 for name, plays, ms in summary.get("top_artists_by_time", [])
             ],
         )
-        table(
+        self._artists_table.cellDoubleClicked.connect(self._on_artist_row_activated)
+        hint = QLabel(
+            "Двойной клик по артисту — карточка: когда впервые слушали, "
+            "сколько всего и самый частый трек."
+        )
+        hint.setWordWrap(True)
+        self._content_layout.addWidget(hint)
+        artist_btn = QPushButton("Карточка выбранного артиста")
+        artist_btn.clicked.connect(self._open_selected_artist)
+        self._content_layout.addWidget(artist_btn)
+
+        self._make_table(
             "Топ треков",
             ["Трек", "Артист", "Прослушиваний", "Время"],
             [
@@ -16378,11 +16739,13 @@ class StatsDialog(QDialog):
             f"{name} {format_listening_minutes(ms)}"
             for name, ms in zip(weekday_names, summary.get("by_weekday_ms", []))
         )
-        layout.addWidget(QLabel(f"По дням недели: {weekday_text}"))
+        weekday_label = QLabel(f"По дням недели: {weekday_text}")
+        weekday_label.setWordWrap(True)
+        self._content_layout.addWidget(weekday_label)
         by_hour = summary.get("by_hour_ms", [])
         if by_hour and max(by_hour) > 0:
             peak = max(range(24), key=lambda h: by_hour[h])
-            layout.addWidget(
+            self._content_layout.addWidget(
                 QLabel(
                     f"Чаще всего слушаете в {peak:02d}:00"
                     f" ({format_listening_minutes(by_hour[peak])})"
@@ -16390,6 +16753,8 @@ class StatsDialog(QDialog):
             )
 
         def save_card() -> None:
+            from PyQt6.QtWidgets import QFileDialog, QMessageBox
+
             default = str(Path.home() / "Documents" / "EngineX-Recap.png")
             chosen, _ = QFileDialog.getSaveFileName(
                 self, "Сохранить карточку года", default, "PNG (*.png)"
@@ -16397,7 +16762,7 @@ class StatsDialog(QDialog):
             if not chosen:
                 return
             try:
-                out = build_recap_card(self._summary, chosen)
+                out = build_recap_card(self._all_summary, chosen)
             except Exception as exc:
                 QMessageBox.critical(self, "Карточка года", str(exc))
                 return
@@ -16405,7 +16770,28 @@ class StatsDialog(QDialog):
 
         card_btn = QPushButton("Карточка года (PNG)")
         card_btn.clicked.connect(save_card)
-        layout.addWidget(card_btn)
+        self._content_layout.addWidget(card_btn)
+        self._content_layout.addStretch(1)
+
+    def _on_artist_row_activated(self, row: int, _column: int = 0) -> None:
+        artists = self._summary.get("top_artists_by_time", [])
+        if 0 <= row < len(artists):
+            self._open_artist_card(artists[row][0])
+
+    def _open_selected_artist(self) -> None:
+        table = getattr(self, "_artists_table", None)
+        row = table.currentRow() if table is not None else -1
+        if row >= 0:
+            self._on_artist_row_activated(row)
+
+    def _open_artist_card(self, artist: str) -> None:
+        if not artist:
+            return
+        lifetime = summarize_artist(self._rows, artist)
+        period = summarize_artist(self._filtered_rows, artist)
+        label = "" if self._range_key() == "all" else self._range_label()
+        dialog = ArtistStatsDialog(period, self, lifetime=lifetime, period_label=label)
+        dialog.exec()
 
 
 class MpvCalibrationDialog(QDialog):
@@ -22429,8 +22815,8 @@ class MusicWidget(QMainWindow):
         self.lbl_status.setText(f"Плейлист {playlist_id}: {len(payload)} треков")
 
     def _show_stats(self) -> None:
-        summary = summarize_listening(self._events.listening_rows())
-        StatsDialog(summary, self).exec()
+        rows = self._events.listening_rows()
+        StatsDialog(rows, self).exec()
 
     def _show_disliked(self) -> None:
         self._set_view("library")
