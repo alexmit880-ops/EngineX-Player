@@ -294,6 +294,126 @@ def duration_to_ms(text: str) -> int:
     return seconds * 1000
 
 
+LONG_RESUME_MIN_MS = 600_000  # от 10 минут: подкасты, длинные треки/видео
+LONG_RESUME_MIN_POS_MS = 20_000  # раньше 20 с продолжать незачем
+LONG_RESUME_TAIL_MS = 45_000  # последние 45 с — дослушано, начинать заново
+LONG_RESUME_MAX_AGE_S = 180 * 24 * 3600
+LONG_RESUME_MAX_ENTRIES = 200
+
+
+def long_resume_key(song) -> str:
+    """Ключ позиции длинного трека; '' — возобновление не применимо."""
+    if song is None:
+        return ""
+    if getattr(song, "source", "") in ("audiokniga", "radio"):
+        return ""
+    video_id = str(getattr(song, "video_id", "") or "")
+    if video_id.startswith(("tv:", "radio:", "channel:", "akbook:")):
+        return ""
+    return str(getattr(song, "track_id", "") or "") or (
+        f"{getattr(song, 'source', '')}:{video_id}" if video_id else ""
+    )
+
+
+def long_resume_duration_ms(song, duration_ms: int = 0) -> int:
+    """Длительность из аргумента или из строки длительности трека."""
+    known = int(duration_ms or 0)
+    if known > 0:
+        return known
+    return duration_to_ms(str(getattr(song, "duration", "") or ""))
+
+
+def is_long_resume_track(song, duration_ms: int = 0) -> bool:
+    """True для записи от 10 минут, которой положено возобновление."""
+    return bool(long_resume_key(song)) and (
+        long_resume_duration_ms(song, duration_ms) >= LONG_RESUME_MIN_MS
+    )
+
+
+def parse_long_resume(text) -> dict:
+    """{ключ: [позиция_мс, длительность_мс, метка]} из JSON настроек."""
+    try:
+        data = json.loads(str(text or ""))
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for key, value in data.items():
+        if not isinstance(value, (list, tuple)) or len(value) < 1:
+            continue
+        try:
+            position = max(0, int(value[0]))
+            duration = max(0, int(value[1])) if len(value) > 1 else 0
+            stamp = int(value[2]) if len(value) > 2 else 0
+        except (TypeError, ValueError):
+            continue
+        out[str(key)] = [position, duration, stamp]
+    return out
+
+
+def long_resume_update(
+    progress, key: str, position_ms: int, duration_ms: int = 0, stamp=None
+) -> dict:
+    """Обновляет карту позиций; позиция в хвосте или <20 с — запись удаляется."""
+    out = (
+        parse_long_resume(json.dumps(progress or {}))
+        if not isinstance(progress, dict)
+        else {str(k): list(v) for k, v in (progress or {}).items()}
+    )
+    position = max(0, int(position_ms or 0))
+    duration = max(0, int(duration_ms or 0))
+    if not key:
+        return out
+    if position < LONG_RESUME_MIN_POS_MS or (
+        duration > 0 and position >= duration - LONG_RESUME_TAIL_MS
+    ):
+        out.pop(key, None)
+        return out
+    now = int(time.time()) if stamp is None else int(stamp)
+    out[key] = [position, duration, now]
+    # чистка по возрасту и по числу записей (самые свежие остаются)
+    out = {
+        k: v
+        for k, v in out.items()
+        if not v[2] or now - int(v[2]) <= LONG_RESUME_MAX_AGE_S
+    }
+    if len(out) > LONG_RESUME_MAX_ENTRIES:
+        out = dict(
+            sorted(out.items(), key=lambda item: int(item[1][2] or 0))[
+                -LONG_RESUME_MAX_ENTRIES:
+            ]
+        )
+    return out
+
+
+def long_resume_for(progress, key: str, duration_ms: int = 0, now=None) -> int:
+    """Сохранённая позиция для ключа или 0 (устарела/длительность не совпала)."""
+    entry = (progress or {}).get(key) if isinstance(progress, dict) else None
+    if not entry:
+        return 0
+    try:
+        position = int(entry[0])
+        stored_duration = int(entry[1]) if len(entry) > 1 else 0
+        stamp = int(entry[2]) if len(entry) > 2 else 0
+    except (TypeError, ValueError, IndexError):
+        return 0
+    moment = int(time.time()) if now is None else int(now)
+    if stamp and moment - stamp > LONG_RESUME_MAX_AGE_S:
+        return 0
+    if position < LONG_RESUME_MIN_POS_MS:
+        return 0
+    current = int(duration_ms or 0)
+    reference = current or stored_duration
+    if reference > 0 and position >= reference - LONG_RESUME_TAIL_MS:
+        return 0
+    if current > 0 and stored_duration > 0:
+        # другая версия записи: длительности разошлись больше чем на 10 с
+        if abs(current - stored_duration) > 10_000:
+            return 0
+    return position
+
+
 @dataclass
 class Song:
     video_id: str
@@ -17764,6 +17884,12 @@ class MusicWidget(QMainWindow):
         self._play_event_id = 0
         self._play_log_song: Optional[Song] = None
         self._user_switched = False
+        # возобновление длинных записей (>=10 мин) с места остановки
+        self._long_resume_pending_ms = 0
+        self._long_resume_timer = QTimer(self)
+        self._long_resume_timer.setInterval(20_000)
+        self._long_resume_timer.timeout.connect(self._save_long_resume_periodic)
+        self._long_resume_timer.start()
         # короткое описание текущего трека прямо в нижней панели
         self._inline_info = InfoLookup(self)
         self._inline_info.finished.connect(self._on_inline_info)
@@ -20112,6 +20238,7 @@ class MusicWidget(QMainWindow):
                 headers,
                 live=song.source == "radio",
             )
+            self._apply_resume_to_screen()  # длинная запись — с сохранённой секунды
             if audio_url:
                 self._prefetch_alt_audio(song, audio_url)
             self._mark_playing_kind(
@@ -20123,6 +20250,7 @@ class MusicWidget(QMainWindow):
             return True
         source = audio_url or video_url
         if source and self.player.play_stream(source, headers):
+            self._schedule_long_resume_seek(song)
             if audio_url:
                 self._prefetch_alt_audio(song, audio_url)
             self._current_file = source
@@ -20316,6 +20444,120 @@ class MusicWidget(QMainWindow):
         )
         self.settings.setValue("ak_progress", json.dumps(prog, ensure_ascii=False))
         self._schedule_library_sync()
+
+    def _long_resume_map(self) -> dict:
+        return parse_long_resume(str(self.settings.value("long_resume", "") or ""))
+
+    def _long_resume_duration(self, song, duration_ms: int = 0) -> int:
+        known = int(duration_ms or 0)
+        if known > 0:
+            return known
+        try:
+            known = int(self.player.duration_ms() or 0)
+        except Exception:
+            known = 0
+        if known <= 0:
+            # видео: длительность знает экран (mpv или Qt-плеер), не аудио-плеер
+            screen = getattr(self, "_lyrics_screen", None)
+            mpv = getattr(screen, "_mpv", None) if screen is not None else None
+            if mpv is not None:
+                with contextlib.suppress(Exception):
+                    known = int(mpv.duration_ms() or 0)
+            if known <= 0 and screen is not None:
+                qt_player = getattr(screen, "_player", None)
+                if qt_player is not None:
+                    with contextlib.suppress(Exception):
+                        known = int(qt_player.duration() or 0)
+        return long_resume_duration_ms(song, known)
+
+    def _save_long_resume(
+        self, song, position_ms: int, duration_ms: int = 0, *, clear: bool = False
+    ) -> None:
+        """Запоминает позицию длинной записи (или удаляет при clear/хвосте)."""
+        key = long_resume_key(song)
+        duration = self._long_resume_duration(song, duration_ms)
+        if not key or not is_long_resume_track(song, duration):
+            return
+        progress = self._long_resume_map()
+        if clear:
+            progress.pop(key, None)
+        else:
+            progress = long_resume_update(progress, key, position_ms, duration)
+        self.settings.setValue("long_resume", json.dumps(progress, ensure_ascii=False))
+
+    def _long_resume_position_for(self, song) -> int:
+        """Позиция для старта: сверяемся только с длительностью самого трека.
+
+        Длительность плеера/экрана в момент lookup ещё от прошлого трека, а у
+        локального видео длительность в Song пуста — тогда верим сохранённой
+        (запись туда попала только если запись была >= 10 минут).
+        """
+        key = long_resume_key(song)
+        if not key:
+            return 0
+        duration = duration_to_ms(str(getattr(song, "duration", "") or ""))
+        if 0 < duration < LONG_RESUME_MIN_MS:
+            return 0
+        return long_resume_for(self._long_resume_map(), key, duration)
+
+    def _current_position_ms(self) -> int:
+        """Абсолютная позиция текущего воспроизведения (аудио, mpv или Qt-видео)."""
+        try:
+            screen = getattr(self, "_lyrics_screen", None)
+            if getattr(self, "_video_active", False) and screen is not None:
+                getter = getattr(screen, "_video_position_ms", None)
+                if getter is not None:
+                    return max(0, int(getter() or 0))
+            return max(0, int(self.player.position_ms() or 0))
+        except Exception:
+            return 0
+
+    def _save_current_local_video_resume(self) -> None:
+        """Локальное видео не идёт через журнал: запоминаем экранную позицию сами."""
+        song = getattr(self, "current_song", None)
+        if song is not None and str(getattr(song, "video_id", "")).startswith(
+            "localvideo:"
+        ):
+            self._save_long_resume(song, self._current_position_ms())
+
+    def _save_long_resume_periodic(self) -> None:
+        """Каждые 20 с: позиция длинного трека переживёт даже закрытие окна."""
+        song = getattr(self, "current_song", None)
+        if song is None or not is_long_resume_track(
+            song, self._long_resume_duration(song)
+        ):
+            return
+        self._save_long_resume(song, self._current_position_ms())
+
+    def _apply_long_resume_audio(self) -> int:
+        """Перематывает аудио-плеер на сохранённую позицию. Возвращает позицию или 0."""
+        pending = int(self.__dict__.get("_long_resume_pending_ms", 0) or 0)
+        if not pending:
+            pending = int(self.__dict__.get("_resume_position_ms", 0) or 0)
+        if not pending or getattr(self, "current_song", None) is None:
+            return 0
+        try:
+            self.player.seek(pending / 1000.0)
+        except Exception:
+            return 0
+        self._long_resume_pending_ms = 0
+        if int(self.__dict__.get("_resume_position_ms", 0) or 0) == pending:
+            self._resume_position_ms = 0
+        return pending
+
+    def _schedule_long_resume_seek(self, song) -> None:
+        """Отложенный seek для потокового старта (плеер ещё не открылся)."""
+        video_id = str(getattr(song, "video_id", "") or "")
+
+        def _seek() -> None:
+            current = getattr(self, "current_song", None)
+            if not current or str(getattr(current, "video_id", "")) != video_id:
+                return
+            if getattr(self, "_video_active", False):
+                return  # видео применит позицию сам через _pending_seek_ms
+            self._apply_long_resume_audio()
+
+        QTimer.singleShot(1200, _seek)
 
     def _ak_show_list(self, title: str, songs: list) -> None:
         self.books_panel.setVisible(False)
@@ -20564,6 +20806,7 @@ class MusicWidget(QMainWindow):
         # ручной запуск: даём загрузке и потоку ещё один шанс
         self._resume_position_ms = 0  # позиция прошлого трека новому не нужна
         self._resume_paused = False
+        self._long_resume_pending_ms = 0
         self._dl_retry_tried.discard(song.video_id)
         self._direct_fallback_tried.discard(song.video_id)
         self._finish_play_log()
@@ -20738,6 +20981,14 @@ class MusicWidget(QMainWindow):
                             self.player.seek(target)
 
                 QTimer.singleShot(800, _seek_resume)
+        # длинные записи продолжаем с места остановки (аудио применит seek при
+        # старте файла/потока, видео — через _pending_seek_ms экрана)
+        resume_ms = self._long_resume_position_for(song)
+        if resume_ms:
+            self._resume_position_ms = resume_ms
+            self._long_resume_pending_ms = resume_ms
+            log_video(f"long resume: {song.video_id} at {resume_ms} ms")
+            self._schedule_long_resume_seek(song)
         self._scrobble_now_playing(song)
         self._maybe_fetch_ryd(song)
 
@@ -20756,6 +21007,7 @@ class MusicWidget(QMainWindow):
             duration_ms_total = duration
             played_ms = duration
             self._events.finish(self._play_event_id, duration, "complete")
+            self._save_long_resume(self._play_log_song, 0, duration, clear=True)
             self._wave_feedback("complete")
         else:
             played = 0
@@ -20784,6 +21036,7 @@ class MusicWidget(QMainWindow):
                 self._play_log_song, played_ms / 1000.0, duration_ms_total / 1000.0
             )
             self._save_ak_progress(self._play_log_song, played_ms)
+            self._save_long_resume(self._play_log_song, played_ms, duration_ms_total)
         self._user_switched = False
         self._play_event_id = 0
         self._play_log_song = None
@@ -20802,6 +21055,7 @@ class MusicWidget(QMainWindow):
     def _start_audio(self, song: Song) -> None:
         if song.source in ("radio", "url", "audiokniga") and song.source_url:
             if self.player.play_stream(song.source_url):
+                self._schedule_long_resume_seek(song)
                 self._current_file = song.source_url
                 self._set_play_icon(True)
                 self.lbl_status.setText(
@@ -20896,7 +21150,12 @@ class MusicWidget(QMainWindow):
             return
         if self.player.play_file(path):
             self._set_play_icon(True)
-            self.lbl_status.setText("Играет")
+            resumed_ms = self._apply_long_resume_audio()
+            self.lbl_status.setText(
+                f"Продолжаю с {format_duration(resumed_ms / 1000.0)}"
+                if resumed_ms
+                else "Играет"
+            )
         else:
             self.lbl_status.setText("Ошибка воспроизведения")
             self._set_play_icon(False)
@@ -21046,6 +21305,8 @@ class MusicWidget(QMainWindow):
         index %= len(self._local_video_queue)
         self._local_video_index = index
         path = self._local_video_queue[index]
+        self._save_current_local_video_resume()  # предыдущий фильм — с его позиции
+        self._long_resume_pending_ms = 0
         # не оставляем играть музыку/поток под видео
         self._finish_play_log()
         self._clear_prefetch()
@@ -21059,6 +21320,11 @@ class MusicWidget(QMainWindow):
             source_url=path,
         )
         self.current_song = song
+        resume_ms = self._long_resume_position_for(song)
+        if resume_ms:
+            self._resume_position_ms = resume_ms
+            self._long_resume_pending_ms = resume_ms
+            log_video(f"long resume local video: {path} at {resume_ms} ms")
         self.lbl_now_title.setStyleSheet("color:#fff; font-weight:700; font-size:14px;")
         self.lbl_now_title.setText(song.title)
         self.lbl_now_artists.setText(song.artists or "Локальное видео")
@@ -21992,6 +22258,8 @@ class MusicWidget(QMainWindow):
         if self.__dict__.get("_resume_position_ms", 0):
             screen._pending_seek_ms = int(self._resume_position_ms)
             self._resume_position_ms = 0
+            # _long_resume_pending_ms не трогаем: если этот файл не откроется и
+            # видео доиграет подготовленную копию, позицию применит она.
         if self.__dict__.get("_resume_paused", False):
             screen._pending_paused = True
             self._resume_paused = False
@@ -22549,6 +22817,7 @@ class MusicWidget(QMainWindow):
         self._video_active = True
         if self._lyrics_screen is not None:
             self._lyrics_screen.play_video(path)
+            self._apply_resume_to_screen()  # длинный фильм — с сохранённой секунды
 
     def _start_local_video_prepare(self, path: str) -> None:
         """Фоновая подготовка локального видео (ремукс/перекодирование)."""
@@ -22612,6 +22881,14 @@ class MusicWidget(QMainWindow):
         if self._lyrics_screen is not None:
             self._video_active = True
             self._lyrics_screen.play_video(prepared)
+            pending = int(self.__dict__.get("_long_resume_pending_ms", 0) or 0)
+            if pending:
+                # исходник не открылся и позиция ещё не применена — ставим её копии
+                self._lyrics_screen._pending_seek_ms = pending
+                self._long_resume_pending_ms = 0
+                self._resume_position_ms = 0
+            else:
+                self._apply_resume_to_screen()
         self.lbl_status.setText("Видео (подготовлено)")
 
     def _request_video(self) -> None:
