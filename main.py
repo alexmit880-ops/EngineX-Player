@@ -25395,7 +25395,14 @@ class MusicWidget(QMainWindow):
         worker.start()
 
     def _resolve_fresh_audio(self, song, apply_url, dead_url: str = "") -> None:
-        """Свежие ссылки потока; применяем только аудио (видео не трогаем)."""
+        """Свежие ссылки потока; применяем только аудио (видео не трогаем).
+
+        Исключение: видео сидит на том же не-googlevideo хосте, что только что
+        отдал 403 на аудиокомпаньоне (прокси Invidious). Тогда один audio-add
+        не спасает: видео через минуту умирает на том же хосте (HTTP/2 framing
+        error + 403 на Range-resume, картинка застывает на cache_end) — нужен
+        полный рестарт видео из уже полученного свежего resolve.
+        """
         if dead_url:
             _mark_dead_media_host(dead_url)
         cache = self.__dict__.get("_stream_url_cache")
@@ -25408,11 +25415,37 @@ class MusicWidget(QMainWindow):
         worker = StreamResolveWorker(song.video_id, max_height)
         self._track_worker(worker)
 
-        def _done(result, _song_id=song.video_id, _apply=apply_url):
-            _vid, _video_url, audio_url, _headers, error, _caps = result
+        def _done(result, _song_id=song.video_id, _apply=apply_url, _dead=dead_url):
+            _vid, fresh_video, audio_url, _headers, error, _caps = result
             if error or not audio_url:
                 return
             if not self.current_song or self.current_song.video_id != _song_id:
+                return
+            ls = self.__dict__.get("_lyrics_screen")
+            current_path = (
+                str(ls.__dict__.get("_current_path", "") or "")
+                if ls is not None
+                else ""
+            )
+            cur_host = _audio_url_host(current_path)
+            dead_host = _audio_url_host(_dead)
+            fresh_host = _audio_url_host(fresh_video or "")
+            video_on_dead_host = bool(
+                self.__dict__.get("_video_active", False)
+                and fresh_video
+                and cur_host
+                and not _is_googlevideo_host(cur_host)
+                and fresh_host
+                and fresh_host != cur_host
+                and (cur_host == dead_host or _invidious_host_dead(cur_host))
+            )
+            if video_on_dead_host:
+                log_video(
+                    "fresh audio: video on dead host "
+                    f"{cur_host}, restarting video from fresh resolve"
+                )
+                self._capture_resume_position()
+                self._on_stream_resolved(result)
                 return
             _apply(audio_url)
 

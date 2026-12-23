@@ -589,3 +589,100 @@ def test_mpv_queue_preserves_request_id_for_loadfile():
     eng._send(["set_property", "pause", True])
     assert eng._queue == [command, ["set_property", "pause", True]]
     assert eng._queue_requests == [30, None]
+
+
+def _fresh_audio_widget(monkeypatch, current_path, fresh_video, fresh_audio):
+    """Виджет, у которого аудиокомпаньон мёртв: worker сразу отдаёт свежий resolve."""
+    calls = {}
+
+    class _FakeWorker:
+        finished = SimpleNamespace(connect=lambda cb: calls.update(cb=cb))
+
+        def __init__(self, video_id, max_height=0):
+            self.video_id = video_id
+            self.max_height = max_height
+
+        def start(self):
+            calls["cb"](
+                (
+                    self.video_id,
+                    fresh_video,
+                    fresh_audio,
+                    ["User-Agent: UA"],
+                    None,
+                    "",
+                )
+            )
+
+    monkeypatch.setattr(main, "StreamResolveWorker", _FakeWorker)
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    fake = _FakeSettings({"invidious_good": "", "invidious_dead": ""})
+    monkeypatch.setattr(main, "QSettings", lambda *a, **k: fake)
+    monkeypatch.setattr(main, "_INVIDIOUS_GOOD", None)
+    monkeypatch.setattr(main, "_INVIDIOUS_DEAD", {})
+    monkeypatch.setattr(main, "_DEAD_AUDIO_HOSTS", {})
+    monkeypatch.setattr(main, "_YT_INFO_CACHE", {})
+
+    played = []
+    applied = []
+    ls = SimpleNamespace(
+        _current_path=current_path,
+        _video_active=True,
+        _video_position_ms=lambda: 42000,
+        _mpv=SimpleNamespace(paused=False),
+        play_stream=lambda *a, **k: played.append((a, k)),
+        _pending_seek_ms=0,
+        _pending_paused=False,
+    )
+    w = main.MusicWidget.__new__(main.MusicWidget)
+    w.current_song = main.Song(video_id="vidfresh001", title="T", source="youtube")
+    w._video_active = True
+    w._video_quality = "720p"
+    w._quality_request = None
+    w._prefetch_gen = 0
+    w._stream_video = False
+    w._stream_url_cache = {}
+    w.lbl_status = SimpleNamespace(setText=lambda t: None)
+    w.player = SimpleNamespace(stop=lambda: None, clear_playlist=lambda: None)
+    w._lyrics_screen = ls
+    w._video_quality_params = lambda: (720, False)
+    w._track_worker = lambda worker: None
+    w._mark_playing_kind = lambda kind: None
+    return w, ls, played, applied
+
+
+def test_fresh_audio_restarts_video_when_video_host_is_dead_audiocompanion(monkeypatch):
+    """Аудио с мёртвого Invidious-хоста: видео с того же хоста не оставляем — замерзнет."""
+    w, ls, played, applied = _fresh_audio_widget(
+        monkeypatch,
+        "https://yt.bad.example/videoplayback?v=old",
+        "https://rr9---sn-z.googlevideo.com/videoplayback?v=new",
+        "https://rr9---sn-z.googlevideo.com/videoplayback?a=new",
+    )
+    w._resolve_fresh_audio(
+        w.current_song,
+        applied.append,
+        dead_url="https://yt.bad.example/videoplayback?a=old",
+    )
+    assert applied == []  # одного audio-add мало: видео сидит на мёртвом хосте
+    assert len(played) == 1
+    assert "rr9---sn-z.googlevideo.com" in played[0][0][0]
+    assert "rr9---sn-z.googlevideo.com" in played[0][0][1]
+    assert ls._pending_seek_ms == 42000  # рестарт продолжил с текущей секунды
+
+
+def test_fresh_audio_only_refreshes_when_video_host_is_googlevideo(monkeypatch):
+    """Видео на googlevideo живо: свежий аудиопоток применяем без рестарта видео."""
+    w, _ls, played, applied = _fresh_audio_widget(
+        monkeypatch,
+        "https://rr1---sn-a.googlevideo.com/videoplayback?v=old",
+        "https://rr2---sn-b.googlevideo.com/videoplayback?v=new",
+        "https://rr2---sn-b.googlevideo.com/videoplayback?a=new",
+    )
+    w._resolve_fresh_audio(
+        w.current_song,
+        applied.append,
+        dead_url="https://rr1---sn-a.googlevideo.com/videoplayback?a=old",
+    )
+    assert applied == ["https://rr2---sn-b.googlevideo.com/videoplayback?a=new"]
+    assert played == []
