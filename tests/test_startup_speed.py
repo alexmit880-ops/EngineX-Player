@@ -1,0 +1,591 @@
+"""Приёмка ускорения старта видео (1.2.66).
+
+Проверки сформулированы по-пользовательски: один клик — один resolve и один
+play_video; прямой googlevideo важнее быстрого Invidious; мёртвый Invidious-хост
+не выбирается повторно; субтитры не задерживают старт; префетч знает следующий
+трек из радио/волны/контекста; mpv получает прямой HTTPS вместо HLS; audio-add
+не ретраится до file-loaded.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from types import SimpleNamespace
+
+import main
+
+
+class _FakeSettings:
+    def __init__(self, values=None):
+        self.values = dict(values or {})
+        self.removed = []
+
+    def value(self, key, default=None):
+        return self.values.get(key, default)
+
+    def setValue(self, key, value):
+        self.values[key] = value
+
+    def remove(self, key):
+        self.removed.append(key)
+        self.values.pop(key, None)
+
+
+def test_one_click_starts_single_stream_resolve(monkeypatch):
+    """Один клик по видео не должен запускать два параллельных resolve."""
+    import threading
+
+    gate = threading.Event()
+    starts = []
+
+    class _FakeWorker:
+        finished = SimpleNamespace(connect=lambda *a, **k: None)
+
+        def __init__(self, video_id, max_height=0):
+            self.video_id = video_id
+            self.max_height = max_height
+
+        def isRunning(self):
+            return not gate.is_set()
+
+        def start(self):
+            starts.append((self.video_id, self.max_height))
+
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    monkeypatch.setattr(main, "StreamResolveWorker", _FakeWorker)
+    monkeypatch.setattr(main, "_find_mpv", lambda: "mpv.exe")
+
+    w = main.MusicWidget.__new__(main.MusicWidget)
+    w._video_enabled = True
+    w._video_pending_id = None
+    w._video_worker = None
+    w._stream_video = True
+    w._stream_url_cache = {}
+    w._video_quality = "Максимум"
+    monkeypatch.setattr(w, "_video_quality_params", lambda: (0, False))
+    w._set_play_icon = lambda playing: None
+    w.lbl_status = SimpleNamespace(setText=lambda t: None)
+    w._lyrics_screen = SimpleNamespace(begin_video_load=lambda: None)
+    song = main.Song(video_id="abc12345678", title="T", source="youtube")
+
+    w._start_video_download(song)
+    w._start_video_download(song)
+    assert starts == [("abc12345678", 0)]
+
+
+def test_resolve_prefers_direct_ytdlp_over_fast_invidious(monkeypatch):
+    """Прямой поток yt-dlp (googlevideo) важнее быстрого ответа Invidious."""
+
+    def fake_extract(url, opts, cancel_event=None):
+        time.sleep(0.05)
+        return (
+            {
+                "formats": [
+                    {
+                        "url": "https://rr1---sn-x.googlevideo.com/videoplayback?v=1",
+                        "vcodec": "avc1.640028",
+                        "acodec": "none",
+                        "height": 1080,
+                        "protocol": "https",
+                    },
+                    {
+                        "url": "https://rr1---sn-x.googlevideo.com/videoplayback?a=1",
+                        "vcodec": "none",
+                        "acodec": "opus",
+                        "protocol": "https",
+                    },
+                ],
+                "http_headers": {"User-Agent": "UA"},
+            },
+            "none",
+        )
+
+    monkeypatch.setattr(main, "_extract_with_variants", fake_extract)
+    monkeypatch.setattr(
+        main,
+        "resolve_via_invidious",
+        lambda *a, **k: (
+            "https://yt.bad.example/videoplayback?video",
+            "https://yt.bad.example/videoplayback?audio",
+            ["User-Agent: UA"],
+        ),
+    )
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+
+    video_url, audio_url, _headers, _captions = main.resolve_stream_urls(
+        "vid00000001", 1080
+    )
+    assert "rr1---sn-x.googlevideo.com" in video_url
+    assert "rr1---sn-x.googlevideo.com" in audio_url
+    assert "yt.bad.example" not in video_url
+
+
+def test_dead_invidious_host_is_skipped_and_persisted_good_cleared(monkeypatch):
+    """403 на медиа помечает Invidious-хост мёртвым и убирает его из приоритета."""
+    fake = _FakeSettings(
+        {"invidious_good": "https://yt.bad.example", "invidious_dead": ""}
+    )
+    monkeypatch.setattr(main, "QSettings", lambda *a, **k: fake)
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    monkeypatch.setattr(main, "_INVIDIOUS_GOOD", "https://yt.bad.example")
+    monkeypatch.setattr(main, "_INVIDIOUS_HOSTS_CACHE", [])
+    monkeypatch.setattr(main, "_INVIDIOUS_DEAD", {})
+    monkeypatch.setattr(main, "_DEAD_AUDIO_HOSTS", {})
+
+    main.note_dead_invidious_host("https://yt.bad.example/videoplayback?x=1")
+    assert main._audio_host_dead("https://yt.bad.example/videoplayback?x=1")
+    assert main._invidious_host_dead("https://yt.bad.example")
+    assert main._INVIDIOUS_GOOD is None
+    assert "invidious_good" in fake.removed
+    assert fake.values.get("invidious_good") in (None, "")
+    assert "https://yt.bad.example" not in main._invidious_hosts()
+    saved = json.loads(fake.values.get("invidious_dead") or "{}")
+    assert "yt.bad.example" in saved
+
+
+def test_captions_do_not_block_stream_resolve(monkeypatch):
+    """resolve возвращает потоки, не дожидаясь загрузки субтитров."""
+    fetched = []
+
+    def fake_get(url, *a, **k):
+        fetched.append(url)
+        raise RuntimeError("must not fetch captions before play")
+
+    class _Resp:
+        pass
+
+    def fake_extract(url, opts, cancel_event=None):
+        return (
+            {
+                "formats": [
+                    {
+                        "url": "https://rr1---sn-x.googlevideo.com/videoplayback?v=1",
+                        "vcodec": "avc1.640028",
+                        "acodec": "none",
+                        "height": 1080,
+                    },
+                    {
+                        "url": "https://rr1---sn-x.googlevideo.com/videoplayback?a=1",
+                        "vcodec": "none",
+                        "acodec": "opus",
+                    },
+                ],
+                "subtitles": {
+                    "ru": [{"ext": "vtt", "url": "http://captions.example/ru.vtt"}]
+                },
+                "http_headers": {"User-Agent": "UA"},
+            },
+            "none",
+        )
+
+    monkeypatch.setattr(main, "_extract_with_variants", fake_extract)
+    monkeypatch.setattr(
+        main,
+        "resolve_via_invidious",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no inv")),
+    )
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    monkeypatch.setattr(main, "_CAPTIONS_COOLDOWN_UNTIL", 0.0)
+    monkeypatch.setattr(main, "http_session", lambda: SimpleNamespace(get=fake_get))
+
+    started = time.monotonic()
+    video_url, _audio, _headers, captions = main.resolve_stream_urls(
+        "vid00000002", 1080
+    )
+    elapsed = time.monotonic() - started
+    assert video_url.startswith("https://rr1---sn-x.googlevideo.com/")
+    assert fetched == []
+    assert captions == ""
+    assert elapsed < 1.0
+
+
+def test_cached_captions_are_reused_without_network(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "_video_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    target = tmp_path / "vid00000003.captions.ass"
+    target.write_text("[Script Info]\n", encoding="utf-8")
+    monkeypatch.setattr(
+        main,
+        "http_session",
+        lambda: SimpleNamespace(
+            get=lambda *a, **k: (_ for _ in ()).throw(AssertionError("network"))
+        ),
+    )
+    assert main._prepare_captions({}, "vid00000003") == str(target)
+
+
+def test_prefetch_next_from_radio_queue(monkeypatch):
+    """Префетч берёт следующий трек из радио/волны, даже если его нет в list_results."""
+    starts = []
+
+    class _FakeWorker:
+        finished = SimpleNamespace(connect=lambda *a, **k: None)
+
+        def __init__(self, video_id, max_height=0):
+            self.video_id = video_id
+            self.max_height = max_height
+
+        def isRunning(self):
+            return False
+
+        def start(self):
+            starts.append(self.video_id)
+
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    monkeypatch.setattr(main, "StreamResolveWorker", _FakeWorker)
+
+    cur = main.Song(video_id="current0001", title="C", source="youtube")
+    nxt = main.Song(video_id="next0000001", title="N", source="youtube")
+    w = main.MusicWidget.__new__(main.MusicWidget)
+    w.current_song = cur
+    w._stream_video = True
+    w._radio_enabled = True
+    w._radio_queue = [nxt]
+    w._stream_url_cache = {}
+    w._video_quality = "Максимум"
+    w._play_context_songs = []
+    w._shuffle = False
+    w.list_results = SimpleNamespace(songs=list)
+    w.list_similar = SimpleNamespace(count=lambda: 0, item=lambda i: None)
+    monkeypatch.setattr(w, "_video_quality_params", lambda: (0, False))
+    monkeypatch.setattr(w, "_downloaded_only_enabled", lambda: False)
+    w._track_worker = lambda worker: None
+
+    w._schedule_stream_prefetch()
+    assert starts == ["next0000001"]
+
+
+def test_prefetch_next_from_launch_context(monkeypatch):
+    """Префетч идёт по _play_context_songs, даже если список результатов уже другой."""
+    starts = []
+
+    class _FakeWorker:
+        finished = SimpleNamespace(connect=lambda *a, **k: None)
+
+        def __init__(self, video_id, max_height=0):
+            self.video_id = video_id
+            self.max_height = max_height
+
+        def isRunning(self):
+            return False
+
+        def start(self):
+            starts.append(self.video_id)
+
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    monkeypatch.setattr(main, "StreamResolveWorker", _FakeWorker)
+    cur = main.Song(video_id="current0002", title="C", source="youtube")
+    nxt = main.Song(video_id="next0000002", title="N", source="youtube")
+    w = main.MusicWidget.__new__(main.MusicWidget)
+    w.current_song = cur
+    w._stream_video = True
+    w._radio_enabled = False
+    w._radio_queue = []
+    w._play_context_songs = [cur, nxt]
+    w._stream_url_cache = {}
+    w._video_quality = "Максимум"
+    w._shuffle = False
+    w.list_results = SimpleNamespace(songs=list)
+    w.list_similar = SimpleNamespace(count=lambda: 0, item=lambda i: None)
+    monkeypatch.setattr(w, "_video_quality_params", lambda: (0, False))
+    monkeypatch.setattr(w, "_downloaded_only_enabled", lambda: False)
+    w._track_worker = lambda worker: None
+
+    w._schedule_stream_prefetch()
+    assert starts == ["next0000002"]
+
+
+def test_retry_marks_invidious_media_host_dead(monkeypatch):
+    """Оборвавшийся поток с хоста Invidious помечает хост мёртвым и чистит good."""
+    fake = _FakeSettings(
+        {"invidious_good": "https://yt.bad.example", "invidious_dead": ""}
+    )
+    monkeypatch.setattr(main, "QSettings", lambda *a, **k: fake)
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    monkeypatch.setattr(main, "has_network", lambda: True)
+    monkeypatch.setattr(main, "_INVIDIOUS_GOOD", "https://yt.bad.example")
+    monkeypatch.setattr(main, "_INVIDIOUS_DEAD", {})
+    monkeypatch.setattr(main, "_DEAD_AUDIO_HOSTS", {})
+    w = main.MusicWidget.__new__(main.MusicWidget)
+    w.current_song = main.Song(video_id="vid9", title="T", source="youtube")
+    w._stream_url_cache = {}
+    w._lyrics_screen = SimpleNamespace(
+        _current_path="https://yt.bad.example/videoplayback?x=1", _mpv=None
+    )
+    w.lbl_status = SimpleNamespace(setText=lambda t: None)
+    started = []
+    w._start_video_download = lambda song, allow_stream=True: started.append(
+        allow_stream
+    )
+    w._on_video_stream_retry(0)
+    assert main._invidious_host_dead("https://yt.bad.example")
+    assert "invidious_good" in fake.removed
+    assert "yt.bad.example" in json.loads(fake.values["invidious_dead"])
+    assert started == [True]
+
+
+def test_async_captions_worker_attaches_after_start(monkeypatch):
+    """Субтитры, загруженные фоном после старта, подключаются на лету."""
+    started = []
+
+    class _FakeCaptionsWorker:
+        finished = SimpleNamespace(connect=lambda *a, **k: None)
+
+        def __init__(self, video_id):
+            self.video_id = video_id
+
+        def isRunning(self):
+            return False
+
+        def start(self):
+            started.append(self.video_id)
+
+    monkeypatch.setattr(main, "CaptionsWorker", _FakeCaptionsWorker)
+    vid = "vid00000044"
+    main.stash_captions_info(vid, {"subtitles": {"ru": [{"ext": "vtt"}]}})
+    w = main.MusicWidget.__new__(main.MusicWidget)
+    w.current_song = main.Song(video_id=vid, title="T", source="youtube")
+    attached = []
+    w._lyrics_screen = SimpleNamespace(set_stream_subtitle=attached.append)
+    w._captions_worker = None
+    w._track_worker = lambda worker: None
+
+    w._start_captions_worker(vid)
+    assert started == [vid]
+    w._on_captions_resolved((vid, "C:/cache/subs.ass"))
+    assert attached == ["C:/cache/subs.ass"]
+
+
+def test_mpv_prefers_direct_https_over_hls_same_quality():
+    formats = [
+        {
+            "url": "https://manifest.googlevideo.com/api/manifest/hls_playlist/x",
+            "vcodec": "avc1.640028",
+            "acodec": "none",
+            "height": 1080,
+            "protocol": "m3u8_native",
+        },
+        {
+            "url": "https://rr1---sn-x.googlevideo.com/videoplayback?v=1",
+            "vcodec": "avc1.640028",
+            "acodec": "none",
+            "height": 1080,
+            "protocol": "https",
+        },
+        {
+            "url": "https://rr1---sn-x.googlevideo.com/videoplayback?a=1",
+            "vcodec": "none",
+            "acodec": "opus",
+            "protocol": "https",
+        },
+    ]
+    picked = main.pick_stream_formats(formats, 1080)
+    assert picked is not None
+    assert picked[0] == "https://rr1---sn-x.googlevideo.com/videoplayback?v=1"
+
+
+def test_ensure_audio_waits_for_file_loaded(monkeypatch):
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    eng = main.MpvEngine.__new__(main.MpvEngine)
+    sent = []
+    eng._send = lambda cmd, request_id=None: sent.append((cmd, request_id))
+    eng._pending_audio = "https://rr1---sn-x.googlevideo.com/audio"
+    eng._audio_ok = False
+    eng._audio_verify_last = 0.0
+    eng._load_pending = True
+    eng._audio_gen = 1
+    eng.ensure_audio()
+    assert sent == []
+
+
+def test_resolve_prefers_ytdlp_when_both_finish_in_same_batch(monkeypatch):
+    """Оба future готовы в одном wait(): всё равно отдаём прямой поток yt-dlp."""
+    import concurrent.futures
+
+    original_wait = concurrent.futures.wait
+
+    def wait_both(fs, timeout=None, return_when=None):
+        return original_wait(
+            fs, timeout=5, return_when=concurrent.futures.ALL_COMPLETED
+        )
+
+    def fake_extract(url, opts, cancel_event=None):
+        return (
+            {
+                "formats": [
+                    {
+                        "url": "https://rr2---sn-y.googlevideo.com/videoplayback?v=1",
+                        "vcodec": "avc1.640028",
+                        "acodec": "none",
+                        "height": 1080,
+                        "protocol": "https",
+                    },
+                    {
+                        "url": "https://rr2---sn-y.googlevideo.com/videoplayback?a=1",
+                        "vcodec": "none",
+                        "acodec": "opus",
+                        "protocol": "https",
+                    },
+                ],
+                "http_headers": {"User-Agent": "UA"},
+            },
+            "none",
+        )
+
+    monkeypatch.setattr(main, "_extract_with_variants", fake_extract)
+    monkeypatch.setattr(
+        main,
+        "resolve_via_invidious",
+        lambda *a, **k: (
+            "https://yt.fast.example/videoplayback?video",
+            "https://yt.fast.example/videoplayback?audio",
+            ["User-Agent: UA"],
+        ),
+    )
+    monkeypatch.setattr(concurrent.futures, "wait", wait_both)
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    monkeypatch.setattr(main, "_DEAD_AUDIO_HOSTS", {})
+    monkeypatch.setattr(main, "_INVIDIOUS_DEAD", {})
+
+    video_url, audio_url, _headers, _captions = main.resolve_stream_urls(
+        "vid00000010", 1080
+    )
+    assert "rr2---sn-y.googlevideo.com" in video_url
+    assert "rr2---sn-y.googlevideo.com" in audio_url
+    assert "yt.fast.example" not in video_url
+
+
+def test_invidious_request_honors_cancel_before_network(monkeypatch):
+    """Проигравший поток не продолжает опрос инстансов после отмены."""
+    import threading
+
+    called = []
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    monkeypatch.setattr(main, "_invidious_hosts", lambda: ["https://yt.bad.example"])
+    monkeypatch.setattr(
+        main,
+        "http_session",
+        lambda: SimpleNamespace(
+            get=lambda *a, **k: (
+                called.append(a) or (_ for _ in ()).throw(AssertionError("network"))
+            )
+        ),
+    )
+    cancel = threading.Event()
+    cancel.set()
+    assert main._invidious_data("vid00000011", cancel_event=cancel) == (None, None)
+    assert called == []
+    assert main.resolve_via_invidious("vid00000011", 1080, cancel_event=cancel) is None
+
+
+def test_googlevideo_dead_marker_does_not_reject_fresh_stream(monkeypatch):
+    """Протухшая ссылка googlevideo не должна блокировать свежий resolve."""
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    monkeypatch.setattr(main, "_DEAD_AUDIO_HOSTS", {})
+    monkeypatch.setattr(main, "_INVIDIOUS_DEAD", {})
+    url = "https://rr3---sn-z.googlevideo.com/videoplayback?x=1"
+    main._mark_dead_media_host(url)
+    assert main._audio_host_dead(url) is False
+    result = (url + "v", url + "a", [], "")
+    assert main._stream_host_dead(result) is False
+
+
+def test_stale_stream_result_by_request_key_restarts_without_playing(monkeypatch):
+    """Ответ для старого качества не играет и не сбрасывает ключ нового запроса."""
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    w = main.MusicWidget.__new__(main.MusicWidget)
+    w.current_song = main.Song(video_id="abc123", title="T", source="youtube")
+    w._video_quality = "1080p"
+    w._video_quality_params = lambda: (1080, False)
+    w._stream_request_key = ("abc123", 1080)
+    starts = []
+    w._start_video_download = lambda song, allow_stream=True: starts.append(
+        song.video_id
+    )
+    calls = []
+    w._lyrics_screen = SimpleNamespace(play_stream=lambda *a, **k: calls.append("play"))
+    result = ("abc123", "http://v", "http://a", [], "", "")
+    w._on_stream_resolved(result, ("abc123", 720))
+    assert starts == ["abc123"]
+    assert calls == []
+    assert w._stream_request_key == ("abc123", 1080)
+
+
+def test_prefetch_callback_uses_worker_key_and_chains_when_track_switched(monkeypatch):
+    """Префетч кэширует под своим max_height и готовит следующий для нового трека."""
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    cur = main.Song(video_id="next0000001", title="N", source="youtube")
+    third = main.Song(video_id="after000001", title="A", source="youtube")
+    w = main.MusicWidget.__new__(main.MusicWidget)
+    w.current_song = cur
+    w._stream_video = True
+    w._radio_enabled = False
+    w._radio_queue = []
+    w._play_context_songs = [cur, third]
+    w._stream_url_cache = {}
+    w._shuffle = False
+    w.list_results = SimpleNamespace(songs=list)
+    w.list_similar = SimpleNamespace(count=lambda: 0, item=lambda i: None)
+    worker = SimpleNamespace(max_height=720)
+    w._stream_prefetch_worker = worker
+    calls = []
+    w._schedule_stream_prefetch = lambda ahead=1: calls.append(ahead)
+    result = ("next0000001", "http://v", "http://a", [], "", "")
+    w._on_prefetch_resolved(result, worker)
+    assert ("next0000001", 720) in w._stream_url_cache
+    assert calls == [1]
+    assert w._stream_prefetch_worker is None
+
+
+def test_captions_worker_not_blocked_by_previous_video_worker(monkeypatch):
+    """Смена трека запускает воркер субтитров, даже если старый ещё качает."""
+    started = []
+
+    class _FakeCaptionsWorker:
+        finished = SimpleNamespace(connect=lambda *a, **k: None)
+
+        def __init__(self, video_id):
+            self.video_id = video_id
+
+        def start(self):
+            started.append(self.video_id)
+
+    monkeypatch.setattr(main, "CaptionsWorker", _FakeCaptionsWorker)
+    vid = "vid00000055"
+    main.stash_captions_info(vid, {"subtitles": {"ru": [{"ext": "vtt"}]}})
+    w = main.MusicWidget.__new__(main.MusicWidget)
+    w._captions_worker = SimpleNamespace(video_id="oldvid", isRunning=lambda: True)
+    w._track_worker = lambda worker: None
+    w._start_captions_worker(vid)
+    assert started == [vid]
+
+
+def test_ensure_audio_entry_pending_failsafe_after_timeout(monkeypatch):
+    """Зависший _entry_pending не отключает аудио-сторожок навсегда."""
+    eng = main.MpvEngine.__new__(main.MpvEngine)
+    sent = []
+    eng._send = lambda cmd, request_id=None: sent.append((cmd, request_id))
+    eng._pending_audio = "https://rr1---sn-x.googlevideo.com/audio"
+    eng._audio_ok = False
+    eng._audio_verify_last = 0.0
+    eng._load_pending = False
+    eng._entry_pending = True
+    eng._entry_pending_at = time.monotonic() - 10.0
+    eng._audio_gen = 1
+    eng.ensure_audio()
+    assert sent == [(["get_property", "track-list"], 81)]
+    assert eng._entry_pending is False
+
+
+def test_mpv_queue_preserves_request_id_for_loadfile():
+    """Очередь команд до подключения IPC не теряет request_id ответа loadfile."""
+    eng = main.MpvEngine.__new__(main.MpvEngine)
+    eng._socket = None
+    eng._queue = []
+    eng._queue_requests = []
+    command = ["loadfile", "http://x", "replace"]
+    eng._send(command, request_id=30)
+    eng._send(["set_property", "pause", True])
+    assert eng._queue == [command, ["set_property", "pause", True]]
+    assert eng._queue_requests == [30, None]

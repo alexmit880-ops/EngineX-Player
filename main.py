@@ -8497,13 +8497,17 @@ def pick_stream_formats(
         limited = [f for f in videos if int(f["height"]) <= max_height]
         if limited:
             videos = limited
-    video = max(
-        videos,
-        key=lambda f: (
+
+    def _video_pick_key(f: dict) -> tuple:
+        protocol = str(f.get("protocol") or "").lower()
+        direct = protocol.startswith("http") and "m3u8" not in protocol
+        return (
             str(f.get("vcodec") or "").startswith("avc1"),
             int(f.get("height") or 0),
-        ),
-    )
+            direct,
+        )
+
+    video = max(videos, key=_video_pick_key)
 
     def _audio_pick_key(f: dict) -> tuple:
         mapped = {
@@ -8522,6 +8526,50 @@ def pick_stream_formats(
 
 
 _CAPTIONS_COOLDOWN_UNTIL = 0.0
+_CAPTIONS_PENDING_INFO: dict[str, tuple[float, dict]] = {}
+_CAPTIONS_PENDING_TTL = 180.0
+
+
+def _captions_cache_path(video_id: str) -> Path:
+    return _video_cache_dir() / f"{safe_name(video_id)}.captions.ass"
+
+
+def _cached_captions_path(video_id: str) -> str:
+    """Готовый ASS-файл субтитров из кэша: без сети и без ожидания."""
+    try:
+        target = _captions_cache_path(video_id)
+        if target.is_file() and target.stat().st_size > 0:
+            return str(target)
+    except OSError:
+        pass
+    return ""
+
+
+def stash_captions_info(video_id: str, info: dict) -> None:
+    """Откладывает данные субтитров: сеть пойдёт уже после старта видео."""
+    now = time.time()
+    for key in [
+        k
+        for k, (ts, _i) in _CAPTIONS_PENDING_INFO.items()
+        if now - ts > _CAPTIONS_PENDING_TTL
+    ]:
+        _CAPTIONS_PENDING_INFO.pop(key, None)
+    if len(_CAPTIONS_PENDING_INFO) > 16:
+        for key in list(_CAPTIONS_PENDING_INFO)[: len(_CAPTIONS_PENDING_INFO) - 16]:
+            _CAPTIONS_PENDING_INFO.pop(key, None)
+    _CAPTIONS_PENDING_INFO[video_id] = (now, info)
+
+
+def has_captions_info(video_id: str) -> bool:
+    entry = _CAPTIONS_PENDING_INFO.get(video_id)
+    return bool(entry and time.time() - entry[0] <= _CAPTIONS_PENDING_TTL)
+
+
+def pop_captions_info(video_id: str) -> Optional[dict]:
+    entry = _CAPTIONS_PENDING_INFO.pop(video_id, None)
+    if not entry or time.time() - entry[0] > _CAPTIONS_PENDING_TTL:
+        return None
+    return entry[1]
 
 
 def _prepare_captions(info: dict, video_id: str) -> str:
@@ -8531,6 +8579,9 @@ def _prepare_captions(info: dict, video_id: str) -> str:
     субтитры просто пропускаются для следующих роликов.
     """
     global _CAPTIONS_COOLDOWN_UNTIL
+    cached = _cached_captions_path(video_id)
+    if cached:
+        return cached
     if time.time() < _CAPTIONS_COOLDOWN_UNTIL:
         return ""
     track = pick_subtitle(info)
@@ -8546,7 +8597,7 @@ def _prepare_captions(info: dict, video_id: str) -> str:
         cues = merge_rolling_captions(parse_vtt(response.text))
         if not cues:
             return ""
-        target = _video_cache_dir() / f"{safe_name(video_id)}.captions.ass"
+        target = _captions_cache_path(video_id)
         target.write_text(build_ass(cues, karaoke=False), encoding="utf-8")
         log_video(f"captions prepared: {len(cues)} cues ({track['lang']})")
         return str(target)
@@ -8616,6 +8667,100 @@ _INVIDIOUS_GOOD: Optional[str] = (
     QSettings("SubQ", "YouTubeMusicWidget").value("invidious_good") or None
 )
 _INVIDIOUS_HOSTS_CACHE: Optional[list[str]] = None
+_INVIDIOUS_DEAD_TTL = 1800.0
+_INVIDIOUS_SEEN_HOSTS: set[str] = set()
+
+
+def _host_name(url_or_host: str) -> str:
+    text = str(url_or_host or "").strip()
+    if not text:
+        return ""
+    if "://" in text:
+        return str(_audio_url_host(text)).lower()
+    return text.split("/", 1)[0].split(":", 1)[0].lower()
+
+
+def _load_invidious_dead() -> dict[str, float]:
+    try:
+        raw = QSettings("SubQ", "YouTubeMusicWidget").value("invidious_dead", "") or ""
+        data = json.loads(raw) if isinstance(raw, str) and raw else raw
+        if not isinstance(data, dict):
+            return {}
+        now = time.time()
+        return {
+            str(host): float(ts)
+            for host, ts in data.items()
+            if now - float(ts) < _INVIDIOUS_DEAD_TTL
+        }
+    except Exception:
+        return {}
+
+
+_INVIDIOUS_DEAD: dict[str, float] = _load_invidious_dead()
+if _INVIDIOUS_GOOD and _host_name(_INVIDIOUS_GOOD) in _INVIDIOUS_DEAD:
+    _INVIDIOUS_GOOD = None
+
+
+def _invidious_host_dead(url_or_host: str) -> bool:
+    host = _host_name(url_or_host)
+    if not host:
+        return False
+    ts = _INVIDIOUS_DEAD.get(host)
+    if ts is not None and time.time() - ts < _INVIDIOUS_DEAD_TTL:
+        return True
+    return _audio_host_dead("https://" + host)
+
+
+def _remember_invidious_dead(host: str) -> None:
+    global _INVIDIOUS_GOOD
+    host = _host_name(host)
+    if not host:
+        return
+    now = time.time()
+    _INVIDIOUS_DEAD[host] = now
+    if _host_name(_INVIDIOUS_GOOD or "") == host:
+        _INVIDIOUS_GOOD = None
+    try:
+        settings = QSettings("SubQ", "YouTubeMusicWidget")
+        good = settings.value("invidious_good", "") or ""
+        if _host_name(good) == host:
+            settings.remove("invidious_good")
+        fresh = {
+            str(h): float(ts)
+            for h, ts in _INVIDIOUS_DEAD.items()
+            if now - float(ts) < _INVIDIOUS_DEAD_TTL
+        }
+        settings.setValue("invidious_dead", json.dumps(fresh))
+    except Exception:
+        pass
+
+
+def note_dead_invidious_host(url_or_host: str) -> None:
+    """Медиа инстанса отдало 403/не открылось: исключаем хост из выбора."""
+    host = _host_name(url_or_host)
+    if not host:
+        return
+    _remember_invidious_dead(host)
+    note_dead_audio_host("https://" + host + "/")
+
+
+def _is_googlevideo_host(host: str) -> bool:
+    host = str(host or "").lower()
+    return host == "googlevideo.com" or host.endswith(".googlevideo.com")
+
+
+def _mark_dead_media_host(url: str) -> None:
+    """Поток с хоста не открылся: помечаем хост мёртвым (и Invidious тоже).
+
+    googlevideo-узлы не заносим в dead-список: протухшая подпись/узел не значат,
+    что свежий resolve с той же машины не получит рабочую ссылку.
+    """
+    host = _audio_url_host(url)
+    if not host or _is_googlevideo_host(host):
+        return
+    note_dead_invidious_host(host)
+
+
 _YT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -8721,10 +8866,20 @@ def _extract_with_variants(url: str, base_opts: dict, cancel_event=None):
         if cancel_event is not None and cancel_event.is_set():
             raise RuntimeError("resolve cancelled (race lost)")
         opts = {**base_opts, **extra}
+        if cancel_event is not None:
+            previous_hooks = list(opts.get("progress_hooks") or [])
+
+            def _cancel_progress(_status, _ev=cancel_event) -> None:
+                if _ev.is_set():
+                    raise RuntimeError("resolve cancelled (race lost)")
+
+            opts["progress_hooks"] = [*previous_hooks, _cancel_progress]
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=False)
         except Exception as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("resolve cancelled (race lost)") from exc
             last_exc = exc
             text = str(exc)
             # антибот и детерминированные сбои загрузки кук не повторяем в сессии
@@ -8742,6 +8897,8 @@ def _extract_with_variants(url: str, base_opts: dict, cancel_event=None):
                 _YT_DEAD_VARIANTS[label] = time.monotonic()
             log_video(f"yt-dlp variant {label} failed: {str(exc)[:160]}")
             continue
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("resolve cancelled (race lost)")
         if _media_formats(info):
             _YT_GOOD_VARIANT = label
             _YT_DEAD_VARIANTS.pop(label, None)
@@ -8770,7 +8927,7 @@ def _invidious_hosts() -> list[str]:
 
     def add(host) -> None:
         host = str(host or "").rstrip("/")
-        if host and host not in hosts:
+        if host and host not in hosts and not _invidious_host_dead(host):
             hosts.append(host)
 
     add(_INVIDIOUS_GOOD)
@@ -8907,14 +9064,20 @@ def invidious_channel_videos(channel_id: str, limit: int = 30) -> list["Song"]:
     return songs
 
 
-def _invidious_data(video_id: str, exclude_host: str = ""):
+def _invidious_data(video_id: str, exclude_host: str = "", cancel_event=None):
     """(host, json) первого живого инстанса или (None, None)."""
     global _INVIDIOUS_GOOD
+    if cancel_event is not None and cancel_event.is_set():
+        return None, None
     for host in _invidious_hosts():
+        if cancel_event is not None and cancel_event.is_set():
+            return None, None
         if exclude_host and _audio_url_host(host) == exclude_host:
             continue
         data = None
         for attempt in range(3):
+            if cancel_event is not None and cancel_event.is_set():
+                return None, None
             try:
                 resp = http_session().get(
                     f"{host}/api/v1/videos/{video_id}",
@@ -8927,9 +9090,15 @@ def _invidious_data(video_id: str, exclude_host: str = ""):
                 break
             except Exception as exc:
                 if attempt < 2:
-                    time.sleep(1.5)  # инстансы отдают 500 под нагрузкой
+                    if cancel_event is not None:
+                        if cancel_event.wait(1.5):
+                            return None, None
+                    else:
+                        time.sleep(1.5)  # инстансы отдают 500 под нагрузкой
                     continue
                 log_video(f"invidious {host} failed: {str(exc)[:120]}")
+        if cancel_event is not None and cancel_event.is_set():
+            return None, None
         if not isinstance(data, dict):
             continue
         if isinstance(data, dict) and (
@@ -8939,7 +9108,10 @@ def _invidious_data(video_id: str, exclude_host: str = ""):
                 for fmt in data.get(key) or []:
                     if isinstance(fmt, dict) and fmt.get("url"):
                         fmt["url"] = _localize_invidious_url(str(fmt["url"]), host)
+            if cancel_event is not None and cancel_event.is_set():
+                return None, None
             _INVIDIOUS_GOOD = host
+            _INVIDIOUS_SEEN_HOSTS.add(_host_name(host))
             QSettings("SubQ", "YouTubeMusicWidget").setValue("invidious_good", host)
             return host, data
     return None, None
@@ -8998,10 +9170,10 @@ def _pick_invidious_streams(data, max_height: int = 0):
 
 
 def resolve_via_invidious(
-    video_id: str, max_height: int = 0, exclude_host: str = ""
+    video_id: str, max_height: int = 0, exclude_host: str = "", cancel_event=None
 ) -> Optional[tuple[str, str, list[str]]]:
     """Запасной резолвер YouTube через Invidious: (video, audio, headers)."""
-    _host, data = _invidious_data(video_id, exclude_host)
+    _host, data = _invidious_data(video_id, exclude_host, cancel_event)
     if not data:
         return None
     video_url, audio_url = _pick_invidious_streams(data, max_height)
@@ -9229,15 +9401,40 @@ def youtube_comments(video_id: str, limit: int = 60) -> list[dict]:
         raise RuntimeError(str(exc)) from exc
 
 
+def _stream_host_dead(result) -> bool:
+    """Поток указывает на уже помеченный мёртвым хост (видео или аудио).
+
+    googlevideo-узлы не отбрасываем: протухшая ссылка на CDN не значит, что
+    свежий resolve с тем же хостом не сработает.
+    """
+    if not result:
+        return False
+    video_url = result[0] if len(result) > 0 else ""
+    audio_url = result[1] if len(result) > 1 else ""
+
+    def dead(url: str) -> bool:
+        if not url:
+            return False
+        host = _audio_url_host(url)
+        if not host or _is_googlevideo_host(host):
+            return False
+        return _invidious_host_dead(host) or _audio_host_dead(url)
+
+    return dead(video_url) or dead(audio_url)
+
+
+_INVIDIOUS_GRACE_S = 1.5
+
+
 def resolve_stream_urls(
     video_id: str, max_height: int = 0
 ) -> tuple[str, str, list[str], str]:
     """Прямые URL видео и звука для мгновенного старта в mpv.
 
-    yt-dlp (с куками браузера) и Invidious гонятся параллельно — побеждает
-    первый успешный. На холодном старте это режет ожидание с суммы попыток
-    (~18 с при мёртвых куках и подборе инстанса) до минимума из двух путей,
-    а рабочий вариант/хост кэшируются между сессиями в QSettings."""
+    yt-dlp (прямой googlevideo) и Invidious гонятся параллельно. Если Invidious
+    ответил первым, yt-dlp получает льготное окно _INVIDIOUS_GRACE_S: живой
+    yt-dlp успевает отдать прямой поток, а Invidious остаётся фолбэком.
+    Рабочий вариант/хост кэшируются между сессиями в QSettings."""
     if not _HAS_YTDLP:
         raise RuntimeError("yt-dlp не установлен")
     errors: list[str] = []
@@ -9263,11 +9460,15 @@ def resolve_stream_urls(
             f"{key}: {value}"
             for key, value in ((info or {}).get("http_headers") or {}).items()
         ]
-        captions = _prepare_captions(info or {}, video_id)
+        # Сеть за субтитрами — только после старта (CaptionsWorker), здесь
+        # довольствуемся готовым кэшем и откладываем info для фоновой загрузки.
+        captions = _cached_captions_path(video_id)
+        if pick_subtitle(info or {}) is not None:
+            stash_captions_info(video_id, info or {})
         return picked[0], picked[1], headers, captions
 
     def via_invidious() -> tuple[str, str, list[str], str]:
-        fallback = resolve_via_invidious(video_id, max_height)
+        fallback = resolve_via_invidious(video_id, max_height, cancel_event=cancel)
         if not fallback or not fallback[0]:
             raise RuntimeError("Invidious не отдал потоки")
         return fallback[0], fallback[1], fallback[2], ""
@@ -9278,28 +9479,71 @@ def resolve_stream_urls(
 
     cancel = threading.Event()
     pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="resolve")
+    started = time.monotonic()
     try:
-        futures = {
-            pool.submit(via_ytdlp): "via_ytdlp",
-            pool.submit(via_invidious): "via_invidious",
-        }
-        pending = set(futures)
+        ytdlp_fut = pool.submit(via_ytdlp)
+        invidious_fut = pool.submit(via_invidious)
+        pending = {ytdlp_fut, invidious_fut}
+        invidious_result = None
+        invidious_deadline = 0.0
         while pending:
+            now = time.monotonic()
+            if now - started > 50.0:
+                errors.append("resolve timeout")
+                break
+            timeout = 30.0
+            if invidious_result is not None and invidious_fut not in pending:
+                timeout = max(0.0, invidious_deadline - now)
             done_futures, pending = wait(
-                pending, timeout=30, return_when=FIRST_COMPLETED
+                pending, timeout=timeout, return_when=FIRST_COMPLETED
             )
+            if ytdlp_fut in done_futures:
+                # Прямой поток важнее Invidious: обрабатываем yt-dlp первым,
+                # даже если оба future завершились в одном батче wait().
+                try:
+                    ytdlp_result = ytdlp_fut.result()
+                except Exception as exc:
+                    errors.append(f"via_ytdlp: {exc}")
+                else:
+                    if not _stream_host_dead(ytdlp_result):
+                        cancel.set()
+                        return ytdlp_result
+                    errors.append("via_ytdlp: media host dead")
+                done_futures = set(done_futures)
+                done_futures.discard(ytdlp_fut)
             for fut in done_futures:
+                name = "via_ytdlp" if fut is ytdlp_fut else "via_invidious"
                 try:
                     result = fut.result()
-                    if _audio_host_dead(result[1]) and pending:
-                        errors.append(f"{futures[fut]}: audio host dead")
-                        continue
-                    cancel.set()  # проигравший поток останавливается на границе вариантов
-                    return result
                 except Exception as exc:
-                    errors.append(f"{futures[fut]}: {exc}")
-            if not pending:
-                break
+                    errors.append(f"{name}: {exc}")
+                    continue
+                if _stream_host_dead(result):
+                    errors.append(f"{name}: media host dead")
+                    if fut is invidious_fut:
+                        for url in (result[0], result[1]):
+                            if url:
+                                _mark_dead_media_host(url)
+                        invidious_result = None
+                    continue
+                if fut is invidious_fut and ytdlp_fut in pending:
+                    # прямой поток yt-dlp предпочтительнее: даём короткое окно
+                    invidious_result = result
+                    invidious_deadline = time.monotonic() + _INVIDIOUS_GRACE_S
+                    continue
+                cancel.set()  # проигравший поток останавливается кооперативно
+                return result
+            if (
+                invidious_result is not None
+                and invidious_fut not in pending
+                and ytdlp_fut in pending
+                and time.monotonic() >= invidious_deadline
+            ):
+                cancel.set()
+                return invidious_result
+        if invidious_result is not None:
+            cancel.set()
+            return invidious_result
         raise RuntimeError("; ".join(errors) or "не удалось получить потоки")
     finally:
         cancel.set()
@@ -10780,6 +11024,26 @@ class StreamResolveWorker(QThread):
             )
         except Exception as exc:
             self.finished.emit((self.video_id, None, None, [], str(exc), ""))
+
+
+class CaptionsWorker(QThread):
+    """Фоновая загрузка субтитров ролика: не задерживает старт видео."""
+
+    finished = pyqtSignal(object)  # (video_id, path)
+
+    def __init__(self, video_id: str) -> None:
+        super().__init__()
+        self.video_id = video_id
+
+    def run(self) -> None:
+        path = ""
+        try:
+            info = pop_captions_info(self.video_id)
+            if info is not None:
+                path = _prepare_captions(info, self.video_id)
+        except Exception:
+            path = ""
+        self.finished.emit((self.video_id, path))
 
 
 class CommentsWorker(QThread):
@@ -12887,8 +13151,13 @@ class MpvEngine(QObject):
     def _on_connected(self) -> None:
         log_video("mpv IPC connected")
         queued, self._queue = self._queue, []
-        for command in queued:
-            self._send(command)
+        requests = self.__dict__.get("_queue_requests") or []
+        self._queue_requests = []
+        for index, command in enumerate(queued):
+            # request_id важен для ответа loadfile (playlist_entry_id):
+            # без него _entry_pending может зависнуть
+            request_id = requests[index] if index < len(requests) else None
+            self._send(command, request_id=request_id)
         self._poll.start()
         # ошибки потоков (403/EOF/реколнект) — в video.log, иначе они невидимы
         self._send(["request_log_messages", "warn"])
@@ -12984,6 +13253,7 @@ class MpvEngine(QObject):
         """Останавливает текущий файл, не завершая процесс mpv."""
         self._stopping = True
         self._load_pending = False
+        self._entry_pending = False
         self._send(["stop"])
         self._position_ms = 0
         self._duration_ms = 0
@@ -13100,7 +13370,11 @@ class MpvEngine(QObject):
         ):
             # IPC ещё не поднялся: команды выполним после подключения
             if len(self._queue) < 50:
+                requests = self.__dict__.setdefault("_queue_requests", [])
+                if len(requests) != len(self._queue):
+                    requests[:] = [None] * len(self._queue)
                 self._queue.append(command)
+                requests.append(request_id)
             return
         payload: dict = {"command": command}
         if request_id is not None:
@@ -13122,6 +13396,7 @@ class MpvEngine(QObject):
             self._load_pending = True
             self._stopping = False
             self._entry_pending = True
+            self._entry_pending_at = time.monotonic()
         self._audio_gen = getattr(self, "_audio_gen", 0) + 1
         self._audio_retries = 0
         self._audio_ok = False
@@ -13240,6 +13515,16 @@ class MpvEngine(QObject):
         if not getattr(self, "_pending_audio", "") or getattr(self, "_audio_ok", False):
             return
         now = time.monotonic()
+        if self.__dict__.get("_load_pending", False):
+            # файл ещё не открылся: audio-add/get_property до file-loaded
+            # гоняются с loadfile и дают ложные «нет аудио»/лишние ретраи
+            return
+        if self.__dict__.get("_entry_pending", False):
+            pending_at = float(self.__dict__.get("_entry_pending_at", 0.0) or 0.0)
+            if pending_at and now - pending_at < 6.0:
+                return
+            # предохранитель: ответ с entry id мог не прийти (старый mpv/сбой IPC)
+            self._entry_pending = False
         if now - getattr(self, "_audio_verify_last", 0.0) < 3.0:
             return
         self._audio_verify_last = now
@@ -13524,11 +13809,13 @@ class MpvEngine(QObject):
         # автопереход только на реальный конец файла, не на ручной stop
         if reason in ("eof", ""):
             self._load_pending = False
+            self._entry_pending = False
             self._ended = True
             self._mark_media_idle()
             self.finished.emit()
         elif reason == "error":
             self._load_pending = False
+            self._entry_pending = False
             self._ended = True
             self._mark_media_idle()
             self.failed.emit("mpv: ошибка воспроизведения")
@@ -13541,10 +13828,12 @@ class MpvEngine(QObject):
             elif self.__dict__.get("_stopping", False):
                 # наш stop_media(): состояние и UI уже сброшены вызывающим
                 self._stopping = False
+                self._entry_pending = False
                 self._mark_media_idle()
             else:
                 # ручной stop (в т.ч. из старого menu.conf): не конец файла
                 self._ended = True
+                self._entry_pending = False
                 self._position_ms = 0
                 self._duration_ms = 0
                 self._audio_gen = getattr(self, "_audio_gen", 0) + 1
@@ -13654,7 +13943,9 @@ class MpvEngine(QObject):
             entry = payload.get("playlist_entry_id")
             if isinstance(entry, int):
                 self._entry_id = entry
-                self._entry_pending = False
+            # file-loaded сам по себе означает, что запрос loadfile завершён,
+            # даже если mpv не прислал playlist_entry_id в событии
+            self._entry_pending = False
             if (
                 self._pending_audio
                 and not getattr(self, "_audio_ok", False)
@@ -14800,6 +15091,22 @@ class LyricsScreen(QWidget):
             live=live,
             captions=subtitle_path,
         )
+
+    def set_stream_subtitle(self, path: str) -> None:
+        """Поздние субтитры (загружены фоном после старта видео)."""
+        if not path or not path:
+            return
+        if self._stream_subtitle_path == path:
+            return
+        if self._mpv is None:
+            self._stream_subtitle_path = path
+            return
+        if not (self._video_active or self._video_loading):
+            return
+        self._stream_subtitle_path = path
+        self._mpv._send(["sub-add", str(path), "select"])
+        self._mpv.set_property("sub-visibility", bool(self._text_enabled))
+        self._mpv_subtitles = True
 
     def _play_mpv(
         self,
@@ -18522,7 +18829,9 @@ class MusicWidget(QMainWindow):
         self._video_worker: Optional[VideoDownloadWorker] = None
         self._stream_worker: Optional[StreamResolveWorker] = None
         self._stream_url_cache: dict[tuple[str, int], tuple] = {}
-        self._prefetch_worker: Optional[StreamResolveWorker] = None
+        self._stream_prefetch_worker: Optional[StreamResolveWorker] = None
+        self._stream_request_key: Optional[tuple[str, int]] = None
+        self._captions_worker: Optional[CaptionsWorker] = None
         self._comments_cache: dict[str, list] = {}
         self._comments_worker: Optional[CommentsWorker] = None
         self._url_worker: Optional[UrlResolveWorker] = None
@@ -22302,6 +22611,10 @@ class MusicWidget(QMainWindow):
             self.lbl_status.setText("Волна: пока нет новых треков")
         if self._view == "library" and self._library_category == "wave":
             self._show_library("wave")
+        if added and self.__dict__.get("_video_active", False):
+            schedule = getattr(self, "_schedule_stream_prefetch", None)
+            if callable(schedule):
+                schedule()
 
     def _wave_fallback(self) -> None:
         """Волна не собралась: играем перемешанное из понравившихся."""
@@ -22406,6 +22719,10 @@ class MusicWidget(QMainWindow):
         if self._radio_waiting and not self._video_active:
             self._radio_waiting = False
             self._play_next_radio(refetch=False)
+        elif songs and self.__dict__.get("_video_active", False):
+            schedule = getattr(self, "_schedule_stream_prefetch", None)
+            if callable(schedule):
+                schedule()
 
     def _clear_prefetch(self) -> None:
         self._prefetched_song = None
@@ -22830,6 +23147,25 @@ class MusicWidget(QMainWindow):
     def _start_video_download(self, song: Song, allow_stream: bool = True) -> None:
         if not self._video_enabled:
             return
+        use_stream = bool(allow_stream and self._stream_video and _find_mpv())
+        stream_max_height = 0
+        if use_stream:
+            stream_max_height, _auto = self._video_quality_params()
+            req_key = (song.video_id, stream_max_height)
+            worker = self.__dict__.get("_stream_worker")
+            worker_busy = bool(
+                worker is not None
+                and worker.isRunning()
+                and getattr(worker, "video_id", "") == song.video_id
+                and int(getattr(worker, "max_height", 0)) == int(stream_max_height)
+            )
+            if worker_busy and self._video_pending_id == song.video_id:
+                return
+            if (
+                self.__dict__.get("_stream_request_key") == req_key
+                and self._video_pending_id == song.video_id
+            ):
+                return
         # не запускаем второй параллельный download того же трека
         if (
             self._video_worker is not None
@@ -22838,19 +23174,24 @@ class MusicWidget(QMainWindow):
         ):
             return
         self._video_pending_id = song.video_id
-        if allow_stream and self._stream_video and _find_mpv():
+        if use_stream:
+            max_height = stream_max_height
+            self._stream_request_key = (song.video_id, max_height)
             self.lbl_status.setText("Запускаю видео-поток…")
             self._set_play_icon(True)
             if self._lyrics_screen is not None:
                 self._lyrics_screen.begin_video_load()
-            max_height, _auto = self._video_quality_params()
             cached = self._stream_url_cache.pop((song.video_id, max_height), None)
             if cached is not None:
                 # префетч следующего трека уже готов - старт мгновенно
-                QTimer.singleShot(0, lambda: self._on_stream_resolved(cached))
+                QTimer.singleShot(
+                    0, lambda _r=cached, _k=req_key: self._on_stream_resolved(_r, _k)
+                )
                 return
             self._stream_worker = StreamResolveWorker(song.video_id, max_height)
-            self._stream_worker.finished.connect(self._on_stream_resolved)
+            self._stream_worker.finished.connect(
+                lambda _r, _k=req_key: self._on_stream_resolved(_r, _k)
+            )
             self._stream_worker.start()
             return
         self.lbl_status.setText(f"Выбираю качество видео ({self._video_quality})…")
@@ -22858,6 +23199,7 @@ class MusicWidget(QMainWindow):
         if self._lyrics_screen is not None:
             self._lyrics_screen.begin_video_load()
         max_height, auto_quality = self._video_quality_params()
+        dl_key = (song.video_id, max_height)
         self._video_worker = VideoDownloadWorker(
             song.video_id,
             self._video_dir,
@@ -22867,7 +23209,9 @@ class MusicWidget(QMainWindow):
             artists=song.artists,
         )
         self._track_worker(self._video_worker)
-        self._video_worker.finished.connect(self._on_video_downloaded)
+        self._video_worker.finished.connect(
+            lambda _r, _k=dl_key: self._on_video_downloaded(_r, _k)
+        )
         self._video_worker.status.connect(self._on_video_status)
         self._video_worker.start()
 
@@ -23132,6 +23476,15 @@ class MusicWidget(QMainWindow):
                 QTimer.singleShot(5000, self._retry_stream_when_online)
             return
         self._network_waits = 0
+        ls = self.__dict__.get("_lyrics_screen")
+        mpv = ls.__dict__.get("_mpv") if ls is not None else None
+        for url in (
+            ls.__dict__.get("_current_path", "") if ls is not None else "",
+            mpv.__dict__.get("_pending_video", "") if mpv is not None else "",
+            mpv.__dict__.get("_pending_audio", "") if mpv is not None else "",
+        ):
+            if url:
+                _mark_dead_media_host(url)
         # свежий resolve: закэшированные URL могли быть причиной сбоя
         # (retry с теми же URL зацикливался на одной ошибке)
         cache = getattr(self, "_stream_url_cache", None)
@@ -23163,50 +23516,173 @@ class MusicWidget(QMainWindow):
             live=True,
         )
 
-    def _schedule_stream_prefetch(self, ahead: int = 1) -> None:
-        """Ролики из списка результатов резолвятся в фоне, пока играет
-        текущий: переход «далее» тогда стартует без ожидания сети.
-        ahead=1 — следующий, ahead=2 — через один (цепочка из резолва)."""
-        if not self.current_song or not self._stream_video:
-            return
+    @staticmethod
+    def _is_stream_video_song(song) -> bool:
+        """Кандидат на потоковое видео YouTube (не локальный файл/канал/радио)."""
+        if not isinstance(song, Song) or song.source != "youtube":
+            return False
+        vid = getattr(song, "video_id", "") or ""
+        if not vid or vid.startswith(("channel:", "localvideo:", "tv:", "radio:")):
+            return False
+        return not is_existing_local_audio(getattr(song, "source_url", ""))
+
+    def _similar_prefetch_songs(self) -> list:
+        out: list = []
+        similar = self.__dict__.get("list_similar")
+        if similar is None:
+            return out
         try:
-            songs = self.list_results.songs()
+            count = similar.count()
+            for i in range(count):
+                item = similar.item(i)
+                row = similar.itemWidget(item) if item is not None else None
+                song = getattr(row, "song", None)
+                if isinstance(song, Song):
+                    out.append(song)
         except Exception:
-            return
-        ids = [song.video_id for song in songs]
-        if self.current_song.video_id not in ids:
-            return
-        index = ids.index(self.current_song.video_id)
-        nxt = None
-        for cand in songs[index + ahead :]:
-            if cand.source == "youtube" and not cand.video_id.startswith(
-                ("channel:", "localvideo:", "tv:", "radio:")
-            ):
-                nxt = cand
+            return out
+        return out
+
+    def _stream_prefetch_queue(self) -> list:
+        """Будущие YouTube-видео в порядке, в котором их возьмёт Next/авто-переход.
+
+        Учитывает приоритет радио/волны (_radio_queue), похожие (list_similar)
+        и контекст запуска/список (_list_candidates), а не только list_results.
+        """
+        cur = self.current_song
+        if cur is None:
+            return []
+        out: list = []
+        seen: set[str] = {cur.video_id}
+
+        def add(song) -> None:
+            if song is None or not self._is_stream_video_song(song):
+                return
+            if song.video_id in seen:
+                return
+            blocked = getattr(self, "_artist_blocked", None)
+            if callable(blocked) and blocked(song):
+                return
+            seen.add(song.video_id)
+            out.append(song)
+
+        list_songs: list = []
+        current_index = -1
+        try:
+            candidates = self._list_candidates()
+        except Exception:
+            candidates = []
+        for cand in candidates:
+            pos = next(
+                (i for i, s in enumerate(cand) if s.video_id == cur.video_id), -1
+            )
+            if pos >= 0:
+                list_songs, current_index = cand, pos
                 break
-        if nxt is None:
+        in_list = current_index >= 0
+        radio_on = bool(self.__dict__.get("_radio_enabled", False))
+        radio_queue = list(self.__dict__.get("_radio_queue", []) or [])
+        similar_songs = (
+            self._similar_prefetch_songs() if (radio_on or not in_list) else []
+        )
+        if radio_on:
+            for song in radio_queue:
+                add(song)
+            for song in similar_songs:
+                add(song)
+        elif not in_list:
+            for song in similar_songs:
+                add(song)
+        if (
+            in_list
+            and (not radio_on or (not radio_queue and not similar_songs))
+            and not self.__dict__.get("_shuffle", False)
+        ):
+            # _list_step вперёд; при shuffle следующий трек случаен — не угадываем
+            for song in list_songs[current_index + 1 :]:
+                add(song)
+        return out
+
+    def _schedule_stream_prefetch(self, ahead: int = 1) -> None:
+        """Резолвит в фоне следующий трек (радио/волна/похожие/контекст), пока
+        играет текущий: переход «далее»/авто-переход стартует без ожидания сети.
+        ahead=1 — следующий, ahead=2 — через один (цепочка из резолва)."""
+        if not self.current_song or not self.__dict__.get("_stream_video", False):
             return
+        downloaded_only = getattr(self, "_downloaded_only_enabled", None)
+        if callable(downloaded_only) and downloaded_only():
+            return
+        queue = self._stream_prefetch_queue()
+        if len(queue) < ahead:
+            return
+        nxt = queue[ahead - 1]
         max_height, _auto = self._video_quality_params()
         if (nxt.video_id, max_height) in self._stream_url_cache:
             return
-        if self._prefetch_worker is not None and self._prefetch_worker.isRunning():
+        worker = self.__dict__.get("_stream_prefetch_worker")
+        if worker is not None and worker.isRunning():
             return
         if len(self._stream_url_cache) > 8:
             self._stream_url_cache.clear()
-        self._prefetch_worker = StreamResolveWorker(nxt.video_id, max_height)
-        self._prefetch_worker.finished.connect(self._on_prefetch_resolved)
-        self._prefetch_worker.start()
+        worker = StreamResolveWorker(nxt.video_id, max_height)
+        self._stream_prefetch_worker = worker
+        worker.finished.connect(
+            lambda _r, _w=worker: self._on_prefetch_resolved(_r, _w)
+        )
+        track = getattr(self, "_track_worker", None)
+        if callable(track):
+            track(worker)
+        worker.start()
 
-    def _on_prefetch_resolved(self, result) -> None:
+    def _on_prefetch_resolved(self, result, worker=None) -> None:
         video_id, video_url, _audio, _headers, error, _captions = result
+        current = self.__dict__.get("_stream_prefetch_worker")
+        if worker is None:
+            worker = current
+        elif current is not None and current is not worker:
+            # воркер уже заменён более новым запросом — старый результат лишний
+            return
+        if current is worker:
+            self._stream_prefetch_worker = None
         if error or not video_url:
             return
-        worker = self._prefetch_worker
-        max_height = worker.max_height if worker is not None else 0
+        max_height = int(getattr(worker, "max_height", 0) or 0)
         self._stream_url_cache[(video_id, max_height)] = result
-        # цепочка: пока играет тот же трек, резолвим и ролик через один
-        if self.current_song and self.current_song.video_id != video_id:
+        # цепочка по актуальной очереди: если зарезолвили следующий трек текущего
+        # списка — готовим через один; если трек уже сменился на этот — следующий
+        queue = self._stream_prefetch_queue()
+        if queue and queue[0].video_id == video_id:
             self._schedule_stream_prefetch(ahead=2)
+        elif queue:
+            self._schedule_stream_prefetch(ahead=1)
+
+    def _start_captions_worker(self, video_id: str) -> None:
+        """Субтитры грузятся после старта видео и подключаются на лету."""
+        if not video_id or not has_captions_info(video_id):
+            return
+        worker = self.__dict__.get("_captions_worker")
+        if (
+            worker is not None
+            and worker.isRunning()
+            and getattr(worker, "video_id", "") == video_id
+        ):
+            return
+        worker = CaptionsWorker(video_id)
+        worker.finished.connect(self._on_captions_resolved)
+        self._captions_worker = worker
+        track = getattr(self, "_track_worker", None)
+        if callable(track):
+            track(worker)
+        worker.start()
+
+    def _on_captions_resolved(self, result) -> None:
+        video_id, path = result
+        if not path or not self.current_song or self.current_song.video_id != video_id:
+            return
+        screen = self.__dict__.get("_lyrics_screen")
+        setter = getattr(screen, "set_stream_subtitle", None) if screen else None
+        if callable(setter):
+            setter(path)
 
     def _on_comments_requested(self, video_id: str) -> None:
         if not video_id:
@@ -23238,15 +23714,33 @@ class MusicWidget(QMainWindow):
         if screen is not None and screen._comments_video_id == video_id:
             screen.set_comments(comments)
 
-    def _on_stream_resolved(self, result) -> None:
+    def _on_stream_resolved(self, result, request_key=None) -> None:
         video_id, video_url, audio_url, headers, error, captions = result
         if not self.current_song or self.current_song.video_id != video_id:
             return
-        if getattr(self, "_quality_request", None) not in (None, self._video_quality):
-            # пришла устаревшая резолюция (качество успели переключить ещё раз)
-            log_video("stream resolve stale (quality changed again), restarting")
-            self._start_video_download(self.current_song)
-            return
+        if request_key is not None:
+            # результат привязан к конкретному запросу (video_id, max_height):
+            # если пользователь успел сменить качество — это устаревший ответ
+            params = getattr(self, "_video_quality_params", None)
+            current_max = params()[0] if callable(params) else None
+            if request_key != (video_id, current_max):
+                log_video("stream resolve stale (quality changed), restarting")
+                self._start_video_download(self.current_song)
+                return
+            if self.__dict__.get("_stream_request_key") == request_key:
+                self._stream_request_key = None
+        else:
+            key = self.__dict__.get("_stream_request_key")
+            if key is not None and key[0] == video_id:
+                self._stream_request_key = None
+            if getattr(self, "_quality_request", None) not in (
+                None,
+                getattr(self, "_video_quality", None),
+            ):
+                # пришла устаревшая резолюция (качество успели переключить ещё раз)
+                log_video("stream resolve stale (quality changed again), restarting")
+                self._start_video_download(self.current_song)
+                return
         if error or not video_url:
             log_video(f"stream resolve failed: {error}")
             if self._quality_fallback_available():
@@ -23264,10 +23758,14 @@ class MusicWidget(QMainWindow):
             )
             self._mark_playing_kind("video")  # стрим-видео тоже помечаем типом
             self._apply_resume_to_screen()
+        if not captions and has_captions_info(video_id):
+            starter = getattr(self, "_start_captions_worker", None)
+            if callable(starter):
+                starter(video_id)
         self.lbl_status.setText("")
         self._schedule_stream_prefetch()
 
-    def _on_video_downloaded(self, result) -> None:
+    def _on_video_downloaded(self, result, request_key=None) -> None:
         video_id, path, error, height, clip_id = result
         if not self._video_enabled:
             return
@@ -23276,7 +23774,17 @@ class MusicWidget(QMainWindow):
         )
         if not self.current_song or self.current_song.video_id != video_id:
             return
-        if getattr(self, "_quality_request", None) not in (None, self._video_quality):
+        if request_key is not None:
+            params = getattr(self, "_video_quality_params", None)
+            current_max = params()[0] if callable(params) else None
+            if request_key != (video_id, current_max):
+                log_video("video download stale (quality changed), restarting")
+                self._start_video_download(self.current_song)
+                return
+        elif getattr(self, "_quality_request", None) not in (
+            None,
+            getattr(self, "_video_quality", None),
+        ):
             log_video("video download stale (quality changed again), restarting")
             self._start_video_download(self.current_song)
             return
@@ -24889,7 +25397,7 @@ class MusicWidget(QMainWindow):
     def _resolve_fresh_audio(self, song, apply_url, dead_url: str = "") -> None:
         """Свежие ссылки потока; применяем только аудио (видео не трогаем)."""
         if dead_url:
-            note_dead_audio_host(dead_url)
+            _mark_dead_media_host(dead_url)
         cache = self.__dict__.get("_stream_url_cache")
         if cache:
             for key in [k for k in cache if k[0] == song.video_id]:
