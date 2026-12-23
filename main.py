@@ -9,6 +9,7 @@ import threading
 import time
 import contextlib
 import json
+import math
 import shutil
 import subprocess
 import tempfile
@@ -203,10 +204,19 @@ AUDIO_LOUDNORM = "loudnorm=I=-16:TP=-1.5:LRA=11"
 
 
 # профили: ширина сцены без перехода на 5.1 (он будет на mpv)
+# binaural в ffmpeg-цепочках — запасной crossfeed (в системном ffmpeg нет sofalizer);
+# в mpv профиль строит sofalizer по SOFA HRTF из assets/sofa.
 AUDIO_PROFILE_FILTERS = {
     "stereo": "",
     "cinema": "stereowiden=delay=20:feedback=0.3:crossfeed=0.3:drymix=0.8",
     "headphones": "crossfeed=strength=0.35:range=0.6:slope=0.5",
+    "binaural": "crossfeed=strength=0.35:range=0.6:slope=0.5",
+}
+AUDIO_PROFILE_LABELS = {
+    "stereo": "Стерео",
+    "cinema": "Кино (широкая сцена)",
+    "headphones": "Наушники (bs2b)",
+    "binaural": "5.1 → наушники (SOFA HRTF)",
 }
 
 
@@ -4982,10 +4992,16 @@ def has_network(timeout: float = 1.5) -> bool:
 
 
 def mpv_audio_filter(profile: str) -> str:
-    """Аудио-фильтр mpv под выбранный звуковой профиль."""
+    """Аудио-фильтр mpv под выбранный звуковой профиль.
+
+    Наушники: bs2b (Bauer crossfeed, пресет cmoy) — есть в сборке mpv.
+    binaural здесь запасной вариант, если SOFA-файл не найден; обычно
+    профиль собирает sofalizer в mpv_music_chain/mpv_audio_chain.
+    """
     return {
         "cinema": "stereowiden",
-        "headphones": "crossfeed",
+        "headphones": "bs2b=profile=cmoy",
+        "binaural": "bs2b=profile=cmoy",
     }.get(profile or "stereo", "")
 
 
@@ -5023,25 +5039,38 @@ def mpv_audio_chain(
     pre_gain_db: Optional[float] = None,
     dialogue_boost_db: float = 0.0,
     dialogue_presence_db: float = 0.0,
+    hrtf_filter: str = "",
+    fx_filter: str = "",
 ) -> str:
     """Строка af для mpv.
 
     В 5.1: стерео-источник апмиксуется (surround), для настоящего 5.1 -
     только приведение layout. Затем уровни (pan), задержки (adelay) и лимитер.
-    Профили stereowiden/crossfeed в 5.1 не применяются: они для стерео/наушников.
+    Профили stereowiden/bs2b в 5.1 не применяются: они для стерео/наушников.
+    hrtf_filter (sofalizer) превращает 5.1 в бинауральное стерео и имеет
+    приоритет над surround: цепочка сама делает апмикс/layout до него.
+    fx_filter - эффекты «Улучшение»/«Ночной режим» (бас, эксайтер, динамика).
     """
     gain_filter = f"volume={pre_gain_db:.2f}dB" if pre_gain_db is not None else ""
     dlg = dialogue_graph(source_channels, dialogue_boost_db, dialogue_presence_db)
     dlg_parts = [gg for gg in (dlg, DIALOGUE_COMPRESSOR if dlg else "") if gg]
-    # порядок: DRC -> усиление по измерению -> диалоги -> апмикс -> калибровка -> лимитер
+    # порядок: DRC -> усиление -> FxSound -> диалоги -> апмикс -> калибровка -> лимитер
+    if hrtf_filter:
+        parts = [pp for pp in (compressor, gain_filter, fx_filter, *dlg_parts) if pp]
+        parts += _surround_parts(
+            source_channels, upmix_mode, dist_m, trim_db, center_boost_db
+        )
+        parts.append(hrtf_filter)
+        parts.append(f"alimiter=limit={limiter}:level=0:latency=1")
+        return "lavfi=[" + ",".join(parts) + "]"
     if not surround:
-        if not compressor and not gain_filter and not dlg:
+        if not compressor and not gain_filter and not dlg and not fx_filter:
             return profile_filter
-        parts = [compressor, gain_filter, *dlg_parts, profile_filter]
+        parts = [compressor, gain_filter, fx_filter, *dlg_parts, profile_filter]
         parts = [pp for pp in parts if pp]
         parts.append(f"alimiter=limit={limiter}:level=0:latency=1")
         return "lavfi=[" + ",".join(parts) + "]"
-    parts = [pp for pp in (compressor, gain_filter, *dlg_parts) if pp]
+    parts = [pp for pp in (compressor, gain_filter, fx_filter, *dlg_parts) if pp]
     parts += _surround_parts(
         source_channels, upmix_mode, dist_m, trim_db, center_boost_db
     )
@@ -5091,12 +5120,157 @@ def _asset_path(rel: str) -> Path:
     return Path(__file__).resolve().parent / rel
 
 
+SOFA_HRTF_ASSET = "assets/sofa/mit_kemar_normal_pinna.sofa"
+
+
+def _lavfi_escape_path(path: str) -> str:
+    """Путь для значения опции в lavfi-графе (Windows: C: -> C\\\\:)."""
+    return str(path).replace("\\", "/").replace(":", "\\\\:")
+
+
+def sofa_hrtf_path(settings=None) -> str:
+    """SOFA-файл HRTF: пользовательский sofa_hrtf или встроенный MIT KEMAR."""
+    custom = ""
+    if settings is not None:
+        try:
+            custom = str(settings.value("sofa_hrtf", "") or "").strip()
+        except Exception:
+            custom = ""
+    if custom:
+        try:
+            candidate = Path(custom)
+            if candidate.is_file():
+                return str(candidate)
+        except OSError:
+            pass
+    asset = _asset_path(SOFA_HRTF_ASSET)
+    return str(asset) if asset.is_file() else ""
+
+
+def mpv_hrtf_filter(settings=None) -> str:
+    """Фильтр sofalizer для mpv (5.1 -> бинауральное стерео); '' без SOFA."""
+    path = sofa_hrtf_path(settings)
+    if not path:
+        return ""
+    return f"sofalizer=sofa={_lavfi_escape_path(path)}:gain=1.0"
+
+
+ENHANCE_SHADER_FILES = {
+    "fsr": ("fsr/FSR.glsl", "fsr/adaptive-sharpen.glsl"),
+    "sharpen": ("fsr/adaptive-sharpen.glsl",),
+    "anime4k": ("anime4k/Anime4K_Upscale_CNN_x2_M.glsl",),
+}
+ENHANCE_MODES = ("off", *ENHANCE_SHADER_FILES, "rife")
+
+
 def enhance_shader_paths(mode: str) -> list[str]:
-    """Шейдеры опции «Улучшение»: Anime4K CNN M (MIT, bench E1/E2)."""
-    if str(mode or "off") != "anime4k":
-        return []
-    shader = _asset_path("assets/shaders/anime4k/Anime4K_Upscale_CNN_x2_M.glsl")
-    return [str(shader)] if shader.exists() else []
+    """Шейдеры опции «Улучшение видео»: FSR/Adaptive Sharpen/Anime4K."""
+    rels = ENHANCE_SHADER_FILES.get(str(mode or "off"), ())
+    paths: list[str] = []
+    for rel in rels:
+        shader = _asset_path(f"assets/shaders/{rel}")
+        if shader.exists():
+            paths.append(str(shader))
+    return paths
+
+
+RIFE_ASSET_DIR = "assets/rife"
+
+
+def rife_asset_dir() -> str:
+    """Каталог портативного runtime RIFE (rife.vpy + Python + VapourSynth)."""
+    root = _asset_path(RIFE_ASSET_DIR)
+    if (root / "rife.vpy").is_file() and (root / "python.exe").is_file():
+        return str(root)
+    return ""
+
+
+def rife_runtime_env(
+    base: Optional[dict[str, str]] = None,
+) -> Optional[dict[str, str]]:
+    """Окружение mpv для RIFE: PATH с runtime и VSSCRIPT_PATH; None без ассетов."""
+    root = rife_asset_dir()
+    if not root:
+        return None
+    env = dict(os.environ if base is None else base)
+    path_key = next((key for key in env if key.upper() == "PATH"), "PATH")
+    old_path = env.get(path_key, "")
+    env[path_key] = root + (os.pathsep + old_path if old_path else "")
+    env["VSSCRIPT_PATH"] = str(
+        Path(root) / "Lib" / "site-packages" / "vapoursynth" / "vsscript.dll"
+    )
+    env["YTMW_RIFE_DIR"] = root
+    return env
+
+
+def rife_vf_string(script_path: str = "") -> str:
+    """vf для mpv: vapoursynth="C:/.../rife.vpy"; '' если скрипта нет."""
+    if script_path:
+        path = Path(script_path)
+    else:
+        root = rife_asset_dir()
+        if not root:
+            return ""
+        path = Path(root) / "rife.vpy"
+    if not path.is_file():
+        return ""
+    return f'vapoursynth="{path.resolve().as_posix()}"'
+
+
+RTX_VSR_MAX_SCALE = 4.0
+RTX_VSR_MIN_GAIN = 1.05
+
+
+def rtx_prefs_enabled(settings=None) -> bool:
+    """Включён ли RTX-фильтр видео (VSR или HDR) в QSettings."""
+    try:
+        if settings is None:
+            settings = QSettings("SubQ", "YouTubeMusicWidget")
+        for key in ("rtx_vsr", "rtx_hdr"):
+            if str(settings.value(key, "false") or "false").lower() == "true":
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def rtx_vsr_scale(
+    src_w: int, src_h: int, target_w: int, target_h: int, fill: bool = False
+) -> float:
+    """Множитель RTX VSR, чтобы увеличенный кадр покрыл область видео.
+
+    0.0 - апскейл не нужен (источник не меньше цели или нет размеров).
+    VSR работает в диапазоне 1.0-4.0: округляем вверх до 0.01, чтобы кадр
+    не оказался чуть меньше цели и VO не дотягивал его обычным масштабом.
+    """
+    try:
+        sw, sh = int(src_w), int(src_h)
+        tw, th = int(target_w), int(target_h)
+    except (TypeError, ValueError):
+        return 0.0
+    if sw <= 0 or sh <= 0 or tw <= 0 or th <= 0:
+        return 0.0
+    rx, ry = tw / sw, th / sh
+    ratio = max(rx, ry) if fill else min(rx, ry)
+    if ratio <= RTX_VSR_MIN_GAIN:
+        return 0.0
+    if ratio >= RTX_VSR_MAX_SCALE:
+        return RTX_VSR_MAX_SCALE
+    return math.ceil(round(ratio * 100, 6)) / 100
+
+
+def rtx_vf_string(scale: float, hdr: bool = False) -> str:
+    """Фильтр mpv d3d11vpp для RTX VSR/HDR; пусто - фильтр не нужен."""
+    scale_val = max(0.0, float(scale or 0.0))
+    use_scale = scale_val > 1.0
+    if not use_scale and not hdr:
+        return ""
+    parts = ["d3d11vpp=scaling-mode=nvidia"]
+    if use_scale:
+        parts.append(f"scale={scale_val:.2f}")
+    if hdr:
+        parts.append("nvidia-true-hdr")
+    return ":".join(parts)
 
 
 GOVERNOR_MAX_STEP = 3
@@ -5206,6 +5380,42 @@ def dialogue_graph(channels: int, boost_db: float, presence_db: float) -> str:
     return f"pan=stereo|c0={1.0 + a:.4f}*c0+{a:.4f}*c1|c1={a:.4f}*c0+{1.0 + a:.4f}*c1"
 
 
+AUDIO_FX_LABELS = {
+    "off": "выкл",
+    "enhance": "Улучшение (бас + детали)",
+    "night": "Ночной (тихо и ровно)",
+}
+AUDIO_FX_MODES = tuple(AUDIO_FX_LABELS)
+
+
+def audio_fx_filter(mode: str = "off") -> str:
+    """FxSound-стиль эффекты ровно для mpv (лёгкие lavfi-фильтры).
+
+    enhance: полка низа + эксайтер верхов + динамическая ясность середины.
+    night: мягкий компрессор + dynaudnorm + динамический подъём разборчивости
+    на тихих местах (тихий просмотр без скачков громкости).
+    """
+    mode = str(mode or "off")
+    if mode == "enhance":
+        return (
+            "lowshelf=f=90:t=q:w=0.7:g=2.5,"
+            "aexciter=amount=1.3:drive=7.5:freq=6500:ceil=9999:blend=0,"
+            "adynamicequalizer=threshold=0.2:dfrequency=700:dqfactor=1:"
+            "tfrequency=3000:tqfactor=1.4:attack=15:release=150:"
+            "ratio=2:range=1.4:mode=boostbelow"
+        )
+    if mode == "night":
+        return (
+            "acompressor=threshold=0.063:ratio=2.5:attack=20:release=350:"
+            "makeup=2.0:detection=rms,"
+            "dynaudnorm=f=250:g=15:p=0.92:m=20:r=0.2,"
+            "adynamicequalizer=threshold=0.25:dfrequency=700:dqfactor=1:"
+            "tfrequency=3000:tqfactor=1.2:attack=20:release=200:"
+            "ratio=2:range=1.6:mode=boostbelow"
+        )
+    return ""
+
+
 def music_norm_filter(mode: str = "loudnorm", gain_db: Optional[float] = None) -> str:
     """Нормализация громкости музыки: '' | loudnorm | dynaudnorm | twopass.
 
@@ -5255,11 +5465,15 @@ def mpv_music_chain(
     loudness_gain_db: Optional[float] = None,
     dialogue_boost_db: float = 0.0,
     dialogue_presence_db: float = 0.0,
+    hrtf_filter: str = "",
+    upmix_mode: str = "auto",
+    fx_filter: str = "",
 ) -> str:
     """Цепочка для музыки из оригинала: EQ, нормализация, профиль/5.1, лимитер.
 
     Нормализация стоит до апмикса: громкость измеряется на стерео-источнике,
-    а не на синтезированных каналах 5.1.
+    а не на синтезированных каналах 5.1. hrtf_filter (sofalizer) заменяет
+    профиль/5.1 и выдаёт бинауральное стерео.
     """
     parts: list[str] = [AUDIO_EQ]
     if compressor:
@@ -5267,6 +5481,8 @@ def mpv_music_chain(
     norm = music_norm_filter(normalize, loudness_gain_db)
     if norm:
         parts.append(norm)
+    if fx_filter:
+        parts.append(fx_filter)  # FxSound-эффекты после нормализации
     dlg = dialogue_graph(
         source_channels if source_channels > 0 else 2,
         dialogue_boost_db,
@@ -5275,12 +5491,17 @@ def mpv_music_chain(
     if dlg:
         parts.append(dlg)
         parts.append(DIALOGUE_COMPRESSOR)
-    if surround:
+    if hrtf_filter:
+        parts += _surround_parts(
+            source_channels, upmix_mode, dist_m, trim_db, center_boost_db
+        )
+        parts.append(hrtf_filter)
+    elif surround:
         parts += _surround_parts(
             source_channels, "auto", dist_m, trim_db, center_boost_db
         )
     else:
-        profile_filter = AUDIO_PROFILE_FILTERS.get(profile, "")
+        profile_filter = mpv_audio_filter(profile)
         if profile_filter:
             parts.append(profile_filter)
     parts.append("alimiter=limit=0.84:level=0:latency=1")
@@ -5298,18 +5519,22 @@ def apply_mpv_audio(
     """Применяет профиль/5.1/калибровку/DRC к mpv-движку (видео или музыке)."""
     profile = str(settings.value("audio_profile", "stereo") or "stereo")
     surround = str(settings.value("mpv_51", "false")).lower() == "true"
+    upmix = str(settings.value("upmix_mode", "auto") or "auto")
+    hrtf = mpv_hrtf_filter(settings) if profile == "binaural" else ""
+    binaural = bool(hrtf)
+    audio_fx = str(settings.value("audio_fx", "off") or "off")
     drc = str(settings.value("ac3_drc", "movie") or "movie")
     drc_scale = {"off": 0.0, "movie": 0.5, "night": 1.0}.get(drc, 0.5)
+    if audio_fx == "night":
+        drc_scale = 1.0  # ночной режим усиливает и встроенный DRC AC-3
     engine.set_property("ad-lavc-o", f"drc_scale={drc_scale}")
-    # бинауральный даунмикс: 5.1-источник в наушниках без surround-режима
-    # сводится в стерео с HRTF вместо плоского — объём «как в кино» в наушниках
-    engine.set_property(
-        "audio-normalize-downmix",
-        "binaural" if profile == "headphones" and not surround else "no",
-    )
+    # audio-normalize-downmix — булев флаг mpv (значение binaural он отвергает);
+    # объём в наушниках даёт bs2b (стерео) или sofalizer (5.1 -> бинаурально)
+    engine.set_property("audio-normalize-downmix", "no")
     # pass-through битстрима на ресивер (HDMI/SPDIF): AC3/DTS/TrueHD без декодирования
     spdif = str(settings.value("spdif_passthrough", "false")).lower() == "true"
     engine.set_property("ad-spdif", "ac3,dts,eac3,truehd" if spdif else "")
+    fx_filter = audio_fx_filter(audio_fx) if not spdif else ""
     codec = ""
     try:
         codec = str(engine.audio_codec() or "").lower()
@@ -5350,7 +5575,7 @@ def apply_mpv_audio(
         engine.set_audio_filter(
             mpv_music_chain(
                 profile,
-                surround,
+                surround and not binaural,
                 source_channels,
                 dist,
                 trim,
@@ -5360,12 +5585,33 @@ def apply_mpv_audio(
                 loudness_gain_db=loud_gain,
                 dialogue_boost_db=dlg_boost,
                 dialogue_presence_db=dlg_presence,
+                hrtf_filter=hrtf,
+                upmix_mode=upmix,
+                fx_filter=fx_filter,
             )
         )
-        engine.set_audio_channels("5.1" if surround else "auto")
+        engine.set_audio_channels("5.1" if surround and not binaural else "auto")
         return
-    if surround:
-        upmix = str(settings.value("upmix_mode", "auto") or "auto")
+    if binaural:
+        engine.set_audio_filter(
+            mpv_audio_chain(
+                False,
+                source_channels,
+                "",
+                dist,
+                trim,
+                center,
+                upmix_mode=upmix,
+                compressor=compressor,
+                pre_gain_db=loud_gain,
+                dialogue_boost_db=dlg_boost,
+                dialogue_presence_db=dlg_presence,
+                hrtf_filter=hrtf,
+                fx_filter=fx_filter,
+            )
+        )
+        engine.set_audio_channels("auto")
+    elif surround:
         engine.set_audio_filter(
             mpv_audio_chain(
                 True,
@@ -5379,11 +5625,12 @@ def apply_mpv_audio(
                 pre_gain_db=loud_gain,
                 dialogue_boost_db=dlg_boost,
                 dialogue_presence_db=dlg_presence,
+                fx_filter=fx_filter,
             )
         )
         engine.set_audio_channels("5.1")
     else:
-        # stereowiden/crossfeed - только для стерео/наушников
+        # stereowiden/bs2b - только для стерео/наушников
         engine.set_audio_filter(
             mpv_audio_chain(
                 False,
@@ -5393,8 +5640,9 @@ def apply_mpv_audio(
                 pre_gain_db=loud_gain,
                 dialogue_boost_db=dlg_boost,
                 dialogue_presence_db=dlg_presence,
+                fx_filter=fx_filter,
             )
-            if compressor or loud_gain is not None or dlg_boost > 0
+            if compressor or loud_gain is not None or dlg_boost > 0 or fx_filter
             else mpv_audio_filter(profile)
         )
         engine.set_audio_channels("auto")
@@ -6080,13 +6328,16 @@ def mpv_launch_args(
     volume: int = 80,
     audio_filter: str = "",
     audio_channels: str = "auto",
+    rtx: bool = False,
 ) -> list[str]:
     """Аргументы запуска mpv: встроен в окно, управление по IPC.
 
     Профиль рендера намеренно лёгкий: spline36 вместо ewa_lanczossharp,
     без interpolation/deband/динамического tone-mapping — тяжёлый профиль
     на gpu-next давал перекомпиляции шейдеров по 4–14 с и перегруз в fullscreen.
+    rtx=True (только для окна): нативное d3d11va-декодирование под d3d11vpp.
     """
+    hwdec = "d3d11va" if (rtx and hwnd is not None) else "auto-safe"
     args = [
         exe,
         "--no-terminal",
@@ -6105,7 +6356,7 @@ def mpv_launch_args(
         "--alang=ru,orig,en",
         "--slang=ru,orig,en",
         "--subs-with-matching-audio=forced",
-        "--hwdec=auto-safe",
+        f"--hwdec={hwdec}",
         "--cache=yes",
         "--demuxer-max-bytes=64MiB",
         "--demuxer-readahead-secs=30",
@@ -12515,6 +12766,7 @@ class MpvEngine(QObject):
     playlist_pos_changed = pyqtSignal(int)  # какой файл плейлиста играет
     buffering_changed = pyqtSignal(bool)  # mpv ждёт данных (paused-for-cache)
     audio_exhausted = pyqtSignal(int)  # gen: аудиопоток мёртв, нужен свежий URL
+    hwdec_changed = pyqtSignal(str)  # hwdec-current после file-loaded
 
     _PIPE_COUNTER = 0
 
@@ -12536,6 +12788,7 @@ class MpvEngine(QObject):
         self._audio_codec = ""
         self._video_w = 0
         self._video_h = 0
+        self._hwdec_current = ""
         self._requested_channels = ""
         self._pending_audio = ""
         self._audio_gen = 0
@@ -12586,15 +12839,20 @@ class MpvEngine(QObject):
         MpvEngine._PIPE_COUNTER += 1
         self._pipe = f"ytmw_mpv_{os.getpid()}_{MpvEngine._PIPE_COUNTER}"
         hwnd = int(self._target.winId()) if self._target is not None else None
-        args = mpv_launch_args(exe, hwnd, "\\\\.\\pipe\\" + self._pipe, self._volume)
+        rtx = hwnd is not None and rtx_prefs_enabled()
+        args = mpv_launch_args(
+            exe, hwnd, "\\\\.\\pipe\\" + self._pipe, self._volume, rtx=rtx
+        )
         if self._config_dir:
             args.append(f"--config-dir={self._config_dir}")
+        env = rife_runtime_env()
         try:
             self._process = subprocess.Popen(
                 args,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=env,
                 creationflags=_hidden_process_flags(),
             )
         except Exception as exc:
@@ -12916,6 +13174,7 @@ class MpvEngine(QObject):
             # новый файл: каналы ещё неизвестны, апмикс решаем заново
             self._source_channels = 0
             self._audio_codec = ""
+            self._hwdec_current = ""  # до ответа hwdec-current нового файла
             self._paused = False
             self._frame_drops = 0
             self._est_frames = 0
@@ -13076,6 +13335,19 @@ class MpvEngine(QObject):
 
     def audio_codec(self) -> str:
         return getattr(self, "_audio_codec", "")
+
+    def hwdec_current(self) -> str:
+        return str(getattr(self, "_hwdec_current", "") or "")
+
+    def video_size(self) -> tuple[int, int]:
+        return (
+            int(getattr(self, "_video_w", 0) or 0),
+            int(getattr(self, "_video_h", 0) or 0),
+        )
+
+    def refresh_hwdec(self) -> None:
+        """Перечитать hwdec-current (например, после смены hwdec на лету)."""
+        self._send(["get_property", "hwdec-current"], request_id=12)
 
     def frame_stats(self) -> tuple[int, int]:
         """(потерянные кадры VO, всего кадров по оценке mpv) для регулятора нагрузки."""
@@ -13315,7 +13587,10 @@ class MpvEngine(QObject):
                 f"rate={params.get('samplerate')}"
             )
         elif request == 12:
-            log_video(f"mpv hwdec-current={payload.get('data')}")
+            hwdec = str(payload.get("data") or "")
+            self._hwdec_current = hwdec
+            log_video(f"mpv hwdec-current={hwdec}")
+            self.hwdec_changed.emit(hwdec)
         elif request == 30 and isinstance(payload.get("data"), dict):
             entry = payload["data"].get("playlist_entry_id")
             if isinstance(entry, int):
@@ -14327,16 +14602,46 @@ class LyricsScreen(QWidget):
             == "true"
         )
         fill.toggled.connect(self._toggle_video_fill)
-        enhance = menu.addAction("Улучшение (мультфильмы, Anime4K)")
-        enhance.setCheckable(True)
-        enhance.setChecked(
-            str(
-                QSettings("SubQ", "YouTubeMusicWidget").value("video_enhance", "off")
-                or "off"
-            )
-            == "anime4k"
+        enhance_menu = menu.addMenu("Улучшение видео")
+        current_enh = str(
+            QSettings("SubQ", "YouTubeMusicWidget").value("video_enhance", "off")
+            or "off"
         )
-        enhance.toggled.connect(self._toggle_enhancement)
+        if current_enh not in ENHANCE_MODES:
+            current_enh = "off"
+        for key, label in (
+            ("off", "Выкл"),
+            ("fsr", "FSR 1.0 + Adaptive Sharpen (видео, лёгкий)"),
+            ("sharpen", "Adaptive Sharpen (только резкость)"),
+            ("anime4k", "Anime4K (мультфильмы, CNN)"),
+            ("rife", "RIFE 4.6 (интерполяция 2x, AI / Vulkan)"),
+        ):
+            action = enhance_menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(current_enh == key)
+            action.triggered.connect(
+                lambda _checked=False, k=key: self._set_enhance_mode(k)
+            )
+        rtx_vsr = menu.addAction("RTX Video Super Resolution (NVIDIA)")
+        rtx_vsr.setCheckable(True)
+        rtx_vsr.setChecked(
+            str(
+                QSettings("SubQ", "YouTubeMusicWidget").value("rtx_vsr", "false")
+                or "false"
+            ).lower()
+            == "true"
+        )
+        rtx_vsr.toggled.connect(self._toggle_rtx_vsr)
+        rtx_hdr = menu.addAction("RTX Video HDR (SDR → HDR, NVIDIA)")
+        rtx_hdr.setCheckable(True)
+        rtx_hdr.setChecked(
+            str(
+                QSettings("SubQ", "YouTubeMusicWidget").value("rtx_hdr", "false")
+                or "false"
+            ).lower()
+            == "true"
+        )
+        rtx_hdr.toggled.connect(self._toggle_rtx_hdr)
         menu.addSeparator()
         autocrop = menu.addAction("Автообрезка чёрных полос")
         autocrop.setCheckable(True)
@@ -14473,6 +14778,7 @@ class LyricsScreen(QWidget):
         self._mpv.audio_params_changed.connect(self._on_audio_params)
         self._mpv.surround_unavailable.connect(self._on_surround_unavailable)
         self._mpv.buffering_changed.connect(self._on_buffering)
+        self._mpv.hwdec_changed.connect(self._on_mpv_hwdec)
 
     def play_stream(
         self,
@@ -14547,6 +14853,8 @@ class LyricsScreen(QWidget):
                 self._mpv.set_property("interpolation", "no")
         _LOUDNESS_HOLD.set()  # не мешаем рендеру фоновым анализом
         self._apply_enhancement()
+        self._apply_mpv_hwdec()  # d3d11va для RTX, иначе auto-safe
+        self._rtx_vf_sent = None  # новый файл: vf применим после hwdec-current
         self._apply_video_fill()  # panscan применяется и к новому файлу
         self._gov_reset()
         self._apply_mpv_audio()
@@ -14577,7 +14885,7 @@ class LyricsScreen(QWidget):
         return True
 
     def _apply_enhancement(self) -> None:
-        """Опция «Улучшение (мультфильмы)»: Anime4K из настроек видео."""
+        """Опция «Улучшение видео»: шейдеры выбранного режима из настроек."""
         if self._mpv is None:
             return
         mode = (
@@ -14588,12 +14896,148 @@ class LyricsScreen(QWidget):
         self._enhance_shaders = ";".join(shaders)
         self._mpv.set_property("glsl-shaders", self._enhance_shaders)
 
-    def _toggle_enhancement(self, checked: bool) -> None:
-        QSettings("SubQ", "YouTubeMusicWidget").setValue(
-            "video_enhance", "anime4k" if checked else "off"
-        )
+    def _set_enhance_mode(self, mode: str) -> None:
+        mode = str(mode or "off")
+        if mode not in ENHANCE_MODES:
+            return
+        settings = QSettings("SubQ", "YouTubeMusicWidget")
+        if mode != "off":
+            # RTX VSR/HDR и шейдеры - взаимоисключающие апскейлеры
+            settings.setValue("rtx_vsr", "false")
+            settings.setValue("rtx_hdr", "false")
+        settings.setValue("video_enhance", mode)
         self._apply_enhancement()
+        self._apply_rtx_vsr()
         self._gov_reset()  # базовая конфигурация рендера изменилась
+
+    def _toggle_enhancement(self, checked: bool) -> None:
+        self._set_enhance_mode("anime4k" if checked else "off")
+
+    # ----- RTX Video Super Resolution / RTX Video HDR (NVIDIA d3d11vpp) -----
+
+    def _rtx_enabled(self) -> bool:
+        settings = QSettings("SubQ", "YouTubeMusicWidget")
+        for key in ("rtx_vsr", "rtx_hdr"):
+            if str(settings.value(key, "false") or "false").lower() == "true":
+                return True
+        return False
+
+    def _hwdec_is_native(self) -> bool:
+        mpv = getattr(self, "_mpv", None)
+        getter = getattr(mpv, "hwdec_current", None)
+        hwdec = str(getter() or "") if getter is not None else ""
+        hwdec = hwdec.lower()
+        return hwdec.startswith("d3d11va") and "copy" not in hwdec
+
+    def _rtx_target_pixels(self) -> tuple[int, int]:
+        video = getattr(self, "video", None)
+        if video is None:
+            return 0, 0
+        try:
+            dpr = float(video.devicePixelRatioF())
+        except Exception:
+            dpr = 1.0
+        return (
+            int(round(video.width() * dpr)),
+            int(round(video.height() * dpr)),
+        )
+
+    def _toggle_rtx_vsr(self, checked: bool) -> None:
+        QSettings("SubQ", "YouTubeMusicWidget").setValue(
+            "rtx_vsr", "true" if checked else "false"
+        )
+        self._rtx_enabled_changed(checked)
+
+    def _toggle_rtx_hdr(self, checked: bool) -> None:
+        QSettings("SubQ", "YouTubeMusicWidget").setValue(
+            "rtx_hdr", "true" if checked else "false"
+        )
+        self._rtx_enabled_changed(checked)
+
+    def _rtx_enabled_changed(self, enabled: bool) -> None:
+        if enabled:
+            # RTX-фильтр и Anime4K не накладываем друг на друга
+            QSettings("SubQ", "YouTubeMusicWidget").setValue("video_enhance", "off")
+            self._enhance_shaders = ""
+            if self._mpv is not None:
+                self._mpv.set_property("glsl-shaders", "")
+            self._ensure_rtx_hwdec()
+        self._apply_rtx_vsr()
+        if enabled:
+            self._gov_reset()
+
+    def _ensure_rtx_hwdec(self) -> None:
+        """d3d11vpp живёт только на нативном d3d11va: переключаем декодер."""
+        mpv = getattr(self, "_mpv", None)
+        if mpv is None or not getattr(self, "_video_active", False):
+            return
+        if self._hwdec_is_native():
+            return
+        self._mpv_hwdec_value = "d3d11va"
+        mpv.set_property("hwdec", "d3d11va")
+        log_video("rtx video: switch hwdec=d3d11va")
+        refresh = getattr(mpv, "refresh_hwdec", None)
+        if refresh is not None:
+            QTimer.singleShot(700, refresh)
+
+    def _apply_mpv_hwdec(self) -> None:
+        """hwdec для нового файла: d3d11va при RTX, иначе auto-safe."""
+        mpv = getattr(self, "_mpv", None)
+        if mpv is None:
+            return
+        hwdec = "d3d11va" if self._rtx_enabled() else "auto-safe"
+        if getattr(self, "_mpv_hwdec_value", "") == hwdec:
+            return
+        self._mpv_hwdec_value = hwdec
+        mpv.set_property("hwdec", hwdec)
+
+    def _on_mpv_hwdec(self, hwdec: str) -> None:
+        """mpv ответил hwdec-current: применяем/снимаем RTX-фильтр."""
+        self._apply_rtx_vsr()
+
+    def _apply_rtx_vsr(self) -> None:
+        """RTX VSR/HDR через d3d11vpp (только нативный d3d11va) или RIFE в vf."""
+        mpv = getattr(self, "_mpv", None)
+        if mpv is None:
+            return
+        settings = QSettings("SubQ", "YouTubeMusicWidget")
+        mode = str(settings.value("video_enhance", "off") or "off")
+        vsr = str(settings.value("rtx_vsr", "false") or "false").lower() == "true"
+        hdr = str(settings.value("rtx_hdr", "false") or "false").lower() == "true"
+        vf = ""
+        active = bool(getattr(self, "_video_active", False))
+        if mode == "rife":
+            vf = rife_vf_string() if active else ""
+        elif (vsr or hdr) and active and self._hwdec_is_native():
+            src_w, src_h = 0, 0
+            size_getter = getattr(mpv, "video_size", None)
+            if size_getter is not None:
+                src_w, src_h = size_getter()
+            scale = 0.0
+            if vsr:
+                tw, th = self._rtx_target_pixels()
+                scale = rtx_vsr_scale(
+                    src_w, src_h, tw, th, fill=self._video_fill_enabled()
+                )
+            vf = rtx_vf_string(scale, hdr=hdr)
+        if getattr(self, "_rtx_vf_sent", None) == vf:
+            return
+        self._rtx_vf_sent = vf
+        mpv.set_property("vf", vf)
+        log_video(
+            f"video filter: vf={vf!r} (mode={mode} vsr={vsr} hdr={hdr} active={active})"
+        )
+
+    def _schedule_rtx_apply(self) -> None:
+        """Размер окна сменился: пересчитать масштаб VSR после паузы."""
+        if not self._rtx_enabled():
+            return
+        timer = getattr(self, "_rtx_apply_timer", None)
+        if timer is None:
+            timer = self._rtx_apply_timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._apply_rtx_vsr)
+        timer.start(350)
 
     def _video_fill_enabled(self) -> bool:
         return (
@@ -14626,6 +15070,7 @@ class LyricsScreen(QWidget):
             else Qt.AspectRatioMode.KeepAspectRatio
         )
         self.video.update()
+        self._apply_rtx_vsr()  # «Заполнить экран» меняет требуемый масштаб VSR
 
     def _gov_reset(self) -> None:
         """Сброс регулятора нагрузки на новый файл: базовая конфигурация рендера."""
@@ -14760,8 +15205,16 @@ class LyricsScreen(QWidget):
             return
         self._video_active = True
         self._video_loading = False
-        self._sync_dialogue_button()
         self._apply_mpv_audio()  # кодек известен: компрессор только для не-AC-3
+        if (
+            str(
+                QSettings("SubQ", "YouTubeMusicWidget").value("video_enhance", "off")
+                or "off"
+            )
+            == "rife"
+        ):
+            self._apply_rtx_vsr()  # RIFE включаем после появления активного видео
+        self._sync_dialogue_button()
         if self._stream_source:
             # счётчик сбрасываем только после устойчивого воспроизведения
             QTimer.singleShot(30000, self._maybe_reset_stream_retries)
@@ -15021,6 +15474,7 @@ class LyricsScreen(QWidget):
             return
         self._fs_was_playing = False
         if self._engine == "mpv" and self._mpv is not None and self._video_active:
+            self._apply_rtx_vsr()  # применить новый масштаб VSR до снятия паузы
             log_video("fullscreen transition: resume playback")
             self._mpv.set_property("pause", False)
 
@@ -15762,6 +16216,7 @@ class LyricsScreen(QWidget):
             self._show_controls_temp()
         if obj is self.video and event.type() == QEvent.Type.Resize:
             self._layout_video_overlays()
+            self._schedule_rtx_apply()
         return super().eventFilter(obj, event)
 
     def mouseDoubleClickEvent(self, event) -> None:  # type: ignore[override]
@@ -23581,7 +24036,8 @@ class MusicWidget(QMainWindow):
         for key, label in (
             ("stereo", "Стерео"),
             ("cinema", "Кино (широкая сцена)"),
-            ("headphones", "Наушники"),
+            ("headphones", "Наушники (bs2b)"),
+            ("binaural", "5.1 → наушники (SOFA HRTF)"),
         ):
             action = audio.addAction(label)
             action.setCheckable(True)
@@ -23643,6 +24099,15 @@ class MusicWidget(QMainWindow):
             action.setChecked(current_dlg == key)
             action.triggered.connect(
                 lambda _checked=False, k=key: self._set_dialogue_mode(k)
+            )
+        fx_menu = audio.addMenu("Эффекты FxSound-стиля (в mpv)")
+        current_fx = str(self.settings.value("audio_fx", "off") or "off")
+        for key in AUDIO_FX_MODES:
+            action = fx_menu.addAction(AUDIO_FX_LABELS[key])
+            action.setCheckable(True)
+            action.setChecked(current_fx == key)
+            action.triggered.connect(
+                lambda _checked=False, k=key: self._set_audio_fx(k)
             )
         mpv_audio = audio.addAction("Музыка через mpv (без pygame) — после перезапуска")
         mpv_audio.setCheckable(True)
@@ -23857,8 +24322,22 @@ class MusicWidget(QMainWindow):
         self.settings.setValue("audio_profile", profile)
         self.player.audio_profile = profile
         self._refresh_mpv_audio()
-        labels = {"stereo": "Стерео", "cinema": "Кино", "headphones": "Наушники"}
+        labels = {
+            "stereo": "Стерео",
+            "cinema": "Кино",
+            "headphones": "Наушники",
+            "binaural": "5.1 → наушники (SOFA HRTF)",
+        }
         self.lbl_status.setText(f"Звук: {labels[profile]}")
+
+    def _set_audio_fx(self, mode: str) -> None:
+        """Эффекты «Улучшение»/«Ночной режим» (бас, эксайтер, динамика)."""
+        mode = str(mode or "off")
+        if mode not in AUDIO_FX_MODES:
+            return
+        self.settings.setValue("audio_fx", mode)
+        self._refresh_mpv_audio()
+        self.lbl_status.setText(f"Эффекты звука: {AUDIO_FX_LABELS[mode]}")
 
     def _set_youtube_cookies(self, mode: str) -> None:
         """Куки браузера для yt-dlp: средство от антибота YouTube."""

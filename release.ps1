@@ -126,7 +126,7 @@ if (Test-Path ".venv-build\Scripts\python.exe") { $buildPy = ".venv-build\Script
 Write-Host "build python: $buildPy"
 $buildOk = $false
 foreach ($attempt in 1..4) {
-    & $buildPy -m PyInstaller --noconfirm --onefile --windowed --name "EngineX Player" --collect-data ytmusicapi --distpath dist --workpath build --specpath . main.py
+    & $buildPy -m PyInstaller --noconfirm --onefile --windowed --name "EngineX Player" --collect-data ytmusicapi --add-data "assets;assets" --distpath dist --workpath build --specpath . main.py
     if ($LASTEXITCODE -eq 0) { $buildOk = $true; break }
     Write-Warning "PyInstaller attempt $attempt failed (native flake; see docs/TEST_QUARANTINE.txt)"
     Remove-Item build -Recurse -Force -ErrorAction SilentlyContinue

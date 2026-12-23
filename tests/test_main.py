@@ -3239,7 +3239,8 @@ def test_music_norm_filter_modes():
 def test_mpv_audio_filter_by_profile():
     """Профили звука переходят в фильтры mpv."""
     assert main.mpv_audio_filter("cinema") == "stereowiden"
-    assert main.mpv_audio_filter("headphones") == "crossfeed"
+    assert main.mpv_audio_filter("headphones") == "bs2b=profile=cmoy"
+    assert main.mpv_audio_filter("binaural") == "bs2b=profile=cmoy"
     assert main.mpv_audio_filter("stereo") == ""
     assert main.mpv_audio_filter("unknown") == ""
 

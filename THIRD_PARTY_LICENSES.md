@@ -33,6 +33,50 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
 OR OTHER DEALINGS IN THE SOFTWARE.
 
+### FidelityFX Super Resolution 1.0 (shader)
+- File: `assets/shaders/fsr/FSR.glsl`
+- Source: https://github.com/navik677/mpv-upscaler (port of AMD FidelityFX
+  SDK, `ffx_fsr1.h`, to mpv's `//!HOOK` format)
+- License: MIT (Copyright (C) 2026 Advanced Micro Devices, Inc.); full
+  notice and license text in the shader header.
+
+### adaptive-sharpen (shader)
+- File: `assets/shaders/fsr/adaptive-sharpen.glsl`
+- Source: https://github.com/navik677/mpv-upscaler (bacondither's adaptive
+  sharpen 2021-10-17, mpv port by igv)
+- License: BSD-2-Clause (Copyright (c) 2015-2021, bacondither); full notice
+  and license text in the shader header.
+
+### MIT KEMAR HRTF (SOFA)
+- File: `assets/sofa/mit_kemar_normal_pinna.sofa`
+- Source: https://sofacoustics.org/data/database/mit/mit_kemar_normal_pinna.sofa
+- Original measurements: Bill Gardner and Keith Martin, MIT Media Laboratory,
+  1994 (http://sound.media.mit.edu/resources/KEMAR/).
+- License: provided without usage restrictions; citation requested —
+  Gardner, W.G. and Martin, K.D. (1995), "HRTF Measurements of a KEMAR
+  Dummy-Head Microphone", MIT Media Lab.
+- Used by the "5.1 → headphones (SOFA HRTF)" audio profile via mpv's
+  sofalizer filter.
+
+### RIFE 4.6 runtime (VapourSynth + RIFE-ncnn-Vulkan)
+- Directory: `assets/rife/` (Python 3.12 embeddable runtime, VapourSynth R82,
+  `librife.dll`, RIFE v4.6 ncnn/Vulkan weights, `rife.vpy`)
+- Bundle: https://github.com/Lafourkad/mpv-RIFE (v1.0.0) — MIT
+  (`assets/rife/LICENSE-MPV-RIFE.txt`)
+- Python 3.12 embeddable runtime — PSF License
+  (`assets/rife/LICENSE-PYTHON.txt`)
+- VapourSynth R82 — LGPL-2.1-or-later
+  (`assets/rife/LICENSE-LGPL-2.1.txt`); source:
+  https://github.com/vapoursynth/vapoursynth
+- VapourSynth-RIFE-ncnn-Vulkan plugin (`librife.dll`) — MIT, HolyWu
+  (`assets/rife/LICENSE-VapourSynth-RIFE-ncnn-Vulkan.txt`); source:
+  https://github.com/styler00dollar/VapourSynth-RIFE-ncnn-Vulkan
+- RIFE v4.6 model/algorithm — MIT, Megvii Inc.
+  (`assets/rife/LICENSE-RIFE.txt`); source: https://github.com/hzwer/ECCV2022-RIFE
+- ncnn (Vulkan inference in `librife.dll`) — BSD-3-Clause, Tencent
+  (`assets/rife/LICENSE-ncnn.txt`); source: https://github.com/Tencent/ncnn
+- Details and file layout: `assets/rife/README.txt`
+
 ## External tools invoked as subprocesses (not bundled by this project)
 
 - **mpv** — GPL-2.0-or-later (https://mpv.io). The application drives an

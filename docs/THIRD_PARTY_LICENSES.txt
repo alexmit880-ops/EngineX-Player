@@ -15,6 +15,30 @@ EngineX Player — сторонние компоненты и лицензии
 - ytmusicapi — MIT License.
 - requests, urllib3 — Apache License 2.0.
 - pygame (только запасной аудиодвижок) — LGPL-2.1.
+- Шейдер Anime4K (`assets/shaders/anime4k/Anime4K_Upscale_CNN_x2_M.glsl`,
+  S-вариант — только для бенчмарка) — MIT, bloc97,
+  https://github.com/bloc97/Anime4K (текст в `assets/shaders/anime4k/LICENSE`).
+- Шейдер FSR 1.0 (`assets/shaders/fsr/FSR.glsl`) — FidelityFX Super Resolution
+  1.0 (EASU+RCAS), MIT, Advanced Micro Devices, Inc.; порт для mpv из
+  https://github.com/navik677/mpv-upscaler; текст лицензии в заголовке файла.
+- Шейдер adaptive-sharpen (`assets/shaders/fsr/adaptive-sharpen.glsl`) —
+  BSD-2-Clause, bacondither, порт для mpv igv; текст лицензии в заголовке файла.
+- HRTF SOFA MIT KEMAR (`assets/sofa/mit_kemar_normal_pinna.sofa`) — измерения
+  HRTF: Bill Gardner и Keith Martin, MIT Media Laboratory, 1994
+  (http://sound.media.mit.edu/resources/KEMAR/). Данные предоставлены без
+  ограничений на использование; запрошено цитирование Gardner & Martin (1995).
+  Конвертация в SOFA: SOFA Toolbox / https://sofacoustics.org/data/database/mit/.
+- RIFE 4.6 runtime (`assets/rife/`): портативный Python 3.12 embeddable —
+  PSF License (`LICENSE-PYTHON.txt`); VapourSynth R82 — LGPL-2.1-or-later
+  (`LICENSE-LGPL-2.1.txt`, исходники: https://github.com/vapoursynth/vapoursynth);
+  обвязка mpv-RIFE v1.0.0 — MIT, Lafourkad (`LICENSE-MPV-RIFE.txt`,
+  https://github.com/Lafourkad/mpv-RIFE); плагин VapourSynth-RIFE-ncnn-Vulkan
+  (`librife.dll`) — MIT, HolyWu (`LICENSE-VapourSynth-RIFE-ncnn-Vulkan.txt`,
+  https://github.com/styler00dollar/VapourSynth-RIFE-ncnn-Vulkan);
+  RIFE v4.6 (модель/алгоритм) — MIT, Megvii Inc. (`LICENSE-RIFE.txt`,
+  https://github.com/hzwer/ECCV2022-RIFE); ncnn — BSD-3-Clause, Tencent
+  (`LICENSE-ncnn.txt`, https://github.com/Tencent/ncnn). Подробности —
+  `assets/rife/README.txt`.
 
 Внешние инструменты (находятся в системе, отдельно скачиваются)
 ----------------------------------------------------------------

@@ -86,9 +86,10 @@ def _apply(values):
     return engine.props
 
 
-def test_headphones_profile_uses_binaural_downmix() -> None:
+def test_headphones_profile_keeps_valid_downmix_flag() -> None:
+    # mpv принимает у audio-normalize-downmix только yes/no; binaural был ошибкой
     props = _apply({"audio_profile": "headphones"})
-    assert props.get("audio-normalize-downmix") == "binaural"
+    assert props.get("audio-normalize-downmix") == "no"
     assert props.get("ad-spdif") == ""
 
 
