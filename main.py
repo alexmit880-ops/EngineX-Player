@@ -142,6 +142,16 @@ ENVELOPE_RATE = 8000  # Гц для анализа громкости
 ENVELOPE_WINDOW = 0.05  # окно анализа (50 мс)
 VIDEO_MAX_HEIGHT = 1080
 VIDEO_QUALITY_LEVELS = ("auto", "360p", "480p", "720p", "1080p", "Максимум")
+# Шаг вниз при долгом буферизовании стрима: медленно сети — легче поток,
+# а не мёртвое ожидание с последующим фризом на cache_end.
+VIDEO_DOWNGRADE_CHAIN = {
+    "Максимум": "1080p",
+    "1080p": "720p",
+    "720p": "480p",
+    "480p": "360p",
+    "auto": "720p",
+}
+VIDEO_BUFFERING_DOWNGRADE_S = 12.0
 WAVE_MOODS = (
     ("Бодро", "energetic"),
     ("Спокойно", "chill"),
@@ -3620,6 +3630,30 @@ def sleep_ramp_volume(
     if remaining_s <= 0:
         return 0
     return max(0, round(start * remaining_s / fade_s))
+
+
+def crossfade_ramp_volume(
+    base_volume: int,
+    *,
+    remaining_s: float | None = None,
+    elapsed_s: float | None = None,
+    fade_s: float = 2.0,
+) -> int:
+    """Громкость для перехода между треками.
+
+    remaining_s задан — затухание к концу трека (та же линейная рампа, что у
+    таймера сна); elapsed_s задан — нарастание от начала трека. fade_s<=0
+    или ни один из аргументов не задан — базовая громкость без изменений.
+    """
+    base = max(0, int(base_volume))
+    if fade_s <= 0:
+        return base
+    if remaining_s is not None:
+        return sleep_ramp_volume(base, remaining_s, fade_s)
+    if elapsed_s is not None:
+        progress = min(1.0, max(0.0, elapsed_s / fade_s))
+        return max(0, round(base * progress))
+    return base
 
 
 def format_sleep_remaining(seconds: float) -> str:
@@ -18764,6 +18798,27 @@ class MusicWidget(QMainWindow):
         self._sleep_timer = QTimer(self)
         self._sleep_timer.setInterval(1000)
         self._sleep_timer.timeout.connect(self._on_sleep_tick)
+        # кроссфейд: затухание в последние секунды трека и нарастание в начале
+        # следующего (без второго потока: тот же движок, только громкость mpv)
+        try:
+            self._crossfade_s = int(self.settings.value("crossfade_s", "2") or 2)
+        except Exception:
+            self._crossfade_s = 2
+        if self._crossfade_s not in (0, 2, 4):
+            self._crossfade_s = 2
+        self._crossfade_base_audio: Optional[int] = None
+        self._crossfade_base_video: Optional[int] = None
+        self._crossfade_in_started: Optional[float] = None
+        self._crossfade_in_vid = ""
+        self._crossfade_in_done_vid = ""
+        self._crossfade_in_base = 80
+        self._crossfade_out_active = False
+        self._crossfade_out_vid = ""
+        self._crossfade_out_base = 80
+        self._crossfade_timer = QTimer(self)
+        self._crossfade_timer.setInterval(200)
+        self._crossfade_timer.timeout.connect(self._crossfade_tick)
+        self._crossfade_timer.start()
         self._play_event_id = 0
         self._play_log_song: Optional[Song] = None
         self._user_switched = False
@@ -24721,12 +24776,24 @@ class MusicWidget(QMainWindow):
         queue_action.triggered.connect(
             lambda _checked=False: self._set_sleep_to_queue_end()
         )
+        crossfade_menu = menu.addMenu("Переход между треками")
+        for secs, label in ((0, "Выкл"), (2, "2 секунды"), (4, "4 секунды")):
+            crossfade_action = crossfade_menu.addAction(label)
+            crossfade_action.setCheckable(True)
+            crossfade_action.setChecked(
+                int(self.__dict__.get("_crossfade_s", 2) or 0) == secs
+            )
+            crossfade_action.triggered.connect(
+                lambda _checked=False, s=secs: self._set_crossfade_s(s)
+            )
         lb_action = menu.addAction("Скробблинг ListenBrainz… (токен)")
         lb_action.triggered.connect(self._prompt_lb_token)
         lf_action = menu.addAction("Скробблинг Last.fm… (подключить)")
         lf_action.triggered.connect(self._connect_lastfm)
         stats_action = menu.addAction("Статистика прослушивания…")
         stats_action.triggered.connect(self._show_stats)
+        cache_action = menu.addAction("Кэш: размер и очистка…")
+        cache_action.triggered.connect(self._show_cache_dialog)
         downloaded_only_action = menu.addAction("Только загруженные")
         downloaded_only_action.setCheckable(True)
         downloaded_only_action.setChecked(self._downloaded_only_enabled())
@@ -24781,6 +24848,68 @@ class MusicWidget(QMainWindow):
     def _show_stats(self) -> None:
         rows = self._events.listening_rows()
         StatsDialog(rows, self).exec()
+
+    def _show_cache_dialog(self) -> None:
+        """Размеры кэшей и очистка по папкам (загруженные — только с подтверждением)."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Кэш")
+        dialog.resize(460, 300)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(
+            QLabel(
+                "Миниатюры безопасны. Аудио и видео — это ваша загруженная "
+                "библиотека («Только загруженные»): очистка удалит файлы безвозвратно."
+            )
+        )
+        rows = [
+            ("Миниатюры", _thumb_cache_dir(), "Очистить миниатюры", False),
+            ("Загруженные аудио", _audio_cache_dir(), "Удалить аудио", True),
+            ("Загруженные видео", _video_cache_dir(), "Удалить видео", True),
+        ]
+        labels: list[QLabel] = []
+
+        def refresh() -> None:
+            for label, (_name, folder, _btn, _confirm) in zip(labels, rows):
+                total, count = cache_folder_stats(folder)
+                label.setText(f"{format_cache_bytes(total)} · {count} файлов")
+
+        for name, folder, button_text, needs_confirm in rows:
+            row_layout = QHBoxLayout()
+            caption = QLabel(name)
+            value_label = QLabel()
+            row_layout.addWidget(caption)
+            row_layout.addWidget(value_label)
+            labels.append(value_label)
+            button = QPushButton(button_text)
+            row_layout.addWidget(button)
+            layout.addLayout(row_layout)
+
+            def _clear(
+                _folder=folder,
+                _name=name,
+                _confirm=needs_confirm,
+                _dialog=dialog,
+            ) -> None:
+                if _confirm:
+                    answer = QMessageBox.question(
+                        _dialog,
+                        "Очистить кэш?",
+                        f"Удалить все файлы: {_name}?",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No,
+                    )
+                    if answer != QMessageBox.StandardButton.Yes:
+                        return
+                removed, freed = clear_cache_folder(_folder)
+                log_video(f"cache cleared {_name}: {removed} files, {freed} bytes")
+                refresh()
+
+            button.clicked.connect(_clear)
+        refresh()
+        close_button = QPushButton("Закрыть")
+        close_button.clicked.connect(dialog.accept)
+        layout.addWidget(close_button)
+        dialog.exec()
 
     def _show_disliked(self) -> None:
         self._set_view("library")
@@ -25069,6 +25198,142 @@ class MusicWidget(QMainWindow):
         if screen is not None and getattr(screen, "_mpv", None) is not None:
             screen._mpv.set_property("volume", volume)
 
+    def _set_crossfade_s(self, seconds: int) -> None:
+        """Длительность перехода между треками (0 — выключен)."""
+        self._crossfade_s = int(seconds)
+        self.settings.setValue("crossfade_s", str(self._crossfade_s))
+        if self._crossfade_s <= 0:
+            # вернуть громкость, если выключили посреди рампы
+            base = self.__dict__.get("_crossfade_out_base") or self.__dict__.get(
+                "_crossfade_in_base"
+            )
+            self._crossfade_in_started = None
+            self._crossfade_out_active = False
+            if base:
+                try:
+                    engine = self._crossfade_engine()
+                    if engine is not None and callable(
+                        getattr(engine, "set_volume", None)
+                    ):
+                        engine.set_volume(int(base))
+                except Exception:
+                    pass
+
+    def _crossfade_engine(self):
+        """(движок, ключ базовой громкости) активного контекста или (None, '')."""
+        ls = self.__dict__.get("_lyrics_screen")
+        if (
+            self.__dict__.get("_video_active", False)
+            and ls is not None
+            and getattr(ls, "_mpv", None) is not None
+        ):
+            return ls._mpv, "_crossfade_base_video"
+        player = self.__dict__.get("player")
+        return (player, "_crossfade_base_audio") if player is not None else (None, "")
+
+    def _crossfade_tick(self, now: float | None = None) -> None:
+        """200 мс: fade-out в конце трека и fade-in в начале следующего.
+
+        Базовая (пользовательская) громкость сэмплируется только вне эпизодов
+        рампы и хранится в виджете: движок во время рампы перезаписывает свою.
+        Таймер сна (_sleep_ramped) владеет громкостью сам — не вмешиваемся.
+        """
+        fade = float(self.__dict__.get("_crossfade_s", 0) or 0)
+        if fade <= 0 or self.__dict__.get("_sleep_ramped", False):
+            return
+        song = self.__dict__.get("current_song")
+        if song is None:
+            return
+        vid = str(getattr(song, "video_id", "") or "")
+        engine, base_key = self._crossfade_engine()
+        if engine is None or getattr(engine, "paused", False):
+            return
+        set_volume = getattr(engine, "set_volume", None)
+        if not callable(set_volume):
+            return
+        try:
+            pos_ms = int(engine.position_ms())
+            dur_ms = int(engine.duration_ms())
+        except Exception:
+            return
+        if dur_ms <= 0 or pos_ms < 0:
+            return
+        moment = time.monotonic() if now is None else float(now)
+        dur_s = dur_ms / 1000.0
+        remaining_s = (dur_ms - pos_ms) / 1000.0
+
+        def sampled_volume() -> Optional[int]:
+            inner = getattr(engine, "_engine", None)
+            target = inner if inner is not None else engine
+            value = getattr(target, "_volume", None)
+            return int(value) if isinstance(value, (int, float)) else None
+
+        in_started = self.__dict__.get("_crossfade_in_started")
+        if (
+            in_started is not None
+            and str(self.__dict__.get("_crossfade_in_vid", "") or "") != vid
+        ):
+            self._crossfade_in_started = None
+            in_started = None
+        if (
+            bool(self.__dict__.get("_crossfade_out_active", False))
+            and str(self.__dict__.get("_crossfade_out_vid", "") or "") != vid
+        ):
+            self._crossfade_out_active = False
+
+        if in_started is not None:
+            base = int(self.__dict__.get("_crossfade_in_base", 80) or 80)
+            elapsed = moment - float(in_started)
+            if elapsed >= fade:
+                self._crossfade_in_started = None
+                self._crossfade_in_done_vid = vid
+                set_volume(base)
+            else:
+                set_volume(crossfade_ramp_volume(base, elapsed_s=elapsed, fade_s=fade))
+            return
+
+        base_stored = self.__dict__.get(base_key)
+        if (
+            vid
+            and vid != str(self.__dict__.get("_crossfade_in_done_vid", "") or "")
+            and dur_s > 2 * fade
+            and pos_ms < fade * 1000
+        ):
+            base = (
+                int(base_stored)
+                if base_stored is not None
+                else (sampled_volume() or 80)
+            )
+            self._crossfade_in_base = base
+            self._crossfade_in_started = moment
+            self._crossfade_in_vid = vid
+            set_volume(0)
+            return
+
+        if dur_s > fade + 1 and remaining_s <= fade:
+            if not self.__dict__.get("_crossfade_out_active", False):
+                base = (
+                    int(base_stored)
+                    if base_stored is not None
+                    else (sampled_volume() or 80)
+                )
+                self._crossfade_out_base = base
+                self._crossfade_out_active = True
+                self._crossfade_out_vid = vid
+            base = int(self.__dict__.get("_crossfade_out_base", 80) or 80)
+            set_volume(sleep_ramp_volume(base, remaining_s, fade))
+            return
+
+        if self.__dict__.get("_crossfade_out_active", False):
+            # перемотка назад до конца рампы: вернуть громкость
+            self._crossfade_out_active = False
+            set_volume(int(self.__dict__.get("_crossfade_out_base", 80) or 80))
+            return
+
+        sampled = sampled_volume()
+        if sampled is not None:
+            setattr(self, base_key, sampled)
+
     def _expire_sleep_timer(self) -> None:
         self._sleep_preset_min = 0
         self._sleep_mode = ""
@@ -25351,6 +25616,10 @@ class MusicWidget(QMainWindow):
             return
         self._ensure_audio_last = now
         try:
+            self._maybe_downgrade_stream_quality(now)
+        except Exception:
+            pass
+        try:
             if (
                 self._video_active
                 and self._lyrics_screen is not None
@@ -25361,6 +25630,46 @@ class MusicWidget(QMainWindow):
                 self.player.ensure_audio()
         except Exception:
             pass
+
+    def _maybe_downgrade_stream_quality(self, now: float | None = None) -> bool:
+        """Длительная буферизация VOD-стрима — шаг качества вниз (один за эпизод).
+
+        Вызывается из 5-секундного тика; эпизод считается от первой пробы
+        с _buffering=True. Следующий шаг возможен только после нового эпизода
+        буферизации (флаг сбрасывается, когда буферизация кончается).
+        """
+        ls = self.__dict__.get("_lyrics_screen")
+        if ls is None or not self.__dict__.get("_video_active", False):
+            self._buffering_since = None
+            return False
+        song = self.__dict__.get("current_song")
+        vid = getattr(song, "video_id", "") or ""
+        if self.__dict__.get("_buffering_downgrade_vid") != vid:
+            self._buffering_downgrade_vid = vid
+            self._buffering_since = None
+        if getattr(ls, "_stream_live", False):
+            self._buffering_since = None
+            return False
+        if not getattr(ls, "_buffering", False):
+            self._buffering_since = None
+            return False
+        moment = time.monotonic() if now is None else now
+        since = self.__dict__.get("_buffering_since")
+        if since is None:
+            self._buffering_since = moment
+            return False
+        if moment - float(since) < VIDEO_BUFFERING_DOWNGRADE_S:
+            return False
+        quality = self.__dict__.get("_video_quality")
+        nxt = VIDEO_DOWNGRADE_CHAIN.get(str(quality or "")) if quality else None
+        self._buffering_since = moment
+        if nxt is None:
+            return False
+        log_video(
+            f"buffering {moment - float(since):.0f}s: quality downgrade {quality} -> {nxt}"
+        )
+        self._on_quality_changed(nxt)
+        return True
 
     def _prefetch_alt_audio(self, song, primary_audio_url: str) -> None:
         """Запасной аудиокомпаньон с другого хоста — в фоне, пока играет основной."""
@@ -26411,6 +26720,57 @@ def _video_cache_dir() -> Path:
     )
     folder.mkdir(parents=True, exist_ok=True)
     return folder
+
+
+def cache_folder_stats(folder: Path) -> tuple[int, int]:
+    """(байты, файлов) в папке кэша рекурсивно; отсутствующая папка — (0, 0)."""
+    total = 0
+    count = 0
+    try:
+        if not folder.exists():
+            return 0, 0
+        for item in folder.rglob("*"):
+            if item.is_file():
+                try:
+                    total += item.stat().st_size
+                    count += 1
+                except OSError:
+                    continue
+    except OSError:
+        return total, count
+    return total, count
+
+
+def format_cache_bytes(total: int) -> str:
+    """Человекочитаемый размер кэша."""
+    value = float(max(0, int(total)))
+    for unit in ("Б", "КБ", "МБ", "ГБ"):
+        if value < 1024 or unit == "ГБ":
+            if unit == "Б":
+                return f"{int(value)} Б"
+            return f"{value:.1f} {unit}".replace(".", ",")
+        value /= 1024.0
+    return f"{value:.1f} ГБ".replace(".", ",")
+
+
+def clear_cache_folder(folder: Path) -> tuple[int, int]:
+    """Удаляет все файлы папки кэша. Возвращает (удалено файлов, освобождено байт)."""
+    removed = 0
+    freed = 0
+    try:
+        items = [p for p in folder.rglob("*") if p.is_file()] if folder.exists() else []
+    except OSError:
+        return 0, 0
+    for item in items:
+        try:
+            size = item.stat().st_size
+        except OSError:
+            size = 0
+        with contextlib.suppress(OSError):
+            item.unlink()
+            removed += 1
+            freed += size
+    return removed, freed
 
 
 def prune_cache(folder: Path, max_bytes: int) -> int:

@@ -182,6 +182,20 @@ SHA-256: ``$hash``
 
 Проверка в PowerShell: ``certutil -hashfile EngineX-Player-Setup.exe SHA256``
 "@ | Set-Content $notes -Encoding utf8
+    $branch = (git rev-parse --abbrev-ref HEAD).Trim()
+    if (-not $branch -or $branch -eq "HEAD") { throw "cannot determine git branch for push" }
+    git push origin "HEAD:$branch"
+    if ($LASTEXITCODE -ne 0) { throw "git push failed" }
+    $tagRev = (git rev-list -n 1 "v$Version" 2>$null)
+    if ($tagRev) {
+        $headRev = (git rev-parse HEAD).Trim()
+        if ($tagRev.Trim() -ne $headRev) { throw "tag v$Version already exists at a different commit" }
+    } else {
+        git tag "v$Version"
+        if ($LASTEXITCODE -ne 0) { throw "git tag failed" }
+    }
+    git push origin "v$Version"
+    if ($LASTEXITCODE -ne 0) { throw "git push tag failed" }
     gh release create "v$Version" "dist\EngineX-Player-Setup.exe" --title "EngineX Player $Version" --notes-file $notes
     if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
     Write-Host "published v$Version"

@@ -686,3 +686,147 @@ def test_fresh_audio_only_refreshes_when_video_host_is_googlevideo(monkeypatch):
     )
     assert applied == ["https://rr2---sn-b.googlevideo.com/videoplayback?a=new"]
     assert played == []
+
+
+def _buffering_widget(monkeypatch, quality, buffering=True, live=False, since_ago=13.0):
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    w = main.MusicWidget.__new__(main.MusicWidget)
+    w.current_song = main.Song(video_id="vidbuf00001", title="T", source="youtube")
+    w._video_active = True
+    w._video_quality = quality
+    w._lyrics_screen = SimpleNamespace(_buffering=buffering, _stream_live=live)
+    now = time.monotonic()
+    w._buffering_since = now - since_ago if since_ago is not None else None
+    w._buffering_downgrade_vid = "vidbuf00001"
+    calls = []
+    w._on_quality_changed = calls.append
+    return w, calls, now
+
+
+def test_long_buffering_downgrades_stream_quality(monkeypatch):
+    """Буферизация дольше ~12 с на 1080p — шаг вниз, а не ждать мёртвым потоком."""
+    w, calls, now = _buffering_widget(monkeypatch, "1080p")
+    assert w._maybe_downgrade_stream_quality(now) is True
+    assert calls == ["720p"]
+
+
+def test_short_buffering_keeps_quality(monkeypatch):
+    w, calls, now = _buffering_widget(monkeypatch, "1080p", since_ago=5.0)
+    assert w._maybe_downgrade_stream_quality(now) is False
+    assert calls == []
+
+
+def test_buffering_end_resets_timer(monkeypatch):
+    w, calls, now = _buffering_widget(monkeypatch, "1080p", buffering=False)
+    assert w._maybe_downgrade_stream_quality(now) is False
+    assert w.__dict__["_buffering_since"] is None
+    assert calls == []
+
+
+def test_lowest_quality_and_live_stream_not_downgraded(monkeypatch):
+    w, calls, now = _buffering_widget(monkeypatch, "360p")
+    assert w._maybe_downgrade_stream_quality(now) is False
+    assert calls == []
+    w2, calls2, now2 = _buffering_widget(monkeypatch, "1080p", live=True)
+    assert w2._maybe_downgrade_stream_quality(now2) is False
+    assert calls2 == []
+
+
+def test_cache_folder_stats_and_clear_only_that_folder(tmp_path):
+    """Очистка кэша удаляет файлы только выбранной папки и возвращает объём."""
+    thumbs = tmp_path / "thumb_cache"
+    audio = tmp_path / "audio_cache"
+    thumbs.mkdir()
+    audio.mkdir()
+    (thumbs / "a.jpg").write_bytes(b"x" * 100)
+    (thumbs / "b.jpg").write_bytes(b"y" * 50)
+    (audio / "song.opus").write_bytes(b"z" * 1000)
+
+    total, count = main.cache_folder_stats(thumbs)
+    assert (total, count) == (150, 2)
+    assert main.format_cache_bytes(150) == "150 Б"
+
+    removed, freed = main.clear_cache_folder(thumbs)
+    assert (removed, freed) == (2, 150)
+    assert list(thumbs.iterdir()) == []
+    assert (audio / "song.opus").exists()  # загруженные не тронуты
+
+
+def test_cache_dialog_entry_in_settings_menu_source():
+    """Пункт «Кэш» в меню настроек ведёт в диалог размера/очистки."""
+    import inspect
+
+    src = inspect.getsource(main.MusicWidget._show_main_menu)
+    assert "Кэш: размер и очистка" in src
+    assert "_show_cache_dialog" in src
+    assert callable(getattr(main.MusicWidget, "_show_cache_dialog", None))
+
+
+def test_crossfade_ramp_helper():
+    """Линейная рампа: fade-out к концу трека и fade-in от его начала."""
+    assert main.crossfade_ramp_volume(80, remaining_s=10.0, fade_s=2.0) == 80
+    assert main.crossfade_ramp_volume(80, remaining_s=1.0, fade_s=2.0) == 40
+    assert main.crossfade_ramp_volume(80, remaining_s=0.0, fade_s=2.0) == 0
+    assert main.crossfade_ramp_volume(80, elapsed_s=0.0, fade_s=2.0) == 0
+    assert main.crossfade_ramp_volume(80, elapsed_s=1.0, fade_s=2.0) == 40
+    assert main.crossfade_ramp_volume(80, elapsed_s=2.0, fade_s=2.0) == 80
+    assert main.crossfade_ramp_volume(80, elapsed_s=0.0, fade_s=0.0) == 80
+
+
+def _crossfade_widget(monkeypatch, pos_ms, dur_ms, fade=2, volume=80):
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    sent = []
+    player = SimpleNamespace(
+        position_ms=lambda: pos_ms,
+        duration_ms=lambda: dur_ms,
+        set_volume=sent.append,
+        _volume=volume,
+        paused=False,
+    )
+    w = main.MusicWidget.__new__(main.MusicWidget)
+    w.current_song = main.Song(video_id="vidfade0001", title="T", source="youtube")
+    w._video_active = False
+    w._lyrics_screen = None
+    w.player = player
+    w._crossfade_s = fade
+    w._sleep_ramped = False
+    w._crossfade_in_started = None
+    w._crossfade_in_vid = ""
+    w._crossfade_in_done_vid = ""
+    w._crossfade_out_active = False
+    w._crossfade_out_vid = ""
+    return w, sent
+
+
+def test_crossfade_fades_out_at_track_end(monkeypatch):
+    """За 2 с до конца громкость уходит к нулю от запомненной пользовательской."""
+    w, sent = _crossfade_widget(monkeypatch, pos_ms=179_000, dur_ms=180_000, volume=90)
+    now = time.monotonic()
+    w._crossfade_tick(now)
+    assert sent and sent[-1] == 45  # осталось 1 с из 2 -> половина от 90
+    w.player.position_ms = lambda: 180_000
+    w._crossfade_tick(now + 0.2)
+    assert sent[-1] == 0
+
+
+def test_crossfade_fades_in_at_track_start(monkeypatch):
+    """Новый трек стартует с нуля и возвращается к пользовательской громкости."""
+    w, sent = _crossfade_widget(monkeypatch, pos_ms=0, dur_ms=180_000, volume=80)
+    now = time.monotonic()
+    w._crossfade_tick(now)
+    assert sent[-1] == 0
+    w.player.position_ms = lambda: 1000
+    w._crossfade_tick(now + 1.0)
+    assert sent[-1] == 40
+    w._crossfade_tick(now + 2.5)
+    assert sent[-1] == 80  # рампа завершена, громкость восстановлена
+
+
+def test_crossfade_disabled_or_sleep_fade_does_not_touch_volume(monkeypatch):
+    w, sent = _crossfade_widget(monkeypatch, pos_ms=179_500, dur_ms=180_000, fade=0)
+    w._crossfade_tick(time.monotonic())
+    assert sent == []
+    w2, sent2 = _crossfade_widget(monkeypatch, pos_ms=179_500, dur_ms=180_000, fade=2)
+    w2._sleep_ramped = True  # таймер сна владеет громкостью
+    w2._crossfade_tick(time.monotonic())
+    assert sent2 == []
