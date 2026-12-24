@@ -624,6 +624,27 @@ def test_song_list_widget_kind_filter(qapp):
     assert widget.count() == 0 and widget._songs == []
 
 
+def test_song_list_text_filter(qapp):
+    """Текстовый фильтр ищет по названию и автору, данные не теряются."""
+    widget = SongListWidget()
+    gta = Song(
+        "s6f0VKP3iHE",
+        "THE CHASE ENDED in GTA 6 #32",
+        artists="Tilka Play",
+        source="youtube",
+    )
+    indian = Song("N6AovNUrLcw", "Dhun Laagi", artists="Tilka", source="youtube")
+    widget.add_song(gta)
+    widget.add_song(indian)
+    widget.set_text_filter("tilka play")
+    assert widget.count() == 1
+    assert widget.songs() == [gta, indian]
+    widget.set_text_filter("gta")
+    assert widget.count() == 1
+    widget.set_text_filter("")
+    assert widget.count() == 2
+
+
 def test_song_list_placeholder(qapp):
     """Пустой тип показывает подсказку с возвратом ко всем трекам."""
     widget = SongListWidget()

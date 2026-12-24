@@ -11765,6 +11765,7 @@ class SongListWidget(NoChainList):
         super().__init__()
         self._songs: list[Song] = []
         self._kind_filter = ""
+        self._text_filter = ""
         self._sort_key = ""
         self._playing_id: Optional[str] = None
         self._placeholder: Optional[QListWidgetItem] = None
@@ -11811,9 +11812,20 @@ class SongListWidget(NoChainList):
         if self._sort_key:
             self._rebuild()
             return
-        if not self._kind_filter or song.kind == self._kind_filter:
+        if (
+            not self._kind_filter or song.kind == self._kind_filter
+        ) and self._matches_text(song):
             self._add_row(song)
         self.content_changed.emit()
+
+    def _matches_text(self, song: Song) -> bool:
+        needle = self.__dict__.get("_text_filter", "") or getattr(
+            self, "_text_filter", ""
+        )
+        if not needle:
+            return True
+        haystack = f"{song.title} {song.artists} {song.album}".casefold()
+        return needle.casefold() in haystack
 
     def _clear_placeholder(self) -> None:
         if self._placeholder is None:
@@ -11844,6 +11856,11 @@ class SongListWidget(NoChainList):
         self._kind_filter = kind or ""
         self._rebuild()
 
+    def set_text_filter(self, text: str) -> None:
+        """Показывает только строки, где текст встречается в названии/авторе/альбоме."""
+        self._text_filter = str(text or "").strip()
+        self._rebuild()
+
     def set_sort(self, key: str) -> None:
         """Сортировка: пусто - как пришло, title, artist или duration."""
         self._sort_key = key or ""
@@ -11862,13 +11879,23 @@ class SongListWidget(NoChainList):
         elif self._sort_key == "duration":
             songs.sort(key=lambda s: duration_to_ms(s.duration), reverse=True)
         for song in songs:
-            if not self._kind_filter or song.kind == self._kind_filter:
+            if (
+                not self._kind_filter or song.kind == self._kind_filter
+            ) and self._matches_text(song):
                 self._add_row(song)
-        if not self.count() and self._songs and self._kind_filter:
-            label = KIND_LABELS.get(self._kind_filter, self._kind_filter)
-            self._placeholder = QListWidgetItem(
-                f"{label}: ничего не найдено  ·  Показать все"
-            )
+        if (
+            not self.count()
+            and self._songs
+            and (self._kind_filter or self._text_filter)
+        ):
+            if self._text_filter and not self._kind_filter:
+                placeholder_text = (
+                    f"Ничего не найдено по «{self._text_filter}»  ·  Показать все"
+                )
+            else:
+                label = KIND_LABELS.get(self._kind_filter, self._kind_filter)
+                placeholder_text = f"{label}: ничего не найдено  ·  Показать все"
+            self._placeholder = QListWidgetItem(placeholder_text)
             self._placeholder.setForeground(QColor("#a6a6b3"))
             self.addItem(self._placeholder)
         self.content_changed.emit()
@@ -12558,6 +12585,37 @@ def interleave_author_tracks(per_author: list) -> list:
     return out
 
 
+def fetch_exact_channel_videos(service, name: str, limit: int = 50):
+    """Видео канала с точным именем (игроки/блогеры), или None.
+
+    «Tilka Play» — игровой канал, а поиск YT Music-артистов по имени находит
+    одноимённого певца (Tilka) и его песни. Поэтому «Автор: X» и подписки
+    сначала пробуют канал с точным совпадением имени, и только потом —
+    музыкальный путь артиста.
+    """
+    want = str(name or "").casefold().strip()
+    if not want or service is None:
+        return None
+    try:
+        channels = service.search_channels(name, limit=6)
+    except Exception:
+        return None
+    for channel in channels or []:
+        if str(getattr(channel, "title", "") or "").casefold().strip() != want:
+            continue
+        video_id = str(getattr(channel, "video_id", "") or "")
+        if ":" not in video_id:
+            continue
+        channel_id = video_id.split(":", 1)[1]
+        try:
+            videos = service.channel_videos(channel_id, limit=limit)
+        except Exception:
+            continue
+        if videos:
+            return videos
+    return None
+
+
 class _SubscriptionsWorker(QThread):
     """Свежие треки подписок: по лимиту от каждого автора, вперемешку."""
 
@@ -12575,6 +12633,9 @@ class _SubscriptionsWorker(QThread):
             if sid:
                 return rutube_author_songs(sid, limit=8)
             return filter_songs_by_author_name(rutube_search(name, limit=8), name)
+        videos = fetch_exact_channel_videos(self.service, name, limit=8)
+        if videos:
+            return videos
         sid = str(sub.get("id") or "").strip()
         if not sid and self.service is not None:
             match = pick_artist_match(self.service.search_artists(name), name)
@@ -12901,6 +12962,10 @@ class _ArtistTracksWorker(QThread):
 
     def run(self) -> None:
         try:
+            videos = fetch_exact_channel_videos(self.service, self.name, limit=50)
+            if videos:
+                self.finished.emit((self.name, videos))
+                return
             match = pick_artist_match(self.service.search_artists(self.name), self.name)
             if match is None:
                 self.finished.emit((self.name, []))
@@ -19691,8 +19756,16 @@ class MusicWidget(QMainWindow):
             "color:#cfcfd8; font-size:13px; font-weight:700;"
         )
         lib_lay.addWidget(self.lbl_lib_title)
+        self.ed_lib_filter = QLineEdit()
+        self.ed_lib_filter.setPlaceholderText(
+            "Найти в библиотеке по названию или автору…"
+        )
+        self.ed_lib_filter.setClearButtonEnabled(True)
+        lib_lay.addWidget(self.ed_lib_filter)
         self.lib_list = SongListWidget()
         self.lib_list.song_clicked.connect(self._play_song)
+        self.ed_lib_filter.textChanged.connect(self.lib_list.set_text_filter)
+        self.lib_list.show_all_requested.connect(lambda: self.ed_lib_filter.clear())
         self.lib_list.setMinimumHeight(320)
         lib_lay.addWidget(self.lib_list, 1)
 

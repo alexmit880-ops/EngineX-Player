@@ -877,3 +877,102 @@ def test_winget_manifest_matches_current_release():
     if setup.is_file():
         digest = hashlib.sha256(setup.read_bytes()).hexdigest()
         assert match.group(1).lower() == digest
+
+
+def _ensure_app():
+    from PyQt6.QtWidgets import QApplication
+
+    return QApplication.instance() or QApplication([])
+
+
+def test_artist_worker_prefers_exact_channel_over_same_named_singer():
+    """«Tilka Play» — игровой канал: его видео, а не песни одноимённого певца."""
+    _ensure_app()
+    gta = main.Song(
+        video_id="s6f0VKP3iHE",
+        title="GTA 6 #32",
+        artists="Tilka Play",
+        source="youtube",
+    )
+    indian = main.Song(
+        video_id="N6AovNUrLcw", title="Dhun Laagi", artists="Tilka", source="youtube"
+    )
+    service = SimpleNamespace(
+        search_channels=lambda name, limit=6: [
+            main.Song(
+                video_id="channel:UCtilka123",
+                title="Tilka Play",
+                source="youtube",
+            )
+        ],
+        channel_videos=lambda uc, limit=50: [gta] if uc == "UCtilka123" else [],
+        search_artists=lambda name, limit=8: [
+            {"browse_id": "UCsinger", "name": "Tilka"}
+        ],
+        get_artist_seed_tracks=lambda browse_id, limit=20: [indian],
+    )
+    captured = []
+    worker = main._ArtistTracksWorker(service, "Tilka Play")
+    worker.finished.connect(captured.append)
+    worker.run()
+    assert captured == [("Tilka Play", [gta])]
+
+
+def test_artist_worker_falls_back_to_artist_when_no_exact_channel():
+    """Точного канала по имени нет — прежний путь через артиста YT Music."""
+    _ensure_app()
+    indian = main.Song(
+        video_id="N6AovNUrLcw", title="Dhun Laagi", artists="Tilka", source="youtube"
+    )
+    service = SimpleNamespace(
+        search_channels=lambda name, limit=6: [],
+        channel_videos=lambda uc, limit=50: [],
+        search_artists=lambda name, limit=8: [
+            {"browse_id": "UCsinger", "name": "Tilka"}
+        ],
+        get_artist_seed_tracks=lambda browse_id, limit=20: [indian],
+    )
+    captured = []
+    worker = main._ArtistTracksWorker(service, "Tilka")
+    worker.finished.connect(captured.append)
+    worker.run()
+    assert captured == [("Tilka", [indian])]
+
+
+def test_subscriptions_worker_prefers_exact_channel():
+    """Подписка «Tilka Play» в библиотеке тянет видео канала, а не певца-тёзку."""
+    _ensure_app()
+    gta = main.Song(
+        video_id="s6f0VKP3iHE",
+        title="GTA 6 #32",
+        artists="Tilka Play",
+        source="youtube",
+    )
+    indian = main.Song(
+        video_id="N6AovNUrLcw", title="Dhun Laagi", artists="Tilka", source="youtube"
+    )
+    service = SimpleNamespace(
+        search_channels=lambda name, limit=6: [
+            main.Song(
+                video_id="channel:UCtilka123", title="Tilka Play", source="youtube"
+            )
+        ],
+        channel_videos=lambda uc, limit=50: [gta] if uc == "UCtilka123" else [],
+        search_artists=lambda name, limit=8: [
+            {"browse_id": "UCsinger", "name": "Tilka"}
+        ],
+        get_artist_seed_tracks=lambda browse_id, limit=20: [indian],
+    )
+    worker = main._SubscriptionsWorker(
+        service, [{"name": "Tilka Play", "source": "youtube", "id": ""}]
+    )
+    assert worker._fetch({"name": "Tilka Play", "source": "youtube", "id": ""}) == [gta]
+
+
+def test_library_filter_field_wired_to_list():
+    """В библиотеке есть поле «Найти» над списком, подключённое к фильтру."""
+    import inspect
+
+    src = inspect.getsource(main.MusicWidget._build_ui)
+    assert "ed_lib_filter" in src
+    assert "set_text_filter" in src
