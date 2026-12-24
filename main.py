@@ -5,6 +5,7 @@ import os
 import datetime
 import queue
 import hashlib
+import re
 import threading
 import time
 import contextlib
@@ -6996,6 +6997,25 @@ def _rotate_log(path: Path, max_bytes: int = 1_000_000) -> None:
         pass
 
 
+_SIGNED_URL_RE = re.compile(r"\bhttps?://[^\s\"'<>]+")
+
+
+def _redact_signed_urls(text: str) -> str:
+    """Обрезает query у URL в диагностическом тексте.
+
+    Подписанные ссылки потоков (googlevideo/Invidious) несут sig/lsig и
+    привязку к IP — в лог им попадать нельзя: остаётся хост и путь.
+    """
+
+    def _repl(match: re.Match) -> str:
+        url = match.group(0)
+        if "?" not in url:
+            return url
+        return url.split("?", 1)[0] + "?…"
+
+    return _SIGNED_URL_RE.sub(_repl, text)
+
+
 def log_video(message: str) -> None:
     """Пишет шаги видео-конвейера в файл для диагностики."""
     try:
@@ -7006,7 +7026,7 @@ def log_video(message: str) -> None:
         _rotate_log(folder / "video.log")
         stamp = __import__("datetime").datetime.now().isoformat(timespec="seconds")
         with open(folder / "video.log", "a", encoding="utf-8") as handle:
-            handle.write(f"{stamp} {message}\n")
+            handle.write(f"{stamp} {_redact_signed_urls(message)}\n")
     except Exception:
         pass
 

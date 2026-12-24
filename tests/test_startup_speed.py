@@ -830,3 +830,50 @@ def test_crossfade_disabled_or_sleep_fade_does_not_touch_volume(monkeypatch):
     w2._sleep_ramped = True  # таймер сна владеет громкостью
     w2._crossfade_tick(time.monotonic())
     assert sent2 == []
+
+
+def test_log_redacts_signed_stream_urls(tmp_path, monkeypatch):
+    """video.log не должен хранить подписи/параметры подписанных URL потоков."""
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    secret_url = (
+        "https://rr1---sn-x.googlevideo.com/videoplayback"
+        "?expire=1&sig=SECRETTOKEN&lsig=OTHERSECRET&id=o-ABC"
+    )
+    redacted = main._redact_signed_urls(f"Failed to open {secret_url} retry")
+    assert "SECRETTOKEN" not in redacted
+    assert "OTHERSECRET" not in redacted
+    assert "sig=" not in redacted
+    assert "rr1---sn-x.googlevideo.com/videoplayback" in redacted
+
+    main.log_video(f"mpv: Failed to open {secret_url}")
+    written = (tmp_path / "SubQ" / "YouTubeMusicWidget" / "video.log").read_text(
+        encoding="utf-8"
+    )
+    assert "SECRETTOKEN" not in written
+    assert "sig=" not in written
+
+
+def test_winget_manifest_matches_current_release():
+    """Winget-манифест в репозитории соответствует последнему релизу."""
+    import hashlib
+    import re
+    from pathlib import Path
+
+    root = Path(main.__file__).resolve().parent / "winget" / "SubQ.EngineXPlayer"
+    versions = sorted(p.name for p in root.iterdir() if p.is_dir())
+    assert versions, "no winget manifest versions"
+    latest = versions[-1]
+    assert latest == "1.2.68"
+    folder = root / latest
+    texts = {p.name: p.read_text(encoding="utf-8") for p in folder.glob("*.yaml")}
+    assert len(texts) == 3
+    for text in texts.values():
+        assert f"PackageVersion: {latest}" in text
+    installer = texts[next(n for n in texts if n.endswith(".installer.yaml"))]
+    assert f"/download/v{latest}/EngineX-Player-Setup.exe" in installer
+    match = re.search(r"InstallerSha256:\s*([0-9A-Fa-f]{64})", installer)
+    assert match, "InstallerSha256 missing"
+    setup = Path(main.__file__).resolve().parent / "dist" / "EngineX-Player-Setup.exe"
+    if setup.is_file():
+        digest = hashlib.sha256(setup.read_bytes()).hexdigest()
+        assert match.group(1).lower() == digest
