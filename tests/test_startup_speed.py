@@ -1046,6 +1046,78 @@ def test_subscriptions_worker_merges_rutube_and_youtube(monkeypatch):
     assert {s.video_id for s in tracks} == {"s6f0VKP3iHE", "rut1"}
 
 
+def test_invidious_hosts_never_empty_when_all_marked_dead(monkeypatch):
+    """Все инстансы помечены мёртвыми для медиа — API-пул всё равно непуст."""
+    import time as _time
+
+    now = _time.time()
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    monkeypatch.setattr(main, "_INVIDIOUS_GOOD", "https://good.example")
+    monkeypatch.setattr(main, "_INVIDIOUS_HOSTS_CACHE", ["https://a.example"])
+    monkeypatch.setattr(
+        main,
+        "_INVIDIOUS_DEAD",
+        {"good.example": now, "a.example": now, "yt.chocolatemoo53.com": now},
+    )
+    monkeypatch.setattr(main, "_DEAD_AUDIO_HOSTS", {})
+    hosts = main._invidious_hosts()
+    assert hosts  # непустой пул: API-запросы ещё возможны
+    assert hosts[0] == "https://good.example"
+
+
+def test_invidious_get_direct_fallback_when_pool_empty(monkeypatch):
+    """Пул пуст — API-запрос уходит напрямую на проверенный фолбэк-инстанс."""
+    calls = []
+
+    class _Resp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"ok": True}
+
+    def fake_get(url, **kwargs):
+        calls.append(url)
+        return _Resp()
+
+    monkeypatch.setattr(main, "_invidious_hosts", list)
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    monkeypatch.setattr(main, "http_session", lambda: SimpleNamespace(get=fake_get))
+    _host, data = main._invidious_get("channels/UCx/videos", {"sort_by": "newest"})
+    assert data == {"ok": True}
+    assert calls and "yt.chocolatemoo53.com" in calls[0]
+
+
+def test_get_artist_seed_tracks_survives_non_music_channel():
+    """get_artist на игровом канале бросает KeyError — метод возвращает пусто."""
+
+    class _FakeYT:
+        def get_artist(self, browse_id):
+            raise KeyError("musicImmersiveHeaderRenderer")
+
+    svc = main.YTMusicService.__new__(main.YTMusicService)
+    svc.yt = _FakeYT()
+    assert svc.get_artist_seed_tracks("UCiln3t3qx2yA44IHPqdGnrw") == []
+
+
+def test_subscriptions_fetch_uc_id_goes_straight_to_channel_videos():
+    """Подписка с UC-id: видео канала напрямую, без поиска артиста по имени."""
+    _ensure_app()
+    gta = main.Song(video_id="s6f0VKP3iHE", title="GTA 6", artists="Tilka Play")
+    indian = main.Song(video_id="N6AovNUrLcw", title="Dhun Laagi", artists="Tilka")
+    service = SimpleNamespace(
+        search_channels=lambda name, limit=6: [],
+        channel_videos=lambda uc, limit=50: [gta] if uc == "UCtilka123" else [],
+        search_artists=lambda name, limit=8: [
+            {"browse_id": "UCsinger", "name": "Tilka"}
+        ],
+        get_artist_seed_tracks=lambda sid, limit=20: [indian],
+    )
+    worker = main._SubscriptionsWorker(service, [])
+    sub = {"name": "Tilka Play", "source": "youtube", "id": "UCtilka123"}
+    assert worker._fetch(sub) == [gta]
+
+
 def test_parse_invidious_playlists():
     """Плейлисты канала из ответа Invidious: id/название/превью, мусор отсеян."""
     data = {

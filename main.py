@@ -2783,7 +2783,13 @@ class YTMusicService:
         """Берёт треки артиста (топ-песни / shuffle) как затравку радио."""
         if not self.yt:
             raise RuntimeError("ytmusicapi не установлен")
-        data = self.yt.get_artist(channel_id)
+        try:
+            data = self.yt.get_artist(channel_id)
+        except Exception as exc:
+            # Игровой/видео-канал UC… не является YT Music-артистом: get_artist
+            # падает с KeyError. Это не фатально — просто нет музыкальных треков.
+            log_video(f"get_artist failed for {channel_id}: {str(exc)[:120]}")
+            return []
         songs: list[Song] = []
         # top songs
         songs_section = data.get("songs") or {}
@@ -9027,14 +9033,19 @@ def _extract_with_variants(url: str, base_opts: dict, cancel_event=None):
 
 
 def _invidious_hosts() -> list[str]:
-    """Инстансы Invidious: рабочий, проверенный, затем список с api.invidious.io."""
+    """Инстансы Invidious: рабочий, проверенный, затем список с api.invidious.io.
+
+    Мёртвые для медиа хосты фильтруем, но пул не опустошаем целиком: если
+    живых не осталось, возвращаем сырой список — API у них часто жив, а пустой
+    пул означал молча пустые списки авторов/подписок.
+    """
     global _INVIDIOUS_HOSTS_CACHE
-    hosts: list[str] = []
+    raw: list[str] = []
 
     def add(host) -> None:
         host = str(host or "").rstrip("/")
-        if host and host not in hosts and not _invidious_host_dead(host):
-            hosts.append(host)
+        if host and host not in raw:
+            raw.append(host)
 
     add(_INVIDIOUS_GOOD)
     add("https://yt.chocolatemoo53.com")
@@ -9060,7 +9071,8 @@ def _invidious_hosts() -> list[str]:
         _INVIDIOUS_HOSTS_CACHE = found
     for host in _INVIDIOUS_HOSTS_CACHE:
         add(host)
-    return hosts
+    alive = [host for host in raw if not _invidious_host_dead(host)]
+    return alive or raw
 
 
 def _localize_invidious_url(url: str, instance_host: str) -> str:
@@ -9087,7 +9099,9 @@ def _localize_invidious_url(url: str, instance_host: str) -> str:
 
 def _invidious_get(path: str, params: dict):
     """GET api/v1/<path> первого живого инстанса: (host, json) или (None, None)."""
+    tried: list[str] = []
     for host in _invidious_hosts():
+        tried.append(host)
         try:
             resp = http_session().get(
                 f"{host}/api/v1/{path}",
@@ -9099,6 +9113,20 @@ def _invidious_get(path: str, params: dict):
             return host, resp.json()
         except Exception as exc:
             log_video(f"invidious {path} {host} failed: {str(exc)[:100]}")
+    # Пул пуст или весь мёртв для медиа: API у проверенного фолбэка часто жив.
+    fallback = "https://yt.chocolatemoo53.com"
+    if fallback not in tried:
+        try:
+            resp = http_session().get(
+                f"{fallback}/api/v1/{path}",
+                params=params,
+                headers={"User-Agent": _YT_UA},
+                timeout=(5, 20),
+            )
+            resp.raise_for_status()
+            return fallback, resp.json()
+        except Exception as exc:
+            log_video(f"invidious {path} {fallback} failed: {str(exc)[:100]}")
     return None, None
 
 
@@ -12838,6 +12866,15 @@ class _SubscriptionsWorker(QThread):
         if videos:
             return videos
         sid = str(sub.get("id") or "").strip()
+        if sid.startswith("UC") and self.service is not None:
+            # UC-id канала напрямую: игровой канал не обязан находиться поиском
+            # по имени в момент загрузки подписок.
+            try:
+                videos = self.service.channel_videos(sid, limit=50)
+            except Exception:
+                videos = []
+            if videos:
+                return videos
         if not sid and self.service is not None:
             match = pick_artist_match(self.service.search_artists(name), name)
             sid = str(match["browse_id"]) if match else ""
