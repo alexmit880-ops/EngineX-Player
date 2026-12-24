@@ -2561,6 +2561,17 @@ class YTMusicService:
                 songs.append(song)
         return songs
 
+    def search_youtube_videos(self, query: str, limit: int = 20) -> list[Song]:
+        """Обычный поиск YouTube (как на youtube.com), а не только YouTube Music."""
+        songs = youtube_search_videos(query, limit=limit)
+        if songs:
+            return songs
+        try:
+            return self.search_videos(query, limit=limit)
+        except Exception as exc:
+            log_video(f"youtube fallback search failed: {str(exc)[:120]}")
+            return []
+
     def get_related(self, video_id: str, limit: int = 15) -> list[Song]:
         """Похожие треки (аналог «Похожих» в Яндекс Музыке) через watch playlist."""
         if not self.yt:
@@ -3063,18 +3074,28 @@ class SearchWorker(QThread):
         self.query = query
         self.videos_only = videos_only
 
+    def _video_search(self) -> list[Song]:
+        """Обычные видео YouTube: настоящий поиск YouTube, если сервис его умеет."""
+        search = getattr(self.service, "search_youtube_videos", None)
+        if not callable(search):
+            search = getattr(self.service, "search_videos", None)
+        if not callable(search):
+            return []
+        found = search(self.query)
+        if not isinstance(found, list):
+            return []
+        return [song for song in found if isinstance(song, Song)]
+
     def run(self) -> None:
         try:
             if self.videos_only:
                 # обычные ролики YouTube (не только музыка): без каналов-префиксов
-                self.finished.emit((self.query, self.service.search_videos(self.query)))
+                self.finished.emit((self.query, self._video_search()))
                 return
             # Обычные ролики YouTube — первыми: сначала видео, затем каналы и музыка.
             videos: list[Song] = []
             try:
-                found = self.service.search_videos(self.query)
-                if isinstance(found, list):
-                    videos = [s for s in found if isinstance(s, Song)]
+                videos = self._video_search()
             except Exception as exc:
                 log_video(f"video search failed, fallback to music: {str(exc)[:120]}")
             songs = self.service.search(self.query)
@@ -9185,6 +9206,137 @@ def invidious_channel_search(query: str, limit: int = 6) -> list[dict]:
     return out
 
 
+def parse_invidious_search_videos(data, limit: int = 20) -> list["Song"]:
+    """Результаты обычного поиска YouTube (Invidious search type=video) -> Song-ы."""
+    songs: list[Song] = []
+    if not isinstance(data, list):
+        return songs
+    seen: set[str] = set()
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") not in (None, "", "video"):
+            continue
+        video_id = str(item.get("videoId") or "").strip()
+        title = str(item.get("title") or "").strip()
+        if not video_id or not title or video_id in seen:
+            continue
+        seen.add(video_id)
+        thumbs = [t for t in (item.get("videoThumbnails") or []) if isinstance(t, dict)]
+        thumb = next(
+            (t.get("url") for t in thumbs if t.get("quality") == "maxres"), None
+        ) or next((t.get("url") for t in thumbs if t.get("url")), None)
+        songs.append(
+            Song(
+                video_id=video_id,
+                title=title,
+                artists=str(item.get("author") or ""),
+                duration=format_duration(item.get("lengthSeconds")),
+                thumbnail=thumb,
+                kind_hint="video",
+            )
+        )
+        if len(songs) >= limit:
+            break
+    return songs
+
+
+def _youtube_search_via_invidious(query: str, limit: int) -> list["Song"]:
+    """Обычный поиск YouTube через Invidious search (type=video, по релевантности)."""
+    songs: list[Song] = []
+    seen: set[str] = set()
+    pages = max(1, min(5, (limit + 19) // 20))
+    for page in range(1, pages + 1):
+        try:
+            _host, data = _invidious_get(
+                "search", {"q": query, "type": "video", "page": page}
+            )
+        except Exception as exc:
+            log_video(f"invidious search failed: {str(exc)[:120]}")
+            break
+        batch = parse_invidious_search_videos(data, limit=limit - len(songs))
+        added = 0
+        for song in batch:
+            if song.video_id in seen:
+                continue
+            seen.add(song.video_id)
+            songs.append(song)
+            added += 1
+            if len(songs) >= limit:
+                break
+        if len(songs) >= limit or not batch or added == 0:
+            break
+    return songs[:limit]
+
+
+def _youtube_search_via_ytdlp(query: str, limit: int) -> list["Song"]:
+    """Запасной обычный поиск YouTube: yt-dlp ytsearch (плоские записи)."""
+    if not _HAS_YTDLP:
+        return []
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": True,
+        "skip_download": True,
+        "socket_timeout": 15,
+    }
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(f"ytsearch{int(limit)}:{query}", download=False)
+    except Exception as exc:
+        log_video(f"ytsearch failed: {str(exc)[:120]}")
+        return []
+    songs: list[Song] = []
+    seen: set[str] = set()
+    for entry in (info or {}).get("entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        video_id = str(entry.get("id") or "").strip()
+        title = str(entry.get("title") or "").strip()
+        if not video_id or not title or video_id in seen:
+            continue
+        seen.add(video_id)
+        thumb = None
+        for thumb_item in reversed(entry.get("thumbnails") or []):
+            if isinstance(thumb_item, dict) and thumb_item.get("url"):
+                thumb = thumb_item.get("url")
+                break
+        if not thumb:
+            thumb = entry.get("thumbnail")
+        duration = format_duration(entry.get("duration")) or str(
+            entry.get("duration_string") or ""
+        )
+        songs.append(
+            Song(
+                video_id=video_id,
+                title=title,
+                artists=str(entry.get("channel") or entry.get("uploader") or ""),
+                duration=duration,
+                thumbnail=thumb,
+                kind_hint="video",
+            )
+        )
+        if len(songs) >= limit:
+            break
+    return songs
+
+
+def youtube_search_videos(query: str, limit: int = 20) -> list["Song"]:
+    """Обычный поиск YouTube по релевантности, как на youtube.com.
+
+    Сначала Invidious search type=video (тот же индекс YouTube), при недоступности
+    — yt-dlp ytsearch. Поиск видео YouTube Music остаётся последним фолбэком в
+    YTMusicService.search_youtube_videos.
+    """
+    query = str(query or "").strip()
+    if not query or limit <= 0:
+        return []
+    songs = _youtube_search_via_invidious(query, limit)
+    if songs:
+        return songs
+    return _youtube_search_via_ytdlp(query, limit)
+
+
 def invidious_channel_videos(channel_id: str, limit: int = 30) -> list["Song"]:
     """Видео канала через Invidious channels/<id>/videos, листаем continuation.
 
@@ -10948,7 +11100,11 @@ class HomePickWorker(QThread):
             elif source == "soundcloud":
                 songs = soundcloud_set_songs(load_id)
             elif source == "youtube_category":
-                songs = self.service.search_videos(load_id)
+                search = (
+                    getattr(self.service, "search_youtube_videos", None)
+                    or self.service.search_videos
+                )
+                songs = search(load_id)
             else:
                 songs = self.service.get_playlist_songs(load_id)
             self.finished.emit((pick_id, songs))

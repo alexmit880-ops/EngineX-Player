@@ -1613,6 +1613,188 @@ def test_search_worker_survives_video_search_failure(qapp):
     assert [s.video_id for s in got[0][1]] == ["channel:UCx", "m1"]
 
 
+def test_parse_invidious_search_videos():
+    """Ответ Invidious search -> Song-ы видео, без каналов, пустых и дублей."""
+    data = [
+        {
+            "type": "video",
+            "videoId": "v1",
+            "title": "Завия гайд",
+            "author": "SMALLVILLE",
+            "lengthSeconds": 1494,
+            "videoThumbnails": [
+                {"quality": "medium", "url": "http://m"},
+                {"quality": "maxres", "url": "http://max"},
+            ],
+        },
+        {"type": "channel", "authorId": "UCx", "author": "Канал"},
+        {"type": "video", "videoId": "", "title": "Без id"},
+        {"type": "video", "videoId": "v2", "title": "   ", "author": "X"},
+        {
+            "type": "video",
+            "videoId": "v3",
+            "title": "Второй",
+            "author": "Kaif Life",
+            "lengthSeconds": 65,
+        },
+        {"type": "video", "videoId": "v1", "title": "Дубль", "author": "SMALLVILLE"},
+    ]
+    songs = main.parse_invidious_search_videos(data, limit=10)
+    assert [s.video_id for s in songs] == ["v1", "v3"]
+    assert songs[0].title == "Завия гайд"
+    assert songs[0].artists == "SMALLVILLE"
+    assert songs[0].duration == "24:54"
+    assert songs[0].thumbnail == "http://max"
+    assert songs[0].kind == "video"
+    assert songs[1].duration == "1:05"
+
+
+def test_youtube_search_videos_pages_invidious_by_relevance(monkeypatch):
+    """Обычный поиск YouTube: Invidious search?type=video с page для добора."""
+    calls = []
+
+    def fake_get(path, params):
+        calls.append((path, dict(params)))
+        page = params.get("page", 1)
+        if page == 1:
+            return "https://inv", [
+                {
+                    "type": "video",
+                    "videoId": f"p1v{i}",
+                    "title": f"Видео {i}",
+                    "author": "Канал",
+                }
+                for i in range(20)
+            ]
+        if page == 2:
+            return "https://inv", [
+                {
+                    "type": "video",
+                    "videoId": "p2v0",
+                    "title": "Видео 20",
+                    "author": "Канал",
+                },
+                {
+                    "type": "video",
+                    "videoId": "p2v1",
+                    "title": "Видео 21",
+                    "author": "Канал",
+                },
+            ]
+        return "https://inv", []
+
+    monkeypatch.setattr(main, "_invidious_get", fake_get)
+    songs = main.youtube_search_videos("завия raid shadow legends", limit=22)
+    assert calls[0][0] == "search"
+    assert calls[0][1]["q"] == "завия raid shadow legends"
+    assert calls[0][1]["type"] == "video"
+    assert calls[1][1]["page"] == 2
+    assert len(songs) == 22
+    assert songs[0].video_id == "p1v0"
+    assert songs[-1].video_id == "p2v1"
+
+
+def test_youtube_search_videos_falls_back_to_ytdlp(monkeypatch):
+    """Если Invidious не ответил, обычный поиск YouTube берётся из yt-dlp ytsearch."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(main, "_invidious_get", lambda path, params: (None, None))
+    monkeypatch.setattr(main, "_HAS_YTDLP", True)
+    captured = {}
+
+    class FakeYDL:
+        def __init__(self, opts):
+            captured["opts"] = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def extract_info(self, url, download=False):
+            captured["url"] = url
+            return {
+                "entries": [
+                    {
+                        "id": "zc1",
+                        "title": "Гайд Завия",
+                        "uploader": "SMALLVILLE",
+                        "duration": 125,
+                        "thumbnails": [{"url": "http://thumb"}],
+                    },
+                    {"id": "zc2", "title": "Второй", "channel": "Kaif Life"},
+                ]
+            }
+
+    monkeypatch.setattr(main, "yt_dlp", SimpleNamespace(YoutubeDL=FakeYDL))
+    songs = main.youtube_search_videos("завия raid", limit=5)
+    assert captured["url"] == "ytsearch5:завия raid"
+    assert [s.video_id for s in songs] == ["zc1", "zc2"]
+    assert songs[0].title == "Гайд Завия"
+    assert songs[0].artists == "SMALLVILLE"
+    assert songs[0].duration == "2:05"
+    assert songs[0].thumbnail == "http://thumb"
+    assert songs[0].kind == "video"
+    assert songs[1].artists == "Kaif Life"
+
+
+def test_search_worker_prefers_real_youtube_search(qapp):
+    """Воркер главного поиска и «Видео YouTube» берут обычный поиск YouTube."""
+    expected = [Song("yt1", "Гайд по Завии", kind_hint="video")]
+
+    class FakeService:
+        def search_youtube_videos(self, query):
+            return expected
+
+        def search_videos(self, query):
+            raise AssertionError("ytmusic video search must not be used")
+
+        def search_channels(self, query):
+            return [Song("channel:UCx", "Канал X", kind_hint="channel")]
+
+        def search(self, query):
+            return [Song("mus1", "Песня")]
+
+    got = []
+    worker = main.SearchWorker(FakeService(), "завия raid shadow legends")
+    worker.finished.connect(lambda payload: got.append(payload))
+    worker.run()
+    assert [s.video_id for s in got[0][1]] == ["yt1", "channel:UCx", "mus1"]
+
+    got2 = []
+    worker2 = main.SearchWorker(
+        FakeService(), "завия raid shadow legends", videos_only=True
+    )
+    worker2.finished.connect(lambda payload: got2.append(payload))
+    worker2.run()
+    assert got2 == [("завия raid shadow legends", expected)]
+
+
+def test_service_search_youtube_videos_falls_back_to_music_videos(monkeypatch):
+    """Если обычный поиск YouTube пуст, сервис отдаёт старый поиск видео YT Music."""
+    monkeypatch.setattr(main, "youtube_search_videos", lambda query, limit=20: [])
+    item = {
+        "videoId": "ytm1",
+        "title": "Клип",
+        "resultType": "video",
+        "artists": [{"name": "Артист"}],
+        "duration": "3:21",
+        "thumbnails": [{"url": "http://x"}],
+    }
+
+    class FakeYT:
+        def search(self, query, filter=None, limit=10):
+            assert filter == "videos"
+            return [item]
+
+    monkeypatch.setattr(main, "_HAS_YTMUSIC", True)
+    monkeypatch.setattr(main, "YTMusic", lambda: FakeYT())
+    svc = main.YTMusicService()
+    songs = svc.search_youtube_videos("запрос", limit=5)
+    assert [s.video_id for s in songs] == ["ytm1"]
+
+
 def test_song_list_channel_kind_filter(qapp, qtbot):
     """Вид channel фильтруется отдельным чипсом «Каналы»."""
     widget = SongListWidget()
