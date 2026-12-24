@@ -3069,6 +3069,14 @@ class SearchWorker(QThread):
                 # обычные ролики YouTube (не только музыка): без каналов-префиксов
                 self.finished.emit((self.query, self.service.search_videos(self.query)))
                 return
+            # Обычные ролики YouTube — первыми: сначала видео, затем каналы и музыка.
+            videos: list[Song] = []
+            try:
+                found = self.service.search_videos(self.query)
+                if isinstance(found, list):
+                    videos = [s for s in found if isinstance(s, Song)]
+            except Exception as exc:
+                log_video(f"video search failed, fallback to music: {str(exc)[:120]}")
             songs = self.service.search(self.query)
             try:
                 channels = self.service.search_channels(self.query)
@@ -3076,7 +3084,18 @@ class SearchWorker(QThread):
                 channels = []
             if not isinstance(channels, list):
                 channels = []
-            self.finished.emit((self.query, channels + songs))
+            merged: list[Song] = []
+            seen: set[str] = set()
+            for item in [*videos, *channels, *songs]:
+                if not isinstance(item, Song):
+                    continue
+                key = item.video_id
+                if key:
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                merged.append(item)
+            self.finished.emit((self.query, merged))
         except Exception as exc:  # pragma: no cover
             self.finished.emit((self.query, exc))
 

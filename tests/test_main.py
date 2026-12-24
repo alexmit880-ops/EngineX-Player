@@ -1541,6 +1541,78 @@ def test_search_worker_merges_channels(qapp):
     assert got and [s.video_id for s in got[0][1]] == ["channel:UCx", "m1"]
 
 
+def test_search_worker_videos_first_then_channels_then_music(qapp):
+    """Главный поиск: обычные видео YouTube идут первыми, затем каналы и музыка."""
+
+    class FakeService:
+        def search_videos(self, query):
+            return [
+                Song("vid1", "Ролик 1", kind_hint="video"),
+                Song("vid2", "Ролик 2", kind_hint="video"),
+            ]
+
+        def search_channels(self, query):
+            return [Song("channel:UCx", "Канал X", kind_hint="channel")]
+
+        def search(self, query):
+            return [Song("mus1", "Песня")]
+
+    got = []
+    worker = main.SearchWorker(FakeService(), "запрос")
+    worker.finished.connect(lambda payload: got.append(payload))
+    worker.run()
+    assert len(got) == 1
+    assert [s.video_id for s in got[0][1]] == [
+        "vid1",
+        "vid2",
+        "channel:UCx",
+        "mus1",
+    ]
+    assert got[0][1][0].kind == "video"
+
+
+def test_search_worker_dedups_music_already_in_videos(qapp):
+    """Трек, пришедший и как видео, и как музыка, показывается один раз (видео первым)."""
+
+    class FakeService:
+        def search_videos(self, query):
+            return [Song("same", "Клип", kind_hint="video")]
+
+        def search_channels(self, query):
+            return []
+
+        def search(self, query):
+            return [Song("same", "Клип"), Song("mus2", "Другая песня")]
+
+    got = []
+    worker = main.SearchWorker(FakeService(), "запрос")
+    worker.finished.connect(lambda payload: got.append(payload))
+    worker.run()
+    payload = got[0][1]
+    assert [s.video_id for s in payload] == ["same", "mus2"]
+    assert payload[0].kind == "video"
+
+
+def test_search_worker_survives_video_search_failure(qapp):
+    """Если поиск видео упал, обычный поиск всё равно отдаёт каналы и музыку."""
+
+    class FakeService:
+        def search_videos(self, query):
+            raise RuntimeError("yt videos down")
+
+        def search_channels(self, query):
+            return [Song("channel:UCx", "Канал X", kind_hint="channel")]
+
+        def search(self, query):
+            return [Song("m1", "Песня")]
+
+    got = []
+    worker = main.SearchWorker(FakeService(), "запрос")
+    worker.finished.connect(lambda payload: got.append(payload))
+    worker.run()
+    assert [s.video_id for s in got[0][1]] == ["channel:UCx", "m1"]
+
+
 def test_song_list_channel_kind_filter(qapp, qtbot):
     """Вид channel фильтруется отдельным чипсом «Каналы»."""
     widget = SongListWidget()
