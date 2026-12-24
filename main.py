@@ -2720,7 +2720,7 @@ class YTMusicService:
             )
         return songs
 
-    def channel_videos(self, channel_id: str, limit: int = 30) -> list[Song]:
+    def channel_videos(self, channel_id: str, limit: int = 100) -> list[Song]:
         """Видео канала: Invidious; если недоступен - топ-треки артиста YT Music."""
         songs = invidious_channel_videos(channel_id, limit=limit)
         if songs:
@@ -9087,35 +9087,55 @@ def invidious_channel_search(query: str, limit: int = 6) -> list[dict]:
 
 
 def invidious_channel_videos(channel_id: str, limit: int = 30) -> list["Song"]:
-    """Последние видео канала через Invidious channels/<id>/videos."""
-    _host, data = _invidious_get(f"channels/{channel_id}/videos", {"sort_by": "newest"})
+    """Видео канала через Invidious channels/<id>/videos, листаем continuation.
+
+    Одна страница отдаёт ~30 роликов — без продолжения список автора
+    обрезался на первой странице. Идём страницами до limit или конца канала.
+    """
     songs: list[Song] = []
-    for video in (data or {}).get("videos") or []:
-        if not isinstance(video, dict) or not video.get("videoId"):
-            continue
-        thumbs = video.get("videoThumbnails") or []
-        thumb = next(
-            (t.get("url") for t in thumbs if t.get("quality") == "maxres"), None
-        ) or (thumbs[-1].get("url") if thumbs else None)
-        length = video.get("lengthSeconds")
-        duration = (
-            f"{int(length) // 60}:{int(length) % 60:02d}"
-            if isinstance(length, (int, float)) and length
-            else ""
-        )
-        songs.append(
-            Song(
-                video_id=str(video["videoId"]),
-                title=str(video.get("title") or ""),
-                artists=str(video.get("author") or ""),
-                duration=duration,
-                thumbnail=thumb,
-                kind_hint="video",
-            )
-        )
-        if len(songs) >= limit:
+    seen: set[str] = set()
+    continuation = ""
+    for _page in range(20):
+        params: dict = {"sort_by": "newest"}
+        if continuation:
+            params["continuation"] = continuation
+        _host, data = _invidious_get(f"channels/{channel_id}/videos", params)
+        if not isinstance(data, dict):
             break
-    return songs
+        page = data.get("videos") or []
+        for video in page:
+            if not isinstance(video, dict) or not video.get("videoId"):
+                continue
+            video_id = str(video["videoId"])
+            if video_id in seen:
+                continue
+            seen.add(video_id)
+            thumbs = video.get("videoThumbnails") or []
+            thumb = next(
+                (t.get("url") for t in thumbs if t.get("quality") == "maxres"), None
+            ) or (thumbs[-1].get("url") if thumbs else None)
+            length = video.get("lengthSeconds")
+            duration = (
+                f"{int(length) // 60}:{int(length) % 60:02d}"
+                if isinstance(length, (int, float)) and length
+                else ""
+            )
+            songs.append(
+                Song(
+                    video_id=video_id,
+                    title=str(video.get("title") or ""),
+                    artists=str(video.get("author") or ""),
+                    duration=duration,
+                    thumbnail=thumb,
+                    kind_hint="video",
+                )
+            )
+            if len(songs) >= limit:
+                break
+        continuation = str(data.get("continuation") or "")
+        if len(songs) >= limit or not continuation or not page:
+            break
+    return songs[:limit]
 
 
 def _invidious_data(video_id: str, exclude_host: str = "", cancel_event=None):
@@ -11997,11 +12017,20 @@ class SongRow(QFrame):
         queue = menu.addAction("В очередь")
         artist_name = first_artist_name(self.song)
         artist_act = menu.addAction(f"Автор: {artist_name}") if artist_name else None
-        subscribe_act = (
-            menu.addAction(f"Подписаться на автора: {artist_name}")
-            if artist_name
-            else None
-        )
+        subscribe_act = None
+        if artist_name:
+            try:
+                _subs_now = parse_author_subscriptions(
+                    str(
+                        QSettings("SubQ", "YouTubeMusicWidget").value(
+                            "author_subscriptions", ""
+                        )
+                        or ""
+                    )
+                )
+            except Exception:
+                _subs_now = []
+            subscribe_act = menu.addAction(author_subscribe_label(self.song, _subs_now))
         info = menu.addAction("Инфо…")
         download = menu.addAction("Скачать")
         copy = menu.addAction("Скопировать ссылку")
@@ -12560,6 +12589,22 @@ def toggle_author_subscription(subs: list, sub: dict):
     return out + [dict(sub)], True
 
 
+def is_author_subscribed(song, subs: list) -> bool:
+    """Трек уже в подписках? (пункт меню обязан показывать отписку, не подписку)."""
+    sub = song_author_sub(song)
+    return bool(
+        sub and any(isinstance(s, dict) and subs_match(s, sub) for s in subs or [])
+    )
+
+
+def author_subscribe_label(song, subs: list) -> str:
+    """Подпись пункта меню подписки по фактическому состоянию."""
+    name = first_artist_name(song)
+    if is_author_subscribed(song, subs):
+        return f"Отписаться от автора: {name}"
+    return f"Подписаться на автора: {name}"
+
+
 def parse_author_subscriptions(text) -> list:
     try:
         data = json.loads(text) if text else []
@@ -12631,9 +12676,9 @@ class _SubscriptionsWorker(QThread):
         if str(sub.get("source") or "youtube") == "rutube":
             sid = str(sub.get("id") or "").strip()
             if sid:
-                return rutube_author_songs(sid, limit=8)
-            return filter_songs_by_author_name(rutube_search(name, limit=8), name)
-        videos = fetch_exact_channel_videos(self.service, name, limit=8)
+                return rutube_author_songs(sid, limit=50)
+            return filter_songs_by_author_name(rutube_search(name, limit=50), name)
+        videos = fetch_exact_channel_videos(self.service, name, limit=50)
         if videos:
             return videos
         sid = str(sub.get("id") or "").strip()
@@ -12642,7 +12687,7 @@ class _SubscriptionsWorker(QThread):
             sid = str(match["browse_id"]) if match else ""
         if not sid or self.service is None:
             return []
-        return self.service.get_artist_seed_tracks(sid, limit=8)
+        return self.service.get_artist_seed_tracks(sid, limit=50)
 
     def run(self) -> None:
         per_author = []
@@ -12962,7 +13007,7 @@ class _ArtistTracksWorker(QThread):
 
     def run(self) -> None:
         try:
-            videos = fetch_exact_channel_videos(self.service, self.name, limit=50)
+            videos = fetch_exact_channel_videos(self.service, self.name, limit=200)
             if videos:
                 self.finished.emit((self.name, videos))
                 return

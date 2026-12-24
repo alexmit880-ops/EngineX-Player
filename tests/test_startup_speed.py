@@ -969,6 +969,83 @@ def test_subscriptions_worker_prefers_exact_channel():
     assert worker._fetch({"name": "Tilka Play", "source": "youtube", "id": ""}) == [gta]
 
 
+def _channel_video(vid, title):
+    return {
+        "videoId": vid,
+        "title": title,
+        "author": "Tilka Play",
+        "lengthSeconds": 600,
+        "videoThumbnails": [],
+    }
+
+
+def test_invidious_channel_videos_pages_by_continuation(monkeypatch):
+    """Видео канала листаются по continuation, а не только первая страница."""
+    pages = {
+        None: {
+            "videos": [_channel_video("v1", "A"), _channel_video("v2", "B")],
+            "continuation": "tok2",
+        },
+        "tok2": {"videos": [_channel_video("v2", "B dup"), _channel_video("v3", "C")]},
+    }
+    calls = []
+
+    def fake_get(path, params):
+        calls.append((path, dict(params)))
+        return "https://yt.example", pages.get(params.get("continuation"))
+
+    monkeypatch.setattr(main, "_invidious_get", fake_get)
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    songs = main.invidious_channel_videos("UCtilka123", limit=10)
+    assert [s.video_id for s in songs] == ["v1", "v2", "v3"]
+    assert calls[1][1].get("continuation") == "tok2"
+
+
+def test_author_subscribe_state_label():
+    """Пункт меню показывает подписку/отписку по фактическому состоянию."""
+    song = main.Song(video_id="s6f0VKP3iHE", title="GTA", artists="Tilka Play")
+    subs = [{"source": "youtube", "name": "Tilka Play", "id": ""}]
+    assert main.is_author_subscribed(song, subs) is True
+    assert main.is_author_subscribed(song, []) is False
+    assert main.author_subscribe_label(song, subs).startswith("Отписаться")
+    assert main.author_subscribe_label(song, []).startswith("Подписаться")
+
+
+def test_subscriptions_worker_merges_rutube_and_youtube(monkeypatch):
+    """«Подписки» — одна смешанная лента Rutube и YouTube, как раньше задумано."""
+    _ensure_app()
+    gta = main.Song(video_id="s6f0VKP3iHE", title="GTA 6", artists="Tilka Play")
+    rut = main.Song(
+        video_id="rut1", title="Rutube video", artists="The OktaWin", source="rutube"
+    )
+    service = SimpleNamespace(
+        search_channels=lambda name, limit=6: [
+            main.Song(video_id="channel:UCtilka123", title="Tilka Play")
+        ],
+        channel_videos=lambda uc, limit=50: [gta],
+        search_artists=lambda name, limit=8: [],
+        get_artist_seed_tracks=lambda sid, limit=20: [],
+    )
+    monkeypatch.setattr(
+        main,
+        "rutube_author_songs",
+        lambda sid, limit=8: [rut] if sid == "8389886" else [],
+    )
+    captured = []
+    worker = main._SubscriptionsWorker(
+        service,
+        [
+            {"source": "rutube", "name": "The OktaWin", "id": "8389886"},
+            {"source": "youtube", "name": "Tilka Play", "id": ""},
+        ],
+    )
+    worker.finished.connect(captured.append)
+    worker.run()
+    tracks, ok = captured[0]
+    assert ok == 2
+    assert {s.video_id for s in tracks} == {"s6f0VKP3iHE", "rut1"}
+
+
 def test_library_filter_field_wired_to_list():
     """В библиотеке есть поле «Найти» над списком, подключённое к фильтру."""
     import inspect
