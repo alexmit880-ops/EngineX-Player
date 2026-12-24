@@ -1,0 +1,15 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
+PackageIdentifier: SubQ.EngineXPlayer
+PackageVersion: 1.2.74
+Installers:
+  - Architecture: x64
+    InstallerType: inno
+    Scope: machine
+    InstallerUrl: https://github.com/alexmit880-ops/EngineX-Player/releases/download/v1.2.74/EngineX-Player-Setup.exe
+    InstallerSha256: 0F61AD6409A54D13BEB7D41E4C4AA194EA50B7CC1FC9F86D93463192E0052215
+    ProductCode: "{B7A0C1D2-3E4F-4A5B-9C8D-1E2F3A4B5C6D}"
+    InstallerSwitches:
+      Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+      SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART
+ManifestType: installer
+ManifestVersion: 1.9.0
