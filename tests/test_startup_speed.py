@@ -976,3 +976,15 @@ def test_library_filter_field_wired_to_list():
     src = inspect.getsource(main.MusicWidget._build_ui)
     assert "ed_lib_filter" in src
     assert "set_text_filter" in src
+
+
+def test_subs_author_chips_wired_in_library():
+    """В «Подписках» чипсы авторов строятся в библиотеке и ведут в фильтр."""
+    import inspect
+
+    build_src = inspect.getsource(main.MusicWidget._build_ui)
+    assert "_subs_chips_scroll" in build_src
+    assert "_subs_chip_buttons" in build_src
+    show_src = inspect.getsource(main.MusicWidget._show_library)
+    assert "_refresh_subs_chips" in show_src
+    assert callable(getattr(main.MusicWidget, "_pick_subs_author", None))

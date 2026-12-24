@@ -19762,9 +19762,31 @@ class MusicWidget(QMainWindow):
         )
         self.ed_lib_filter.setClearButtonEnabled(True)
         lib_lay.addWidget(self.ed_lib_filter)
+        self._subs_chips_widget = QWidget()
+        self._subs_chips_layout = QHBoxLayout(self._subs_chips_widget)
+        self._subs_chips_layout.setContentsMargins(0, 0, 0, 0)
+        self._subs_chips_layout.setSpacing(6)
+        self._subs_chips_layout.addStretch(1)
+        self._subs_chip_buttons: dict[str, QPushButton] = {}
+        self._subs_chips_scroll = QScrollArea()
+        self._subs_chips_scroll.setWidgetResizable(True)
+        self._subs_chips_scroll.setWidget(self._subs_chips_widget)
+        self._subs_chips_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._subs_chips_scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self._subs_chips_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
+        self._subs_chips_scroll.setFixedHeight(38)
+        self._subs_chips_scroll.setVisible(False)
+        lib_lay.addWidget(self._subs_chips_scroll)
         self.lib_list = SongListWidget()
         self.lib_list.song_clicked.connect(self._play_song)
         self.ed_lib_filter.textChanged.connect(self.lib_list.set_text_filter)
+        self.ed_lib_filter.textChanged.connect(
+            lambda _text="": self._update_subs_chips_checked()
+        )
         self.lib_list.show_all_requested.connect(lambda: self.ed_lib_filter.clear())
         self.lib_list.setMinimumHeight(320)
         lib_lay.addWidget(self.lib_list, 1)
@@ -20980,6 +21002,9 @@ class MusicWidget(QMainWindow):
             self._start_wave({"rutube"})
             category = "wave"
         self._library_category = category
+        chips_scroll = getattr(self, "_subs_chips_scroll", None)
+        if chips_scroll is not None:
+            chips_scroll.setVisible(False)
         self.lib_list.clear()
         if category == "books":
             self._ak_nav_stack = []
@@ -21043,6 +21068,8 @@ class MusicWidget(QMainWindow):
             button.setText(
                 f"{labels.get(cat, cat)} {number}" if number else labels.get(cat, cat)
             )
+        if category == "subs":
+            self._refresh_subs_chips()
         if category == "subs" and not songs and getattr(self, "_subs_loading", False):
             self.lbl_lib_title.setText("Подписки · загрузка…")
             self.lib_list.addItem("Загружаю подписки…")
@@ -21448,6 +21475,66 @@ class MusicWidget(QMainWindow):
         return parse_author_subscriptions(
             str(self.settings.value("author_subscriptions", "") or "")
         )
+
+    def _refresh_subs_chips(self) -> None:
+        """Чипсы авторов в «Подписках»: Все / автор… — фильтр одним кликом."""
+        layout = getattr(self, "_subs_chips_layout", None)
+        scroll = getattr(self, "_subs_chips_scroll", None)
+        if layout is None or scroll is None:
+            return
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.deleteLater()
+        self._subs_chip_buttons = {}
+        names: list[str] = []
+        seen: set[str] = set()
+        for sub in self._author_subscriptions():
+            name = str(sub.get("name") or "").strip()
+            if name and name.casefold() not in seen:
+                seen.add(name.casefold())
+                names.append(name)
+        if not names:
+            scroll.setVisible(False)
+            return
+        scroll.setVisible(True)
+
+        def _chip(text: str, key: str) -> QPushButton:
+            button = QPushButton(text)
+            button.setCheckable(True)
+            button.clicked.connect(
+                lambda _checked=False, n=key: self._pick_subs_author(n)
+            )
+            layout.addWidget(button)
+            self._subs_chip_buttons[key] = button
+            return button
+
+        _chip("Все", "")
+        for name in names:
+            _chip(name, name)
+        layout.addStretch(1)
+        self._update_subs_chips_checked()
+
+    def _update_subs_chips_checked(self) -> None:
+        field = self.__dict__.get("ed_lib_filter")
+        current = (
+            str(field.text() or "").strip().casefold() if field is not None else ""
+        )
+        for name, button in (self.__dict__.get("_subs_chip_buttons") or {}).items():
+            button.setChecked(str(name or "").casefold() == current)
+
+    def _pick_subs_author(self, name: str) -> None:
+        """Чип автора: фильтр библиотеки только по этому автору ('' — все)."""
+        field = self.__dict__.get("ed_lib_filter")
+        if field is not None:
+            field.blockSignals(True)
+            field.setText(name)
+            field.blockSignals(False)
+        lib_list = self.__dict__.get("lib_list")
+        if lib_list is not None:
+            lib_list.set_text_filter(name)
+        self._update_subs_chips_checked()
 
     def _save_author_subscriptions(self, subs: list) -> None:
         self.settings.setValue(

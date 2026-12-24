@@ -645,6 +645,35 @@ def test_song_list_text_filter(qapp):
     assert widget.count() == 2
 
 
+def test_subs_chip_picks_single_author_in_library(qapp):
+    """Чип автора в «Подписках» сужает библиотеку до видео только этого автора."""
+    from PyQt6.QtWidgets import QLineEdit, QPushButton
+
+    w = main.MusicWidget.__new__(main.MusicWidget)
+    w.lib_list = SongListWidget()
+    gta = Song("s6f0VKP3iHE", "GTA 6 #32", artists="Tilka Play", source="youtube")
+    indian = Song("N6AovNUrLcw", "Dhun Laagi", artists="Tilka", source="youtube")
+    w.lib_list.add_song(gta)
+    w.lib_list.add_song(indian)
+    w.ed_lib_filter = QLineEdit()
+    chips = {
+        "": QPushButton("Все"),
+        "Tilka Play": QPushButton("Tilka Play"),
+        "Tilka": QPushButton("Tilka"),
+    }
+    for button in chips.values():
+        button.setCheckable(True)
+    w._subs_chip_buttons = chips
+    w._pick_subs_author("Tilka Play")
+    assert w.ed_lib_filter.text() == "Tilka Play"
+    assert w.lib_list.count() == 1
+    assert chips["Tilka Play"].isChecked()
+    assert not chips[""].isChecked()
+    w._pick_subs_author("")
+    assert w.lib_list.count() == 2
+    assert chips[""].isChecked()
+
+
 def test_song_list_placeholder(qapp):
     """Пустой тип показывает подсказку с возвратом ко всем трекам."""
     widget = SongListWidget()
