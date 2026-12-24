@@ -2605,6 +2605,58 @@ class YTMusicService:
                 songs.append(song)
         return songs
 
+    def get_artist_playlists(self, browse_id: str) -> list[dict]:
+        """Плейлисты со страницы артиста (для плиток над видео автора)."""
+        if not self.yt or not browse_id:
+            return []
+        try:
+            return parse_artist_playlists(self.yt.get_artist(browse_id))
+        except Exception as exc:
+            log_video(f"artist playlists failed: {str(exc)[:120]}")
+            return []
+
+    def get_playlist_videos_any(self, playlist_id: str, limit: int = 200) -> list[Song]:
+        """Видео плейлиста: сначала YT Music, затем плоский yt-dlp (игровые плейлисты)."""
+        try:
+            songs = self.get_playlist_songs(playlist_id, limit=limit)
+            if songs:
+                return songs
+        except Exception:
+            pass
+        if not _HAS_YTDLP:
+            return []
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "extract_flat": True,
+            "playlistend": int(limit),
+            "socket_timeout": 15,
+        }
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(
+                    f"https://www.youtube.com/playlist?list={playlist_id}",
+                    download=False,
+                )
+        except Exception as exc:
+            log_video(f"playlist flat failed: {str(exc)[:120]}")
+            return []
+        out: list[Song] = []
+        for entry in (info or {}).get("entries") or []:
+            if not isinstance(entry, dict) or not entry.get("id"):
+                continue
+            out.append(
+                Song(
+                    video_id=str(entry["id"]),
+                    title=str(entry.get("title") or entry["id"]),
+                    artists=str(entry.get("uploader") or ""),
+                    duration="",
+                    kind_hint="video",
+                    source="youtube",
+                )
+            )
+        return out
+
     def get_charts_overview(self, limit: int = 5) -> tuple[list[Song], list[dict]]:
         """Топ-треки и подборки чартов (RU, при ошибке - мировые)."""
         if not self.yt:
@@ -9138,6 +9190,92 @@ def invidious_channel_videos(channel_id: str, limit: int = 30) -> list["Song"]:
     return songs[:limit]
 
 
+def parse_invidious_playlists(data, limit: int = 30) -> list[dict]:
+    """Плейлисты канала из ответа Invidious: [{id, title, thumbnail}]."""
+    out: list[dict] = []
+    if not isinstance(data, dict):
+        return out
+    for item in data.get("playlists") or []:
+        if not isinstance(item, dict):
+            continue
+        playlist_id = str(item.get("playlistId") or "")
+        title = str(item.get("title") or "").strip()
+        if not playlist_id or not title:
+            continue
+        out.append(
+            {
+                "id": playlist_id,
+                "title": title,
+                "thumbnail": item.get("playlistThumbnail"),
+            }
+        )
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _channel_playlists_direct(channel_id: str, params: dict):
+    """Запасной прямой запрос плейлистов: пул инстансов пуст/вычеркнут как мёртвый,
+    а API у проверенного фолбэк-инстанса при этом жив (мёртвым он бывает для медиа)."""
+    try:
+        resp = http_session().get(
+            f"https://yt.chocolatemoo53.com/api/v1/channels/{channel_id}/playlists",
+            params=params,
+            headers={"User-Agent": _YT_UA},
+            timeout=(5, 15),
+        )
+        resp.raise_for_status()
+        return resp.json()
+    except Exception:
+        return None
+
+
+def invidious_channel_playlists(channel_id: str, limit: int = 30) -> list[dict]:
+    """Плейлисты канала через Invidious channels/<id>/playlists (с продолжением)."""
+    out: list[dict] = []
+    seen: set[str] = set()
+    continuation = ""
+    for _page in range(10):
+        params: dict = {"sort_by": "newest"}
+        if continuation:
+            params["continuation"] = continuation
+        _host, data = _invidious_get(f"channels/{channel_id}/playlists", params)
+        if not isinstance(data, dict):
+            data = _channel_playlists_direct(channel_id, params)
+        if not isinstance(data, dict):
+            break
+        page = parse_invidious_playlists(data, limit=limit - len(out))
+        for playlist in page:
+            if playlist["id"] in seen:
+                continue
+            seen.add(playlist["id"])
+            out.append(playlist)
+        continuation = str(data.get("continuation") or "")
+        if len(out) >= limit or not continuation or not page:
+            break
+    return out[:limit]
+
+
+def parse_artist_playlists(data) -> list[dict]:
+    """Плейлисты со страницы артиста YT Music: [{id, title, thumbnail}]."""
+    out: list[dict] = []
+    if not isinstance(data, dict):
+        return out
+    section = data.get("playlists") or {}
+    results = section.get("results") or [] if isinstance(section, dict) else []
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        playlist_id = str(item.get("browseId") or item.get("playlistId") or "")
+        title = str(item.get("title") or "").strip()
+        if not playlist_id or not title:
+            continue
+        thumbs = item.get("thumbnails") or []
+        thumb = thumbs[-1].get("url") if thumbs else None
+        out.append({"id": playlist_id, "title": title, "thumbnail": thumb})
+    return out
+
+
 def _invidious_data(video_id: str, exclude_host: str = "", cancel_event=None):
     """(host, json) первого живого инстанса или (None, None)."""
     global _INVIDIOUS_GOOD
@@ -12630,6 +12768,24 @@ def interleave_author_tracks(per_author: list) -> list:
     return out
 
 
+def exact_channel_id(service, name: str) -> Optional[str]:
+    """UC-id канала с точным именем (без регистра) или None."""
+    want = str(name or "").casefold().strip()
+    if not want or service is None:
+        return None
+    try:
+        channels = service.search_channels(name, limit=6)
+    except Exception:
+        return None
+    for channel in channels or []:
+        if str(getattr(channel, "title", "") or "").casefold().strip() != want:
+            continue
+        video_id = str(getattr(channel, "video_id", "") or "")
+        if ":" in video_id:
+            return video_id.split(":", 1)[1]
+    return None
+
+
 def fetch_exact_channel_videos(service, name: str, limit: int = 50):
     """Видео канала с точным именем (игроки/блогеры), или None.
 
@@ -13021,6 +13177,58 @@ class _ArtistTracksWorker(QThread):
             self.finished.emit((self.name, tracks))
         except Exception as exc:
             self.finished.emit((self.name, exc))
+
+
+class _AuthorPlaylistsWorker(QThread):
+    """Плейлисты автора для плиток над его видео: точный канал прежде артиста."""
+
+    finished = pyqtSignal(object)  # (name, list[dict])
+
+    def __init__(self, service, name: str) -> None:
+        super().__init__()
+        self.service = service
+        self.name = name
+
+    def run(self) -> None:
+        playlists: list[dict] = []
+        try:
+            channel_id = exact_channel_id(self.service, self.name)
+            if channel_id:
+                playlists = invidious_channel_playlists(channel_id, limit=30)
+            if not playlists and self.service is not None:
+                try:
+                    match = pick_artist_match(
+                        self.service.search_artists(self.name), self.name
+                    )
+                except Exception:
+                    match = None
+                if match:
+                    playlists = self.service.get_artist_playlists(
+                        str(match["browse_id"])
+                    )
+        except Exception as exc:
+            log_video(f"author playlists failed: {str(exc)[:120]}")
+            playlists = []
+        self.finished.emit((self.name, playlists))
+
+
+class _AuthorPlaylistWorker(QThread):
+    """Видео выбранного плейлиста автора (любой источник)."""
+
+    finished = pyqtSignal(object)  # (title, list[Song] | Exception)
+
+    def __init__(self, service, playlist_id: str, title: str) -> None:
+        super().__init__()
+        self.service = service
+        self.playlist_id = playlist_id
+        self.title = title
+
+    def run(self) -> None:
+        try:
+            songs = self.service.get_playlist_videos_any(self.playlist_id, limit=200)
+            self.finished.emit((self.title, songs))
+        except Exception as exc:
+            self.finished.emit((self.title, exc))
 
 
 class _RutubeArtistWorker(QThread):
@@ -19661,6 +19869,24 @@ class MusicWidget(QMainWindow):
         )
         filter_row.addWidget(self.cmb_sort)
         lower_lay.addWidget(self.filter_bar)
+        self._author_playlists_widget = QWidget()
+        self._author_playlists_layout = QHBoxLayout(self._author_playlists_widget)
+        self._author_playlists_layout.setContentsMargins(0, 0, 0, 0)
+        self._author_playlists_layout.setSpacing(6)
+        self._author_playlists_layout.addStretch(1)
+        self._author_playlists_scroll = QScrollArea()
+        self._author_playlists_scroll.setWidgetResizable(True)
+        self._author_playlists_scroll.setWidget(self._author_playlists_widget)
+        self._author_playlists_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._author_playlists_scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self._author_playlists_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
+        self._author_playlists_scroll.setFixedHeight(38)
+        self._author_playlists_scroll.setVisible(False)
+        lower_lay.addWidget(self._author_playlists_scroll)
         lower_lay.addWidget(self.list_results, 3)
         self.list_results.show_all_requested.connect(
             lambda: self._set_results_filter("")
@@ -21023,6 +21249,7 @@ class MusicWidget(QMainWindow):
         chips_scroll = getattr(self, "_subs_chips_scroll", None)
         if chips_scroll is not None:
             chips_scroll.setVisible(False)
+        self._hide_author_playlists()
         self.lib_list.clear()
         if category == "books":
             self._ak_nav_stack = []
@@ -21469,6 +21696,7 @@ class MusicWidget(QMainWindow):
             QMessageBox.critical(self, "Ошибка поиска", str(payload))
             return
         self._push_results_back()
+        self._hide_author_playlists()
         self.list_results.clear()
         for s in payload:
             self.list_results.add_song(s)
@@ -21938,9 +22166,89 @@ class MusicWidget(QMainWindow):
             self.list_results.add_song(s)
         self.lbl_results.setText(f"Автор «{name}» — {len(payload)} треков")
         log_video(f"artist opened: {name}, {len(payload)} tracks")
+        self._hide_author_playlists()
+        if payload and getattr(payload[0], "source", "") != "rutube":
+            worker = _AuthorPlaylistsWorker(self.service, name)
+            worker.finished.connect(self._on_author_playlists_loaded)
+            self._author_playlists_worker = worker
+            self._track_worker(worker)
+            worker.start()
+
+    def _hide_author_playlists(self) -> None:
+        scroll = getattr(self, "_author_playlists_scroll", None)
+        if scroll is not None:
+            scroll.setVisible(False)
+
+    def _on_author_playlists_loaded(self, result) -> None:
+        name, playlists = result
+        if not playlists:
+            return
+        # плитки только пока открыт именно этот автор
+        label = getattr(self, "lbl_results", None)
+        if label is None or not str(label.text()).startswith(f"Автор «{name}»"):
+            return
+        self._show_author_playlists(name, playlists)
+
+    def _show_author_playlists(self, name: str, playlists: list) -> None:
+        """Плитки плейлистов автора над списком его видео."""
+        layout = getattr(self, "_author_playlists_layout", None)
+        scroll = getattr(self, "_author_playlists_scroll", None)
+        if layout is None or scroll is None or not playlists:
+            return
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.deleteLater()
+        for playlist in playlists:
+            button = QPushButton(str(playlist.get("title") or "Плейлист"))
+            button.setCheckable(True)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setToolTip(f"Плейлист автора «{name}»")
+            button.setStyleSheet(
+                "QPushButton { color:#f4f4f7; background:rgba(255,255,255,0.07);"
+                " border:1px solid rgba(255,255,255,0.12); border-radius:12px;"
+                " font-size:11px; font-weight:600; padding: 0 12px; }"
+                "QPushButton:checked { color:#fff; background:rgba(244,63,94,0.25);"
+                " border-color:#f43f5e; }"
+            )
+            button.clicked.connect(
+                lambda _checked=False, p=dict(playlist): self._open_author_playlist(p)
+            )
+            layout.addWidget(button)
+        layout.addStretch(1)
+        scroll.setVisible(True)
+        log_video(f"author playlists tiles: {name}, {len(playlists)}")
+
+    def _open_author_playlist(self, playlist: dict) -> None:
+        """Клик по плитке: грузим видео этого плейлиста автора."""
+        playlist_id = str(playlist.get("id") or "")
+        title = str(playlist.get("title") or "Плейлист")
+        if not playlist_id:
+            return
+        self.lbl_status.setText(f"Открываю плейлист «{title}»…")
+        worker = _AuthorPlaylistWorker(self.service, playlist_id, title)
+        worker.finished.connect(self._on_author_playlist_loaded)
+        self._author_playlist_worker = worker
+        self._track_worker(worker)
+        worker.start()
+
+    def _on_author_playlist_loaded(self, result) -> None:
+        title, payload = result
+        self.lbl_status.setText("")
+        if isinstance(payload, Exception) or not payload:
+            self.lbl_status.setText(f"Плейлист «{title}»: видео не нашлось")
+            return
+        self._push_results_back()
+        self.list_results.clear()
+        for song in payload:
+            self.list_results.add_song(song)
+        self.lbl_results.setText(f"Плейлист «{title}» — {len(payload)} видео")
+        log_video(f"author playlist opened: {title}, {len(payload)} videos")
 
     def _open_channel(self, song: Song) -> None:
         """Строка канала в поиске: грузим видео канала вместо 'воспроизведения'."""
+        self._hide_author_playlists()
         channel_id = song.video_id.split(":", 1)[1]
         self.lbl_status.setText(f"Открываю канал «{song.title}»…")
         self._channel_worker = ChannelWorker(self.service, channel_id, song.title)

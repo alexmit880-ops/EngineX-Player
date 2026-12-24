@@ -1046,6 +1046,100 @@ def test_subscriptions_worker_merges_rutube_and_youtube(monkeypatch):
     assert {s.video_id for s in tracks} == {"s6f0VKP3iHE", "rut1"}
 
 
+def test_parse_invidious_playlists():
+    """Плейлисты канала из ответа Invidious: id/название/превью, мусор отсеян."""
+    data = {
+        "playlists": [
+            {
+                "title": "Инди игра",
+                "playlistId": "PLmi289QuqutIxUyO6l-K8x48XsYWc-3Vh",
+                "playlistThumbnail": "https://i.ytimg.com/vi/x/hqdefault.jpg",
+            },
+            {"title": "", "playlistId": "PLempty"},
+            {"title": "Без id"},
+            "garbage",
+        ]
+    }
+    out = main.parse_invidious_playlists(data)
+    assert out == [
+        {
+            "id": "PLmi289QuqutIxUyO6l-K8x48XsYWc-3Vh",
+            "title": "Инди игра",
+            "thumbnail": "https://i.ytimg.com/vi/x/hqdefault.jpg",
+        }
+    ]
+
+
+def test_invidious_channel_playlists_pages_by_continuation(monkeypatch):
+    """Плейлисты канала листаются по continuation до лимита."""
+    pages = {
+        None: {
+            "playlists": [
+                {"title": "A", "playlistId": "PL1", "playlistThumbnail": None},
+                {"title": "B", "playlistId": "PL2", "playlistThumbnail": None},
+            ],
+            "continuation": "tok9",
+        },
+        "tok9": {
+            "playlists": [
+                {"title": "C", "playlistId": "PL3", "playlistThumbnail": None}
+            ]
+        },
+    }
+
+    def fake_get(path, params):
+        return "https://yt.example", pages.get(params.get("continuation"))
+
+    monkeypatch.setattr(main, "_invidious_get", fake_get)
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    out = main.invidious_channel_playlists("UCtilka123", limit=10)
+    assert [p["id"] for p in out] == ["PL1", "PL2", "PL3"]
+
+
+def test_author_playlists_worker_prefers_exact_channel(monkeypatch):
+    """Плитки плейлистов автора берутся у точного канала, а не у певца-тёзки."""
+    _ensure_app()
+    monkeypatch.setattr(
+        main,
+        "invidious_channel_playlists",
+        lambda uc, limit=30: (
+            [{"id": "PL1", "title": "Инди игра", "thumbnail": None}]
+            if uc == "UCtilka123"
+            else []
+        ),
+    )
+    service = SimpleNamespace(
+        search_channels=lambda name, limit=6: [
+            main.Song(video_id="channel:UCtilka123", title="Tilka Play")
+        ],
+        search_artists=lambda name, limit=8: [
+            {"browse_id": "UCsinger", "name": "Tilka"}
+        ],
+        get_artist_playlists=lambda browse_id: [
+            {"id": "BAD", "title": "Чужие песни", "thumbnail": None}
+        ],
+    )
+    captured = []
+    worker = main._AuthorPlaylistsWorker(service, "Tilka Play")
+    worker.finished.connect(captured.append)
+    worker.run()
+    assert captured == [
+        ("Tilka Play", [{"id": "PL1", "title": "Инди игра", "thumbnail": None}])
+    ]
+
+
+def test_author_playlists_bar_wired_over_results():
+    """Над списком результатов есть бар плиток плейлистов; автор его запускает."""
+    import inspect
+
+    build_src = inspect.getsource(main.MusicWidget._build_ui)
+    assert "_author_playlists_scroll" in build_src
+    assert callable(getattr(main.MusicWidget, "_show_author_playlists", None))
+    artist_src = inspect.getsource(main.MusicWidget._on_artist_tracks)
+    assert "_AuthorPlaylistsWorker" in artist_src
+    assert callable(getattr(main.MusicWidget, "_open_author_playlist", None))
+
+
 def test_library_filter_field_wired_to_list():
     """В библиотеке есть поле «Найти» над списком, подключённое к фильтру."""
     import inspect
