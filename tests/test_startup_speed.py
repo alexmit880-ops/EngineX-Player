@@ -988,3 +988,16 @@ def test_subs_author_chips_wired_in_library():
     show_src = inspect.getsource(main.MusicWidget._show_library)
     assert "_refresh_subs_chips" in show_src
     assert callable(getattr(main.MusicWidget, "_pick_subs_author", None))
+
+
+def test_library_quick_sections_removed_and_rutube_wave_on_home():
+    """Радио/сервисы одним кликом убраны; Волна Rutube — на главной у «Моей волны»."""
+    import inspect
+
+    src = inspect.getsource(main.MusicWidget._build_ui)
+    assert "Радио одним кликом" not in src
+    assert "Сервисы: откройте и скопируйте ссылку" not in src
+    assert "quick_scroll" not in src
+    assert '"rutube_wave"' not in src  # плитка в библиотеке убрана
+    assert "btn_wave_rutube" in src
+    assert '_start_wave({"rutube"})' in src

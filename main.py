@@ -19658,7 +19658,6 @@ class MusicWidget(QMainWindow):
             ("Загруженные", "download", "#38bdf8", "downloaded"),
             ("История", "clock", "#22d3ee", "history"),
             ("Replay", "repeat", "#7cfc5a", "replay"),
-            ("Волна Rutube", "play", "#f97316", "rutube_wave"),
         )
         self._library_tiles: dict[str, QToolButton] = {}
         for index, (text, kind, color, category) in enumerate(tile_defs):
@@ -19791,48 +19790,6 @@ class MusicWidget(QMainWindow):
         self.lib_list.setMinimumHeight(320)
         lib_lay.addWidget(self.lib_list, 1)
 
-        # радио и сервисы: крупные плитки, удобно нажимать
-        section_style = "color:#cfcfd8; font-size:13px; font-weight:700;"
-        self.quick_scroll = QScrollArea()
-        self.quick_scroll.setWidgetResizable(True)
-        self.quick_scroll.setFixedHeight(150)
-        self.quick_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.quick_scroll.setStyleSheet(
-            "QScrollArea { background: transparent; border: none; }"
-        )
-        quick_inner = QWidget()
-        quick_inner.setStyleSheet("background: transparent;")
-        quick_grid = QGridLayout(quick_inner)
-        quick_grid.setContentsMargins(0, 0, 6, 0)
-        quick_grid.setSpacing(6)
-        quick_row = 0
-        stations_head = QLabel("Радио одним кликом")
-        stations_head.setStyleSheet(section_style)
-        quick_grid.addWidget(stations_head, quick_row, 0, 1, 2)
-        quick_row += 1
-        for index, (name, url) in enumerate(QUICK_STATIONS):
-            button = self._make_tile(name, "radio", url)
-            button.setMinimumHeight(56)
-            set_button_icon(button, "radio", 34)
-            button.clicked.connect(
-                lambda _=False, n=name, u=url: self._play_quick_station(n, u)
-            )
-            logo = STATION_LOGOS.get(name)
-            if logo:
-                self._request_station_logo(button, logo)
-            quick_grid.addWidget(button, quick_row + index // 2, index % 2)
-        quick_row += (len(QUICK_STATIONS) + 1) // 2
-        services_head = QLabel("Сервисы: откройте и скопируйте ссылку")
-        services_head.setStyleSheet(section_style)
-        quick_grid.addWidget(services_head, quick_row, 0, 1, 2)
-        quick_row += 1
-        for index, (name, url, hint) in enumerate(SERVICES):
-            button = self._make_tile(name, SERVICE_ICONS.get(name, "note"), hint)
-            button.clicked.connect(lambda _=False, u=url: self._open_service(u))
-            quick_grid.addWidget(button, quick_row + index // 2, index % 2)
-        quick_grid.setRowStretch(quick_row + (len(SERVICES) + 1) // 2, 1)
-        self.quick_scroll.setWidget(quick_inner)
-        lib_lay.addWidget(self.quick_scroll)
         self.library_scroll = QScrollArea()
         self.library_scroll.setWidgetResizable(True)
         self.library_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -19893,6 +19850,22 @@ class MusicWidget(QMainWindow):
         )
         self.btn_wave.clicked.connect(lambda: self._start_wave())
         wave_row.addWidget(self.btn_wave)
+        self.btn_wave_rutube = QPushButton(" Волна Rutube")
+        set_button_icon(self.btn_wave_rutube, "play", 18, "#ffffff")
+        self.btn_wave_rutube.setFixedSize(44, 44)
+        self.btn_wave_rutube.setText("")
+        self.btn_wave_rutube.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_wave_rutube.setToolTip(
+            "Волна Rutube — бесконечный поток только с Rutube"
+        )
+        self.btn_wave_rutube.setStyleSheet(
+            "QPushButton { background: qlineargradient(x1:0,y1:0,x2:1,y2:1,"
+            " stop:0 #ea580c, stop:1 #f97316); color:#fff; border:none;"
+            " border-radius:22px; font-weight:700; font-size:12px; }"
+            "QPushButton:hover { background:#fb923c; }"
+        )
+        self.btn_wave_rutube.clicked.connect(lambda: self._start_wave({"rutube"}))
+        wave_row.addWidget(self.btn_wave_rutube)
         wave_lay.addLayout(wave_row)
 
         # настроение и новизна волны
