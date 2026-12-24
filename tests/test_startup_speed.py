@@ -863,7 +863,7 @@ def test_winget_manifest_matches_current_release():
     versions = sorted(p.name for p in root.iterdir() if p.is_dir())
     assert versions, "no winget manifest versions"
     latest = versions[-1]
-    assert latest == "1.2.74"
+    assert latest == "1.2.75"
     folder = root / latest
     texts = {p.name: p.read_text(encoding="utf-8") for p in folder.glob("*.yaml")}
     assert len(texts) == 3
