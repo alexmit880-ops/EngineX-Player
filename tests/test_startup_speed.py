@@ -42,7 +42,7 @@ def test_one_click_starts_single_stream_resolve(monkeypatch):
     class _FakeWorker:
         finished = SimpleNamespace(connect=lambda *a, **k: None)
 
-        def __init__(self, video_id, max_height=0):
+        def __init__(self, video_id, max_height=0, prefer_backup=False):
             self.video_id = video_id
             self.max_height = max_height
 
@@ -222,7 +222,7 @@ def test_prefetch_next_from_radio_queue(monkeypatch):
     class _FakeWorker:
         finished = SimpleNamespace(connect=lambda *a, **k: None)
 
-        def __init__(self, video_id, max_height=0):
+        def __init__(self, video_id, max_height=0, prefer_backup=False):
             self.video_id = video_id
             self.max_height = max_height
 
@@ -263,7 +263,7 @@ def test_prefetch_next_from_launch_context(monkeypatch):
     class _FakeWorker:
         finished = SimpleNamespace(connect=lambda *a, **k: None)
 
-        def __init__(self, video_id, max_height=0):
+        def __init__(self, video_id, max_height=0, prefer_backup=False):
             self.video_id = video_id
             self.max_height = max_height
 
@@ -598,7 +598,7 @@ def _fresh_audio_widget(monkeypatch, current_path, fresh_video, fresh_audio):
     class _FakeWorker:
         finished = SimpleNamespace(connect=lambda cb: calls.update(cb=cb))
 
-        def __init__(self, video_id, max_height=0):
+        def __init__(self, video_id, max_height=0, prefer_backup=False):
             self.video_id = video_id
             self.max_height = max_height
 

@@ -25022,8 +25022,10 @@ class MusicWidget(QMainWindow):
                     0, lambda _r=cached, _k=req_key: self._on_stream_resolved(_r, _k)
                 )
                 return
-            prefer_backup = bool(getattr(self, "_prefer_backup_next_resolve", False))
-            self._prefer_backup_next_resolve = False
+            prefer_backup = bool(
+                self.__dict__.get("_prefer_backup_next_resolve", False)
+            )
+            self.__dict__["_prefer_backup_next_resolve"] = False
             self._stream_worker = StreamResolveWorker(
                 song.video_id, max_height, prefer_backup=prefer_backup
             )
