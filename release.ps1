@@ -98,6 +98,26 @@ Get-CimInstance Win32_Process -Filter "Name='EngineX Player.exe' OR Name='mpv.ex
 }
 Start-Sleep -Seconds 1
 
+# --- RIFE runtime (не в git: assets/rife/ в .gitignore) ----------------------
+# Рантайм RIFE (Python + VapourSynth + веса) в репозитории не хранится:
+# качается один раз с релиза mpv-RIFE и кладётся в assets\rife.
+# Без него приложение просто отключает режим RIFE (см. main.rife_asset_dir).
+$rifeDir = "assets\rife"
+if (-not ((Test-Path "$rifeDir\rife.vpy") -and (Test-Path "$rifeDir\python.exe"))) {
+    Write-Host "--- RIFE runtime: downloading bundle ---"
+    $rifeZip = "$env:TEMP\mpv-RIFE-v1.0.0-win64.zip"
+    $rifeUrl = "https://github.com/Lafourkad/mpv-RIFE/releases/download/v1.0.0/mpv-RIFE-v1.0.0-win64.zip"
+    Invoke-WebRequest $rifeUrl -OutFile $rifeZip -UseBasicParsing
+    $rifeExtract = "$env:TEMP\mpv-rife-extract"
+    Remove-Item $rifeExtract -Recurse -Force -ErrorAction SilentlyContinue
+    Expand-Archive $rifeZip -DestinationPath $rifeExtract -Force
+    $vpy = Get-ChildItem $rifeExtract -Recurse -Filter rife.vpy | Select-Object -First 1
+    if (-not $vpy) { throw "rife.vpy not found in downloaded bundle" }
+    New-Item -ItemType Directory -Force $rifeDir | Out-Null
+    Copy-Item "$($vpy.Directory.FullName)\*" $rifeDir -Recurse -Force
+    Write-Host "RIFE runtime installed to $rifeDir"
+}
+
 # --- чистая сборка -------------------------------------------------------------
 Remove-Item build -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item "dist\EngineX Player.exe", "dist\EngineX-Player-Setup.exe" -Force -ErrorAction SilentlyContinue

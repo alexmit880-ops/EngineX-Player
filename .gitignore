@@ -23,3 +23,6 @@ bench/report/
 
 # Bench: скачанные владельцем/ассистентом образцы (HDR10, AC-3) — не в репозитории
 /bench/material/
+
+# RIFE runtime: скачивается release.ps1 при сборке, в git не хранится
+/assets/rife/
