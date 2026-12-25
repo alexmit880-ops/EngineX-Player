@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 import os
+import ctypes
 import datetime
 import queue
 import hashlib
@@ -5354,9 +5355,68 @@ RTX_VSR_MAX_SCALE = 4.0
 RTX_VSR_MIN_GAIN = 1.05
 
 
-def rtx_prefs_enabled(settings=None) -> bool:
-    """Включён ли RTX-фильтр видео (VSR или HDR) в QSettings."""
+def display_adapter_names() -> list[str]:
+    """Названия видеоадаптеров Windows (EnumDisplayDevicesW, без WMI)."""
+    if sys.platform != "win32":
+        return []
     try:
+        from ctypes import wintypes
+
+        class _DisplayDeviceW(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("DeviceName", wintypes.WCHAR * 32),
+                ("DeviceString", wintypes.WCHAR * 128),
+                ("StateFlags", wintypes.DWORD),
+                ("DeviceID", wintypes.WCHAR * 128),
+                ("DeviceKey", wintypes.WCHAR * 128),
+            ]
+
+        user32 = ctypes.windll.user32
+        user32.EnumDisplayDevicesW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            ctypes.POINTER(_DisplayDeviceW),
+            wintypes.DWORD,
+        ]
+        user32.EnumDisplayDevicesW.restype = wintypes.BOOL
+        names: list[str] = []
+        index = 0
+        while index < 64:
+            device = _DisplayDeviceW()
+            device.cb = ctypes.sizeof(_DisplayDeviceW)
+            if not user32.EnumDisplayDevicesW(None, index, ctypes.byref(device), 0):
+                break
+            index += 1
+            name = str(device.DeviceString or "").strip()
+            if name and name not in names:
+                names.append(name)
+        return names
+    except Exception as exc:
+        log_video(f"gpu detect failed: {type(exc).__name__}: {exc}")
+        return []
+
+
+def is_nvidia_rtx_gpu(name: str) -> bool:
+    """True только для адаптеров NVIDIA RTX (GeForce/Quadro/RTX A/TITAN RTX)."""
+    text = str(name or "").upper()
+    if "RTX" not in text:
+        return False
+    if "NVIDIA" not in text and "QUADRO" not in text:
+        return False
+    return re.search(r"\bRTX\b", text) is not None
+
+
+def rtx_hardware_supported() -> bool:
+    """Есть ли NVIDIA RTX: RTX VSR/HDR (d3d11vpp) работает только на RTX."""
+    return any(is_nvidia_rtx_gpu(name) for name in display_adapter_names())
+
+
+def rtx_prefs_enabled(settings=None) -> bool:
+    """Включён ли RTX-фильтр видео (VSR или HDR) в QSettings и поддерживает ли GPU."""
+    try:
+        if not rtx_hardware_supported():
+            return False
         if settings is None:
             settings = QSettings("SubQ", "YouTubeMusicWidget")
         for key in ("rtx_vsr", "rtx_hdr"):
@@ -14751,6 +14811,13 @@ class LyricsScreen(QWidget):
         self._audio_out = None
         self._mpv: Optional[MpvEngine] = None
         self._engine = "qt"
+        self._rtx_supported = rtx_hardware_supported()
+        if not self._rtx_supported:
+            rtx_settings = QSettings("SubQ", "YouTubeMusicWidget")
+            for key in ("rtx_vsr", "rtx_hdr"):
+                if str(rtx_settings.value(key, "false") or "false").lower() == "true":
+                    rtx_settings.setValue(key, "false")
+                    log_video(f"rtx video: {key}=false (GPU is not NVIDIA RTX)")
         if not self._embedded:
             self.setWindowFlags(
                 Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint
@@ -15497,26 +15564,23 @@ class LyricsScreen(QWidget):
             action.triggered.connect(
                 lambda _checked=False, k=key: self._set_enhance_mode(k)
             )
-        rtx_vsr = menu.addAction("RTX Video Super Resolution (NVIDIA)")
-        rtx_vsr.setCheckable(True)
-        rtx_vsr.setChecked(
-            str(
-                QSettings("SubQ", "YouTubeMusicWidget").value("rtx_vsr", "false")
-                or "false"
-            ).lower()
-            == "true"
-        )
-        rtx_vsr.toggled.connect(self._toggle_rtx_vsr)
-        rtx_hdr = menu.addAction("RTX Video HDR (SDR → HDR, NVIDIA)")
-        rtx_hdr.setCheckable(True)
-        rtx_hdr.setChecked(
-            str(
-                QSettings("SubQ", "YouTubeMusicWidget").value("rtx_hdr", "false")
-                or "false"
-            ).lower()
-            == "true"
-        )
-        rtx_hdr.toggled.connect(self._toggle_rtx_hdr)
+        rtx_supported = getattr(self, "_rtx_supported", None)
+        if rtx_supported is None:
+            rtx_supported = rtx_hardware_supported()
+        if rtx_supported:
+            rtx_settings = QSettings("SubQ", "YouTubeMusicWidget")
+            rtx_vsr = menu.addAction("RTX Video Super Resolution (NVIDIA)")
+            rtx_vsr.setCheckable(True)
+            rtx_vsr.setChecked(
+                str(rtx_settings.value("rtx_vsr", "false") or "false").lower() == "true"
+            )
+            rtx_vsr.toggled.connect(self._toggle_rtx_vsr)
+            rtx_hdr = menu.addAction("RTX Video HDR (SDR → HDR, NVIDIA)")
+            rtx_hdr.setCheckable(True)
+            rtx_hdr.setChecked(
+                str(rtx_settings.value("rtx_hdr", "false") or "false").lower() == "true"
+            )
+            rtx_hdr.toggled.connect(self._toggle_rtx_hdr)
         menu.addSeparator()
         autocrop = menu.addAction("Автообрезка чёрных полос")
         autocrop.setCheckable(True)
@@ -15807,6 +15871,8 @@ class LyricsScreen(QWidget):
     # ----- RTX Video Super Resolution / RTX Video HDR (NVIDIA d3d11vpp) -----
 
     def _rtx_enabled(self) -> bool:
+        if not getattr(self, "_rtx_supported", True):
+            return False
         settings = QSettings("SubQ", "YouTubeMusicWidget")
         for key in ("rtx_vsr", "rtx_hdr"):
             if str(settings.value(key, "false") or "false").lower() == "true":
@@ -15834,18 +15900,26 @@ class LyricsScreen(QWidget):
         )
 
     def _toggle_rtx_vsr(self, checked: bool) -> None:
+        if checked and not getattr(self, "_rtx_supported", True):
+            QSettings("SubQ", "YouTubeMusicWidget").setValue("rtx_vsr", "false")
+            return
         QSettings("SubQ", "YouTubeMusicWidget").setValue(
             "rtx_vsr", "true" if checked else "false"
         )
         self._rtx_enabled_changed(checked)
 
     def _toggle_rtx_hdr(self, checked: bool) -> None:
+        if checked and not getattr(self, "_rtx_supported", True):
+            QSettings("SubQ", "YouTubeMusicWidget").setValue("rtx_hdr", "false")
+            return
         QSettings("SubQ", "YouTubeMusicWidget").setValue(
             "rtx_hdr", "true" if checked else "false"
         )
         self._rtx_enabled_changed(checked)
 
     def _rtx_enabled_changed(self, enabled: bool) -> None:
+        if enabled and not getattr(self, "_rtx_supported", True):
+            return
         if enabled:
             # RTX-фильтр и Anime4K не накладываем друг на друга
             QSettings("SubQ", "YouTubeMusicWidget").setValue("video_enhance", "off")
@@ -15893,8 +15967,13 @@ class LyricsScreen(QWidget):
             return
         settings = QSettings("SubQ", "YouTubeMusicWidget")
         mode = str(settings.value("video_enhance", "off") or "off")
-        vsr = str(settings.value("rtx_vsr", "false") or "false").lower() == "true"
-        hdr = str(settings.value("rtx_hdr", "false") or "false").lower() == "true"
+        supported = bool(getattr(self, "_rtx_supported", True))
+        vsr = supported and (
+            str(settings.value("rtx_vsr", "false") or "false").lower() == "true"
+        )
+        hdr = supported and (
+            str(settings.value("rtx_hdr", "false") or "false").lower() == "true"
+        )
         vf = ""
         active = bool(getattr(self, "_video_active", False))
         if mode == "rife":
