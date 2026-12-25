@@ -1,7 +1,7 @@
 # WinGet manifest (staging)
 
 Черновик манифеста для [winget-pkgs](https://github.com/microsoft/winget-pkgs)
-в этом репозитории: `SubQ.EngineXPlayer/1.2.79/`.
+в этом репозитории: `SubQ.EngineXPlayer/1.2.80/`.
 
 ## Предусловия
 
@@ -14,15 +14,15 @@
 ## Проверка локально
 
 ```powershell
-winget validate --manifest winget\SubQ.EngineXPlayer\1.2.79
-winget install --manifest winget\SubQ.EngineXPlayer\1.2.79
+winget validate --manifest winget\SubQ.EngineXPlayer\1.2.80
+winget install --manifest winget\SubQ.EngineXPlayer\1.2.80
 winget uninstall SubQ.EngineXPlayer
 ```
 
 ## Публикация (PR в microsoft/winget-pkgs)
 
 1. Форкнуть `microsoft/winget-pkgs`.
-2. Скопировать папку в `manifests/s/SubQ/EngineXPlayer/1.2.79/`.
+2. Скопировать папку в `manifests/s/SubQ/EngineXPlayer/1.2.80/`.
 3. Открыть PR от форка; в описании указать: источник установщика (GitHub
    Release), SHA-256, ProductCode из `installer.iss`.
 4. Пройти автоматическую валидацию бота (`winget validate` на серверах
