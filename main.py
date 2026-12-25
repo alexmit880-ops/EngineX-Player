@@ -748,6 +748,8 @@ def summarize_listening(rows, now=None) -> dict:
     artists: dict[str, list[int]] = {}
     tracks: dict[tuple[str, str], list[int]] = {}
     sources: dict[str, int] = {}
+    days_ms: dict = {}
+    days_plays: dict = {}
     start7 = now - datetime.timedelta(days=7)
     start30 = now - datetime.timedelta(days=30)
     for row in rows or []:
@@ -766,6 +768,9 @@ def summarize_listening(rows, now=None) -> dict:
             window30_ms += played_ms
         by_hour_ms[moment.hour] += played_ms
         by_weekday_ms[moment.weekday()] += played_ms
+        day = moment.date()
+        days_ms[day] = days_ms.get(day, 0) + played_ms
+        days_plays[day] = days_plays.get(day, 0) + 1
         action = str(row.get("action") or "play")
         if action in completions:
             completions[action] += 1
@@ -795,6 +800,26 @@ def summarize_listening(rows, now=None) -> dict:
         ),
         key=lambda item: (-item[2], -item[3], item[0], item[1]),
     )[:10]
+    # серии дней подряд и самый загруженный день (по миллисекундам)
+    busiest_day = None
+    for day in sorted(days_ms):
+        candidate = (day.isoformat(), days_plays.get(day, 0), days_ms[day])
+        if busiest_day is None or candidate[2:] > busiest_day[2:]:
+            busiest_day = candidate
+    longest_streak = 0
+    run = 0
+    previous = None
+    for day in sorted(days_ms):
+        run = run + 1 if previous is not None and (day - previous).days == 1 else 1
+        longest_streak = max(longest_streak, run)
+        previous = day
+    current_streak = 0
+    anchor = now.date()
+    if anchor not in days_ms and (anchor - datetime.timedelta(days=1)) in days_ms:
+        anchor -= datetime.timedelta(days=1)
+    while anchor in days_ms:
+        current_streak += 1
+        anchor -= datetime.timedelta(days=1)
     return {
         "plays": plays,
         "total_ms": total_ms,
@@ -809,7 +834,86 @@ def summarize_listening(rows, now=None) -> dict:
         "by_hour_ms": by_hour_ms,
         "by_weekday_ms": by_weekday_ms,
         "sources": sources,
+        "longest_streak_days": longest_streak,
+        "current_streak_days": current_streak,
+        "busiest_day": busiest_day,
     }
+
+
+EXPORT_LISTENING_COLUMNS = (
+    "created_at",
+    "title",
+    "artist",
+    "track_id",
+    "source",
+    "action",
+    "played_ms",
+    "duration_ms",
+    "rating",
+)
+
+
+def _export_listening_row(row, ratings=None) -> dict:
+    """Строка истории -> плоский dict для экспорта; оценка из ratings/строки."""
+    out = {column: (row or {}).get(column, "") for column in EXPORT_LISTENING_COLUMNS}
+    rating = (ratings or {}).get(str(out.get("track_id") or ""))
+    if rating is None:
+        rating = out.get("rating")
+        if rating in (None, ""):
+            rating = ""
+    try:
+        rating = int(rating) if rating != "" else ""
+        if rating != "" and not 1 <= rating <= 5:
+            rating = ""
+    except (TypeError, ValueError):
+        rating = ""
+    out["rating"] = rating
+    for column in ("played_ms", "duration_ms"):
+        try:
+            out[column] = int(out[column] or 0)
+        except (TypeError, ValueError):
+            out[column] = 0
+    return out
+
+
+def export_listening_csv(rows, path, ratings=None) -> int:
+    """История прослушиваний -> CSV (utf-8-sig, открывается в Excel)."""
+    import csv
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = [
+        _export_listening_row(row, ratings)
+        for row in (rows or [])
+        if isinstance(row, dict)
+    ]
+    with path.open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(EXPORT_LISTENING_COLUMNS))
+        writer.writeheader()
+        writer.writerows(data)
+    return len(data)
+
+
+def export_listening_json(rows, path, ratings=None) -> int:
+    """История прослушиваний -> JSON-массив объектов."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = [
+        _export_listening_row(row, ratings)
+        for row in (rows or [])
+        if isinstance(row, dict)
+    ]
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return len(data)
+
+
+def parse_rating_action(action) -> "int | None":
+    """Действие меню «rate_N» -> оценка 0–5; всё остальное -> None."""
+    text = str(action or "")
+    if len(text) == 6 and text.startswith("rate_") and text[-1].isdigit():
+        value = int(text[-1])
+        return value if 0 <= value <= 5 else None
+    return None
 
 
 def parse_event_moment(value) -> "datetime.datetime | None":
@@ -985,6 +1089,15 @@ class EventLog:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)"
             )
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS track_ratings (
+                    track_id TEXT PRIMARY KEY,
+                    rating INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
             # миграция старой базы: откуда пришёл трек (mix:/artist:/tag:)
             columns = {row["name"] for row in db.execute("PRAGMA table_info(events)")}
             if "via" not in columns:
@@ -1073,6 +1186,45 @@ class EventLog:
                 "SELECT action, COUNT(*) AS n FROM events GROUP BY action"
             ).fetchall()
         return {str(row["action"]): int(row["n"]) for row in rows}
+
+    def set_track_rating(self, track_id: str, rating) -> None:
+        """Персональная оценка трека 1–5; 0 снимает оценку, вне диапазона — clamp."""
+        track_id = str(track_id or "")
+        if not track_id:
+            return
+        try:
+            value = int(round(float(rating)))
+        except (TypeError, ValueError):
+            return
+        value = max(0, min(5, value))
+        with self._connect() as db:
+            if value == 0:
+                db.execute("DELETE FROM track_ratings WHERE track_id = ?", (track_id,))
+            else:
+                db.execute(
+                    """
+                    INSERT INTO track_ratings (track_id, rating, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(track_id) DO UPDATE SET
+                        rating = excluded.rating, updated_at = excluded.updated_at
+                    """,
+                    (track_id, value, self.now()),
+                )
+
+    def track_rating(self, track_id: str) -> int:
+        track_id = str(track_id or "")
+        if not track_id:
+            return 0
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT rating FROM track_ratings WHERE track_id = ?", (track_id,)
+            ).fetchone()
+        return int(row["rating"]) if row is not None else 0
+
+    def track_ratings(self) -> dict[str, int]:
+        with self._connect() as db:
+            rows = db.execute("SELECT track_id, rating FROM track_ratings").fetchall()
+        return {str(row["track_id"]): int(row["rating"]) for row in rows}
 
     def listening_rows(self) -> list[dict]:
         """Сырые прослушивания (play/complete/skip) для аналитики."""
@@ -4000,6 +4152,364 @@ def extract_playlist_id(text: str) -> str:
     return ""
 
 
+def extract_youtube_video_id(text: str) -> str:
+    """ID видео из ссылки YouTube/youtu.be или голого ID; пусто, если не нашлось."""
+    import re
+    from urllib.parse import parse_qs, urlparse
+
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", raw):
+        return raw
+    try:
+        parsed = urlparse(raw if "://" in raw else "https://" + raw)
+    except ValueError:
+        return ""
+    for value in parse_qs(parsed.query).get("v") or []:
+        value = str(value).strip()
+        if re.fullmatch(r"[A-Za-z0-9_-]{11}", value):
+            return value
+    parts = [part for part in parsed.path.split("/") if part]
+    for part in parts:
+        if re.fullmatch(r"[A-Za-z0-9_-]{11}", part):
+            return part
+    return ""
+
+
+def make_remote_token() -> str:
+    """Токен доступа пульта с телефона (QR/ссылка): короткий, но случайный."""
+    import secrets
+
+    return secrets.token_urlsafe(12)
+
+
+def remote_authorized(expected: str, provided: str) -> bool:
+    import hmac
+
+    expected = str(expected or "")
+    provided = str(provided or "")
+    if not expected or not provided:
+        return False
+    return hmac.compare_digest(expected, provided)
+
+
+def lan_ipv4_addresses() -> list[str]:
+    """IPv4-адреса машины для ссылки с телефона: LAN-адрес + loopback."""
+    import socket
+
+    addresses: list[str] = []
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.connect(("8.8.8.8", 80))
+            local = probe.getsockname()[0]
+        finally:
+            probe.close()
+        if local and local != "0.0.0.0":
+            addresses.append(local)
+    except OSError:
+        pass
+    try:
+        for _family, _type, _proto, _canon, sockaddr in socket.getaddrinfo(
+            socket.gethostname(), None, socket.AF_INET
+        ):
+            ip = str(sockaddr[0])
+            if ip and ip not in addresses and ip != "0.0.0.0":
+                addresses.append(ip)
+    except OSError:
+        pass
+    if "127.0.0.1" not in addresses:
+        addresses.append("127.0.0.1")
+    return addresses
+
+
+class RemoteSession:
+    """Состояние пульта/джема: токен, гости, jam-очередь, голоса за пропуск.
+
+    Хост (десктоп) — единственный проигрыватель; телефон только шлёт
+    команды и предложения. Потокобезопасно: HTTP-обработчики пишут отсюда.
+    """
+
+    MAX_JAM = 50
+
+    def __init__(self, token: Optional[str] = None) -> None:
+        self.token = str(token or make_remote_token())
+        self._lock = threading.Lock()
+        self._guests: dict[str, str] = {}
+        self._jam: list[dict] = []
+        self._skip_votes: set[str] = set()
+        self._state: dict = {}
+
+    def authorize(self, provided: str) -> bool:
+        return remote_authorized(self.token, provided)
+
+    def join(self, name: str = "") -> dict:
+        import secrets
+
+        guest_id = secrets.token_hex(6)
+        clean = str(name or "").strip()[:32] or "Гость"
+        with self._lock:
+            self._guests[guest_id] = clean
+        return {"guest_id": guest_id, "name": clean}
+
+    def guest_names(self) -> list[str]:
+        with self._lock:
+            return list(self._guests.values())
+
+    def propose(self, guest_id: str, track) -> Optional[dict]:
+        if not isinstance(track, dict):
+            return None
+        video_id = extract_youtube_video_id(
+            track.get("url") or track.get("video_id") or ""
+        )
+        if not video_id:
+            video_id = str(track.get("video_id") or "").strip()
+        if not video_id:
+            return None
+        with self._lock:
+            if guest_id not in self._guests:
+                return None
+            if len(self._jam) >= self.MAX_JAM:
+                return None
+            item = {
+                "video_id": video_id,
+                "title": str(track.get("title") or video_id)[:200],
+                "artists": str(track.get("artists") or "")[:200],
+                "added_by": self._guests[guest_id],
+            }
+            self._jam.append(item)
+            return dict(item)
+
+    def jam_queue(self) -> list[dict]:
+        with self._lock:
+            return [dict(item) for item in self._jam]
+
+    def pop_next_jam(self) -> Optional[dict]:
+        with self._lock:
+            return self._jam.pop(0) if self._jam else None
+
+    def vote_skip(self, guest_id: str) -> dict:
+        with self._lock:
+            total = len(self._guests)
+            needed = max(1, total // 2 + (1 if total else 0)) if total else 1
+            if total:
+                needed = min(total, total // 2 + 1)
+            if guest_id in self._guests:
+                self._skip_votes.add(guest_id)
+            votes = len(self._skip_votes & set(self._guests))
+            return {"votes": votes, "needed": needed, "passed": votes >= needed}
+
+    def set_state(self, snapshot: dict) -> None:
+        with self._lock:
+            self._state = dict(snapshot or {})
+
+    def state_snapshot(self) -> dict:
+        with self._lock:
+            snapshot = dict(self._state)
+            snapshot["guests"] = list(self._guests.values())
+            snapshot["jam"] = [dict(item) for item in self._jam]
+            snapshot["skip_votes"] = len(self._skip_votes & set(self._guests))
+            return snapshot
+
+
+REMOTE_PAGE_HTML = """<!DOCTYPE html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EngineX — пульт</title>
+<style>body{font-family:system-ui,sans-serif;background:#111;color:#eee;margin:16px}
+button{background:#2d2d2d;color:#fff;border:0;border-radius:10px;padding:12px 16px;margin:4px;font-size:16px}
+input{background:#222;color:#fff;border:1px solid #444;border-radius:8px;padding:10px;width:90%}
+small{color:#999}</style></head><body>
+<h2>🎵 EngineX Player</h2>
+<div id="now">Загрузка…</div>
+<div>
+<button onclick="cmd('toggle_play')">▶ / ⏸</button>
+<button onclick="cmd('prev')">⏮</button>
+<button onclick="cmd('next')">⏭</button>
+<button onclick="cmd('vote_skip')">Пропустить (голос)</button>
+</div>
+<div>Громкость <input type="range" min="0" max="100" onchange="cmd('volume',{value:+this.value})"></div>
+<div><input id="name" placeholder="Имя гостя"><button onclick="joinJam()">Войти в джем</button></div>
+<div><input id="url" placeholder="Ссылка на YouTube"><button onclick="propose()">Предложить трек</button></div>
+<div id="jam"></div><small>Хост играет на компьютере; телефон — пульт и очередь джема.</small>
+<script>
+let guestId = localStorage.getItem('guest_id') || '';
+async function api(action, extra={}) {
+  const r = await fetch('api/command', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({action, guest_id: guestId, ...extra})});
+  return r.json();
+}
+async function cmd(action, extra={}) { await api(action, extra); refresh(); }
+async function joinJam() {
+  const r = await api('join', {name: document.getElementById('name').value});
+  if (r.guest_id) { guestId = r.guest_id; localStorage.setItem('guest_id', guestId); }
+}
+async function propose() {
+  await api('propose', {url: document.getElementById('url').value});
+  document.getElementById('url').value = ''; refresh();
+}
+async function refresh() {
+  try {
+    const r = await fetch('api/state'); const s = await r.json();
+    const now = s.now || {};
+    document.getElementById('now').textContent =
+      (s.playing ? '▶ ' : '⏸ ') + (now.title || 'Ничего не играет') +
+      (now.artists ? ' — ' + now.artists : '');
+    document.getElementById('jam').innerHTML = (s.jam||[]).map(
+      j => '<div>🎶 ' + j.title + ' <small>от ' + j.added_by + '</small></div>').join('')
+      + '<div><small>Гости: ' + (s.guests||[]).join(', ') + '</small></div>';
+  } catch(e) {}
+}
+refresh(); setInterval(refresh, 3000);
+</script></body></html>"""
+
+
+class PhoneRemoteServer:
+    """HTTP-сервер пульта телефона на stdlib: страница, /api/state, /api/command."""
+
+    def __init__(
+        self,
+        session: RemoteSession,
+        on_command=None,
+        host: str = "127.0.0.1",
+        port: int = 0,
+    ) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        self.session = session
+        self.on_command = on_command
+        self._host = host
+        self._requested_port = int(port)
+        self._httpd = None
+        self._thread = None
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):  # тише в лог приложения
+                pass
+
+            def _token(self, query):
+                from urllib.parse import parse_qs
+
+                values = parse_qs(query).get("t") or []
+                header = self.headers.get("X-Remote-Token") or ""
+                return header or (values[0] if values else "")
+
+            def _send(self, code, body, ctype="application/json"):
+                data = body.encode("utf-8") if isinstance(body, str) else body
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def _guard(self, query) -> bool:
+                if outer.session.authorize(self._token(query)):
+                    return True
+                self._send(403, "Forbidden: bad token", "text/plain; charset=utf-8")
+                return False
+
+            def do_GET(self):
+                from urllib.parse import urlparse
+
+                parsed = urlparse(self.path)
+                if not self._guard(parsed.query):
+                    return
+                if parsed.path == "/api/state":
+                    self._send(
+                        200,
+                        json.dumps(outer.session.state_snapshot(), ensure_ascii=False),
+                    )
+                elif parsed.path in ("/", "", "/index.html"):
+                    self._send(200, REMOTE_PAGE_HTML, "text/html; charset=utf-8")
+                else:
+                    self._send(404, "Not found", "text/plain; charset=utf-8")
+
+            def do_POST(self):
+                from urllib.parse import urlparse
+
+                parsed = urlparse(self.path)
+                if parsed.path != "/api/command":
+                    self._send(404, "Not found", "text/plain; charset=utf-8")
+                    return
+                if not self._guard(parsed.query):
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if length < 0 or length > 65536:
+                        raise ValueError("body too large")
+                    payload = json.loads(
+                        self.rfile.read(length).decode("utf-8") or "{}"
+                    )
+                    if not isinstance(payload, dict):
+                        raise ValueError("object expected")
+                except (ValueError, UnicodeDecodeError) as exc:
+                    self._send(400, json.dumps({"ok": False, "error": str(exc)}))
+                    return
+                result = outer._dispatch(payload)
+                self._send(
+                    200 if result.get("ok") else 400,
+                    json.dumps(result, ensure_ascii=False),
+                )
+
+        self._handler = Handler
+        self._server_cls = ThreadingHTTPServer
+
+    def _dispatch(self, payload: dict) -> dict:
+        action = str(payload.get("action") or "")
+        session = self.session
+        if action == "join":
+            joined = session.join(payload.get("name") or "")
+            return {"ok": True, **joined}
+        if action == "propose":
+            item = session.propose(
+                str(payload.get("guest_id") or ""),
+                {
+                    "video_id": payload.get("video_id") or "",
+                    "url": payload.get("url") or "",
+                    "title": payload.get("title") or "",
+                    "artists": payload.get("artists") or "",
+                },
+            )
+            return {"ok": item is not None, "item": item}
+        if action == "vote_skip":
+            vote = session.vote_skip(str(payload.get("guest_id") or ""))
+            return {"ok": True, **vote}
+        if action in ("toggle_play", "next", "prev", "volume", "seek_relative"):
+            if self.on_command is None:
+                return {"ok": False, "error": "no handler"}
+            rest = {k: v for k, v in payload.items() if k != "action"}
+            result = self.on_command(action, rest) or {}
+            return {"ok": True, **result}
+        return {"ok": False, "error": f"unknown action: {action}"}
+
+    def start(self) -> None:
+        if self._httpd is not None:
+            return
+        self._httpd = self._server_cls(
+            (self._host, self._requested_port), self._handler
+        )
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        if self._httpd is not None:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+            self._httpd = None
+        self._thread = None
+
+    @property
+    def port(self) -> int:
+        if self._httpd is not None:
+            return int(self._httpd.server_address[1])
+        return self._requested_port
+
+    def url_for(self, ip: Optional[str] = None) -> str:
+        return f"http://{ip or self._host}:{self.port}/?t={self.session.token}"
+
+
 def format_compact_count(value: int) -> str:
     """Компактный счётчик: 999 -> «999», 1500 -> «1.5 тыс.», 2.5 млн -> «2.5 млн»."""
     n = max(0, int(value))
@@ -5308,6 +5818,76 @@ def enhance_shader_paths(mode: str) -> list[str]:
     return paths
 
 
+ENHANCE_MODE_LABELS = {
+    "fsr": "FSR 1.0 + Adaptive Sharpen",
+    "sharpen": "Adaptive Sharpen",
+    "anime4k": "Anime4K",
+    "rife": "RIFE 4.6 (интерполяция)",
+}
+
+
+def enhance_mode_label(mode: str, rtx_vsr: bool = False, rtx_hdr: bool = False) -> str:
+    """Человеческое название активного пайплайна улучшения видео."""
+    mode = str(mode or "off")
+    if mode in ENHANCE_MODE_LABELS:
+        return ENHANCE_MODE_LABELS[mode]
+    parts = []
+    if rtx_vsr:
+        parts.append("RTX VSR")
+    if rtx_hdr:
+        parts.append("RTX HDR")
+    return " + ".join(parts) if parts else "Выкл"
+
+
+def before_after_applied(
+    mode: str, rtx_vsr: bool = False, rtx_hdr: bool = False
+) -> bool:
+    """Есть ли что снимать для сравнения «до/после» (активное улучшение)."""
+    mode = str(mode or "off")
+    return mode in ENHANCE_MODES and mode != "off" or bool(rtx_vsr or rtx_hdr)
+
+
+def _fmt_size(w: int, h: int) -> str:
+    return f"{w}×{h}" if w > 0 and h > 0 else "—"
+
+
+def build_video_stats(
+    *,
+    src_w: int = 0,
+    src_h: int = 0,
+    out_w: int = 0,
+    out_h: int = 0,
+    hwdec: str = "",
+    dropped: int = 0,
+    frames: int = 0,
+    mode_label: str = "Выкл",
+    vf: str = "",
+    gov_step: int = 0,
+    quality: str = "",
+) -> list[tuple[str, str]]:
+    """Строки панели «Статистика видео»: источник, вывод, пайплайн, потери."""
+    vf_text = str(vf or "")
+    if len(vf_text) > 80:
+        vf_text = vf_text[:77] + "…"
+    drop_pct = f"{100.0 * dropped / frames:.1f}%" if frames > 0 else "—"
+    frames_text = f"{dropped} / {frames}" if frames > 0 else "—"
+    return [
+        ("Источник", _fmt_size(int(src_w), int(src_h))),
+        ("Вывод", _fmt_size(int(out_w), int(out_h))),
+        ("Улучшение", mode_label or "Выкл"),
+        ("Видео-фильтр (vf)", vf_text or "—"),
+        ("Декодер", str(hwdec or "—")),
+        ("Качество потока", str(quality or "—")),
+        ("Кадры потеряно / всего", frames_text),
+        ("Потери кадров", drop_pct),
+        ("Ступень governor", str(int(gov_step))),
+    ]
+
+
+def format_video_stats(rows) -> str:
+    return "\n".join(f"{key}: {value}" for key, value in (rows or []))
+
+
 RIFE_ASSET_DIR = "assets/rife"
 
 
@@ -5490,6 +6070,47 @@ def governor_decide(
             return step - 1, 0
         return step, streak
     return step, healthy_streak
+
+
+QUALITY_LADDER = ("Максимум", "1080p", "720p", "480p", "360p")
+AUTO_QUALITY_COOLDOWN_S = 20.0
+
+
+def quality_step_down(level: str) -> Optional[str]:
+    """Следующая ступень качества вниз; None — ниже некуда/неизвестно."""
+    level = str(level or "auto")
+    if level == "auto":  # auto разрешает до VIDEO_MAX_HEIGHT (1080p)
+        return "720p"
+    if level not in QUALITY_LADDER:
+        return None
+    index = QUALITY_LADDER.index(level)
+    return QUALITY_LADDER[index + 1] if index + 1 < len(QUALITY_LADDER) else None
+
+
+def auto_quality_downgrade_enabled(settings=None) -> bool:
+    """Авто-снижение качества при перегрузке (по умолчанию включено)."""
+    if settings is None:
+        settings = QSettings("SubQ", "YouTubeMusicWidget")
+    return (
+        str(settings.value("auto_quality_downgrade", "true") or "true").lower()
+        == "true"
+    )
+
+
+def set_auto_quality_downgrade_enabled(enabled: bool, settings=None) -> bool:
+    if settings is None:
+        settings = QSettings("SubQ", "YouTubeMusicWidget")
+    settings.setValue("auto_quality_downgrade", "true" if enabled else "false")
+    return bool(enabled)
+
+
+def should_auto_downgrade_quality(
+    gov_step: int, level: str, enabled: bool = True
+) -> Optional[str]:
+    """Новое качество для governor на максимуме, иначе None."""
+    if not enabled or int(gov_step or 0) < GOVERNOR_MAX_STEP:
+        return None
+    return quality_step_down(level)
 
 
 def parse_video_cache_end(state) -> float | None:
@@ -9897,14 +10518,42 @@ def _stream_host_dead(result) -> bool:
 _INVIDIOUS_GRACE_S = 1.5
 
 
+def backup_stream_enabled(settings=None) -> bool:
+    """Настройка «Резервный поток при блокировке» (opt-in, по умолчанию выкл)."""
+    if settings is None:
+        settings = QSettings("SubQ", "YouTubeMusicWidget")
+    return str(settings.value("backup_stream", "false") or "false").lower() == "true"
+
+
+def set_backup_stream_enabled(enabled: bool, settings=None) -> bool:
+    if settings is None:
+        settings = QSettings("SubQ", "YouTubeMusicWidget")
+    settings.setValue("backup_stream", "true" if enabled else "false")
+    return bool(enabled)
+
+
+def stream_source_chain(prefer_backup: bool) -> tuple[str, str]:
+    """Порядок источников потока: обычный — прямой первым, резервный — наоборот."""
+    if prefer_backup:
+        return ("invidious", "yt-dlp")
+    return ("yt-dlp", "invidious")
+
+
+def backup_preference_for_retry(retry_count: int, enabled: bool) -> bool:
+    """Со второй попытки восстановления резервный поток важнее прямого."""
+    return bool(enabled and int(retry_count or 0) >= 2)
+
+
 def resolve_stream_urls(
-    video_id: str, max_height: int = 0
+    video_id: str, max_height: int = 0, prefer_backup: bool = False
 ) -> tuple[str, str, list[str], str]:
     """Прямые URL видео и звука для мгновенного старта в mpv.
 
     yt-dlp (прямой googlevideo) и Invidious гонятся параллельно. Если Invidious
     ответил первым, yt-dlp получает льготное окно _INVIDIOUS_GRACE_S: живой
     yt-dlp успевает отдать прямой поток, а Invidious остаётся фолбэком.
+    При prefer_backup (поток уже умирал и настройка включена) льготного окна
+    нет: первый живой результат выигрывает сразу.
     Рабочий вариант/хост кэшируются между сессиями в QSettings."""
     if not _HAS_YTDLP:
         raise RuntimeError("yt-dlp не установлен")
@@ -9997,7 +10646,7 @@ def resolve_stream_urls(
                                 _mark_dead_media_host(url)
                         invidious_result = None
                     continue
-                if fut is invidious_fut and ytdlp_fut in pending:
+                if fut is invidious_fut and ytdlp_fut in pending and not prefer_backup:
                     # прямой поток yt-dlp предпочтительнее: даём короткое окно
                     invidious_result = result
                     invidious_deadline = time.monotonic() + _INVIDIOUS_GRACE_S
@@ -11484,15 +12133,18 @@ class StreamResolveWorker(QThread):
 
     finished = pyqtSignal(object)  # (video_id, video_url, audio_url, headers, error)
 
-    def __init__(self, video_id: str, max_height: int = 0) -> None:
+    def __init__(
+        self, video_id: str, max_height: int = 0, prefer_backup: bool = False
+    ) -> None:
         super().__init__()
         self.video_id = video_id
         self.max_height = max_height
+        self.prefer_backup = bool(prefer_backup)
 
     def run(self) -> None:
         try:
             video_url, audio_url, headers, captions = resolve_stream_urls(
-                self.video_id, self.max_height
+                self.video_id, self.max_height, prefer_backup=self.prefer_backup
             )
             self.finished.emit(
                 (self.video_id, video_url, audio_url, headers, None, captions)
@@ -12415,6 +13067,13 @@ class SongRow(QFrame):
         like = menu.addAction(
             "Убрать из понравившихся" if self.song.liked else "Нравится"
         )
+        rating_menu = menu.addMenu("Оценка трека")
+        rating_actions = {}
+        for stars in (5, 4, 3, 2, 1):
+            rate_act = rating_menu.addAction(f"{stars} ★")
+            rating_actions[rate_act] = f"rate_{stars}"
+        clear_rate = rating_menu.addAction("Снять оценку")
+        rating_actions[clear_rate] = "rate_0"
         queue = menu.addAction("В очередь")
         artist_name = first_artist_name(self.song)
         artist_act = menu.addAction(f"Автор: {artist_name}") if artist_name else None
@@ -12477,6 +13136,7 @@ class SongRow(QFrame):
             copy: "copy",
             hide: "hide",
         }
+        actions.update(rating_actions)
         if artist_act is not None:
             actions[artist_act] = "artist"
         if subscribe_act is not None:
@@ -14760,6 +15420,7 @@ class LyricsScreen(QWidget):
     video_stopped = pyqtSignal()  # видео выгружено (смена трека, ручной stop)
     local_video_requested = pyqtSignal(str)
     stream_retry = pyqtSignal(int)  # позиция, с которой продолжить
+    governor_overloaded = pyqtSignal()  # governor на максимуме: можно снизить качество
     quality_changed = pyqtSignal(str)
     text_toggled = pyqtSignal(bool)
     comments_requested = pyqtSignal(str)
@@ -15581,6 +16242,13 @@ class LyricsScreen(QWidget):
                 str(rtx_settings.value("rtx_hdr", "false") or "false").lower() == "true"
             )
             rtx_hdr.toggled.connect(self._toggle_rtx_hdr)
+        stats_action = menu.addAction("Статистика видео…")
+        stats_action.triggered.connect(self._show_video_stats)
+        before_after = menu.addAction("Сравнение до/после (без улучшения)")
+        before_after.setCheckable(True)
+        before_after.setChecked(bool(getattr(self, "_before_after", False)))
+        before_after.setEnabled(self._before_after_available())
+        before_after.toggled.connect(self._toggle_before_after)
         menu.addSeparator()
         autocrop = menu.addAction("Автообрезка чёрных полос")
         autocrop.setCheckable(True)
@@ -15993,6 +16661,8 @@ class LyricsScreen(QWidget):
         if getattr(self, "_rtx_vf_sent", None) == vf:
             return
         self._rtx_vf_sent = vf
+        if vf and int(getattr(self, "_gov_step", 0) or 0) >= 2:
+            return  # governor снял vf из-за перегрузки: запомнили, но не применяем
         mpv.set_property("vf", vf)
         log_video(
             f"video filter: vf={vf!r} (mode={mode} vsr={vsr} hdr={hdr} active={active})"
@@ -16042,8 +16712,116 @@ class LyricsScreen(QWidget):
         self.video.update()
         self._apply_rtx_vsr()  # «Заполнить экран» меняет требуемый масштаб VSR
 
+    def _video_stats_snapshot(self) -> list[tuple[str, str]]:
+        """Текущий снимок для панели «Статистика видео» из mpv и настроек."""
+        settings = QSettings("SubQ", "YouTubeMusicWidget")
+        mode = str(settings.value("video_enhance", "off") or "off")
+        supported = bool(getattr(self, "_rtx_supported", True))
+        vsr = (
+            supported
+            and str(settings.value("rtx_vsr", "false") or "false").lower() == "true"
+        )
+        hdr = (
+            supported
+            and str(settings.value("rtx_hdr", "false") or "false").lower() == "true"
+        )
+        mpv = getattr(self, "_mpv", None)
+        src_w, src_h = (0, 0)
+        hwdec = ""
+        dropped = frames = 0
+        if mpv is not None:
+            size_getter = getattr(mpv, "video_size", None)
+            if size_getter is not None:
+                src_w, src_h = size_getter()
+            hwdec_getter = getattr(mpv, "hwdec_current", None)
+            if hwdec_getter is not None:
+                hwdec = str(hwdec_getter() or "")
+            stats_getter = getattr(mpv, "frame_stats", None)
+            if stats_getter is not None:
+                dropped, frames = stats_getter()
+        out_w, out_h = self._rtx_target_pixels()
+        quality = ""
+        combo = getattr(self, "cmb_quality", None)
+        if combo is not None:
+            try:
+                quality = str(combo.currentText() or "")
+            except Exception:
+                quality = ""
+        return build_video_stats(
+            src_w=int(src_w or 0),
+            src_h=int(src_h or 0),
+            out_w=int(out_w or 0),
+            out_h=int(out_h or 0),
+            hwdec=hwdec,
+            dropped=int(dropped or 0),
+            frames=int(frames or 0),
+            mode_label=enhance_mode_label(mode, vsr, hdr),
+            vf=str(getattr(self, "_rtx_vf_sent", "") or ""),
+            gov_step=int(getattr(self, "_gov_step", 0) or 0),
+            quality=quality,
+        )
+
+    def _before_after_available(self) -> bool:
+        """Активно ли сейчас какое-либо улучшение (есть что сравнивать)."""
+        settings = QSettings("SubQ", "YouTubeMusicWidget")
+        mode = str(settings.value("video_enhance", "off") or "off")
+        supported = bool(getattr(self, "_rtx_supported", True))
+        vsr = (
+            supported
+            and str(settings.value("rtx_vsr", "false") or "false").lower() == "true"
+        )
+        hdr = (
+            supported
+            and str(settings.value("rtx_hdr", "false") or "false").lower() == "true"
+        )
+        return before_after_applied(mode, vsr, hdr)
+
+    def _set_before_after(self, enabled: bool) -> None:
+        """Сравнение «до/после»: временно снять шейдеры/vf, потом вернуть.
+
+        Настройки пользователя не меняются — снимаем только применённые
+        свойства mpv; восстановление идёт через обычные _apply_*.
+        """
+        mpv = getattr(self, "_mpv", None)
+        if mpv is None:
+            return
+        if enabled:
+            if (
+                getattr(self, "_before_after", False)
+                or not self._before_after_available()
+            ):
+                return
+            self._before_after = True
+            mpv.set_property("glsl-shaders", "")
+            mpv.set_property("vf", "")
+            self._rtx_vf_sent = ""
+            log_video("video before/after: enhancement stripped")
+        else:
+            if not getattr(self, "_before_after", False):
+                return
+            self._before_after = False
+            self._apply_enhancement()
+            self._rtx_vf_sent = None  # форсируем повторную отправку vf
+            self._apply_rtx_vsr()
+            log_video("video before/after: enhancement restored")
+
+    def _toggle_before_after(self, checked: bool) -> None:
+        self._set_before_after(bool(checked))
+
+    def _show_video_stats(self) -> None:
+        """Панель «Статистика видео» с кнопкой сравнения до/после."""
+        dlg = VideoStatsDialog(
+            self._video_stats_snapshot(),
+            refresh_callback=self._video_stats_snapshot,
+            before_after=bool(getattr(self, "_before_after", False)),
+            on_before_after=self._toggle_before_after,
+            parent=self,
+        )
+        dlg.exec()
+
     def _gov_reset(self) -> None:
         """Сброс регулятора нагрузки на новый файл: базовая конфигурация рендера."""
+        self._before_after = False
         self._gov_step = 0
         self._gov_healthy = 0
         self._gov_last = None
@@ -16081,22 +16859,29 @@ class LyricsScreen(QWidget):
             self._gov_step = new_step
             self._apply_governor_step()
             log_video(f"governor: step={new_step} (dropped {dd}/{df})")
+            if new_step >= GOVERNOR_MAX_STEP:
+                self.governor_overloaded.emit()
 
     def _apply_governor_step(self) -> None:
-        """Ступени: 1 - без интерполяции, 2 - без шейдеров, 3 - bilinear-масштаб."""
+        """Ступени: 1 - без интерполяции, 2 - без шейдеров и RIFE/RTX (vf), 3 - bilinear."""
         step = getattr(self, "_gov_step", 0)
         base = getattr(self, "_gov_base", {}) or {}
         interp = base.get("interpolation", "no")
         shaders = base.get("glsl-shaders", "")
         scales = {k: base.get(k, "bilinear") for k in ("scale", "cscale", "dscale")}
+        # RIFE/RTX живут в vf, а не в шейдерах: без этого governor для них — no-op.
+        # _rtx_vf_sent не затираем: это запомненный «правильный» vf для восстановления.
+        vf = str(getattr(self, "_rtx_vf_sent", "") or base.get("vf", "") or "")
         if step >= 1:
             interp = "no"
         if step >= 2:
             shaders = ""
+            vf = ""
         if step >= 3:
             scales = {k: "bilinear" for k in scales}
         self._mpv.set_property("interpolation", interp)
         self._mpv.set_property("glsl-shaders", shaders)
+        self._mpv.set_property("vf", vf)
         for key, value in scales.items():
             self._mpv.set_property(key, value)
 
@@ -18546,6 +19331,128 @@ class ArtistStatsDialog(QDialog):
         return True
 
 
+class VideoStatsDialog(QDialog):
+    """Панель «Статистика видео»: источник, вывод, пайплайн, потери кадров."""
+
+    def __init__(
+        self,
+        rows,
+        refresh_callback=None,
+        before_after: bool = False,
+        on_before_after=None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Статистика видео")
+        self.resize(520, 340)
+        self._rows = list(rows or [])
+        self._refresh_callback = refresh_callback
+
+        layout = QVBoxLayout(self)
+        self.lbl_stats = QLabel(format_video_stats(self._rows))
+        self.lbl_stats.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        layout.addWidget(self.lbl_stats)
+
+        controls = QHBoxLayout()
+        self.btn_before_after = QPushButton("Сравнение «до/после» (без улучшения)")
+        self.btn_before_after.setCheckable(True)
+        self.btn_before_after.setChecked(bool(before_after))
+        if on_before_after is not None:
+            self.btn_before_after.toggled.connect(on_before_after)
+        controls.addWidget(self.btn_before_after)
+        self.btn_refresh = QPushButton("Обновить")
+        self.btn_refresh.clicked.connect(self.refresh)
+        controls.addWidget(self.btn_refresh)
+        controls.addStretch(1)
+        layout.addLayout(controls)
+
+    def set_rows(self, rows) -> None:
+        self._rows = list(rows or [])
+        self.lbl_stats.setText(format_video_stats(self._rows))
+
+    def refresh(self) -> None:
+        if self._refresh_callback is not None:
+            self.set_rows(self._refresh_callback())
+
+
+def render_qr_pixmap(text: str, size: int = 220):
+    """PNG-QR ссылки -> QPixmap; None, если библиотека qrcode недоступна."""
+    try:
+        import qrcode
+    except Exception:
+        return None
+    try:
+        image = qrcode.make(str(text or ""))
+        buffer = BytesIO()
+        image.save(buffer, format="PNG")
+        pixmap = QPixmap()
+        if not pixmap.loadFromData(buffer.getvalue()):
+            return None
+        return pixmap.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio)
+    except Exception:
+        return None
+
+
+class PhoneRemoteDialog(QDialog):
+    """«Телефонный пульт»: QR + ссылка для телефона, гости джема, стоп."""
+
+    def __init__(self, urls, session, on_stop=None, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Управление с телефона (QR)")
+        self.resize(420, 520)
+        self._session = session
+        self._on_stop = on_stop
+        first_url = str((urls or [""])[0] if urls else "")
+
+        layout = QVBoxLayout(self)
+        hint = QLabel(
+            "Отсканируйте QR или откройте ссылку на телефоне в той же сети Wi-Fi. "
+            "Телефон — пульт и очередь джема; звук играет на компьютере."
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self.lbl_qr = QLabel(alignment=Qt.AlignmentFlag.AlignCenter)
+        pixmap = render_qr_pixmap(first_url)
+        if pixmap is not None:
+            self.lbl_qr.setPixmap(pixmap)
+        else:
+            self.lbl_qr.setText("QR недоступен — откройте ссылку ниже")
+        layout.addWidget(self.lbl_qr)
+
+        self.lbl_url = QLabel(first_url)
+        self.lbl_url.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.lbl_url.setWordWrap(True)
+        layout.addWidget(self.lbl_url)
+
+        self.lbl_guests = QLabel()
+        layout.addWidget(self.lbl_guests)
+        self.refresh_guests()
+
+        self.btn_stop = QPushButton("Остановить доступ")
+        self.btn_stop.clicked.connect(self._stop)
+        layout.addWidget(self.btn_stop)
+        close_btn = QPushButton("Закрыть")
+        close_btn.clicked.connect(self.accept)
+        layout.addWidget(close_btn)
+
+    def refresh_guests(self) -> None:
+        names = self._session.guest_names() if self._session is not None else []
+        self.lbl_guests.setText(
+            "Гости джема: " + (", ".join(names) if names else "— пока никого")
+        )
+
+    def _stop(self) -> None:
+        if self._on_stop is not None:
+            self._on_stop()
+        self.btn_stop.setEnabled(False)
+        self.lbl_guests.setText("Доступ остановлен")
+
+
 class StatsDialog(QDialog):
     """Статистика прослушиваний из журнала events.db с выбором периода."""
 
@@ -18558,7 +19465,7 @@ class StatsDialog(QDialog):
         ("Произвольный период", "custom"),
     ]
 
-    def __init__(self, rows, parent=None, now=None) -> None:
+    def __init__(self, rows, parent=None, now=None, ratings=None) -> None:
         super().__init__(parent)
         import datetime
 
@@ -18567,6 +19474,7 @@ class StatsDialog(QDialog):
 
         self.setWindowTitle("Статистика прослушивания")
         self.resize(640, 760)
+        self._ratings = dict(ratings or {})
         self._rows = [dict(row) for row in (rows or []) if isinstance(row, dict)]
         self._now = now or datetime.datetime.now()
         self._today = self._now.date()
@@ -18738,6 +19646,21 @@ class StatsDialog(QDialog):
         header_label.setWordWrap(True)
         self._content_layout.addWidget(header_label)
 
+        busiest = summary.get("busiest_day")
+        if busiest:
+            busiest_text = (
+                f"Самый загруженный день: {busiest[0]}"
+                f" ({busiest[1]} прослушиваний, {format_listening_minutes(busiest[2])})"
+            )
+        else:
+            busiest_text = "Самый загруженный день: —"
+        self.lbl_streak = QLabel(
+            f"Серия дней: сейчас {summary.get('current_streak_days', 0)},"
+            f" лучшая {summary.get('longest_streak_days', 0)} · {busiest_text}"
+        )
+        self.lbl_streak.setWordWrap(True)
+        self._content_layout.addWidget(self.lbl_streak)
+
         self._artists_table = self._make_table(
             "Топ артистов по времени",
             ["Артист", "Прослушиваний", "Время"],
@@ -18803,7 +19726,44 @@ class StatsDialog(QDialog):
         card_btn = QPushButton("Карточка года (PNG)")
         card_btn.clicked.connect(save_card)
         self._content_layout.addWidget(card_btn)
+
+        def save_history(kind: str) -> None:
+            from PyQt6.QtWidgets import QFileDialog, QMessageBox
+
+            ext = "csv" if kind == "csv" else "json"
+            default = str(Path.home() / "Documents" / f"EngineX-History.{ext}")
+            chosen, _ = QFileDialog.getSaveFileName(
+                self,
+                "Экспорт истории прослушиваний",
+                default,
+                f"{ext.upper()} (*.{ext})",
+            )
+            if not chosen:
+                return
+            try:
+                written = self.export_history(kind, chosen)
+            except Exception as exc:
+                QMessageBox.critical(self, "Экспорт истории", str(exc))
+                return
+            QMessageBox.information(
+                self, "Экспорт истории", f"Сохранено строк: {written}\n{chosen}"
+            )
+
+        self.btn_export_csv = QPushButton("Экспорт истории (CSV)")
+        self.btn_export_csv.clicked.connect(lambda: save_history("csv"))
+        self._content_layout.addWidget(self.btn_export_csv)
+        self.btn_export_json = QPushButton("Экспорт истории (JSON)")
+        self.btn_export_json.clicked.connect(lambda: save_history("json"))
+        self._content_layout.addWidget(self.btn_export_json)
         self._content_layout.addStretch(1)
+
+    def export_history(self, kind: str, path) -> int:
+        """Экспорт отфильтрованной по периоду истории; возвращает число строк."""
+        if str(kind).lower() == "csv":
+            return export_listening_csv(
+                self._filtered_rows, path, ratings=self._ratings
+            )
+        return export_listening_json(self._filtered_rows, path, ratings=self._ratings)
 
     def _on_artist_row_activated(self, row: int, _column: int = 0) -> None:
         artists = self._summary.get("top_artists_by_time", [])
@@ -19831,6 +20791,9 @@ class MusicWidget(QMainWindow):
         )
         self._lyrics_screen.comments_requested.connect(self._on_comments_requested)
         self._lyrics_screen.stream_retry.connect(self._on_video_stream_retry)
+        self._lyrics_screen.governor_overloaded.connect(
+            lambda: self._auto_quality_step_down()
+        )
         self._lyrics_screen.quality_changed.connect(self._on_quality_changed)
         self._lyrics_screen.text_toggled.connect(self._on_text_toggled)
         self._lyrics_screen.cmb_quality.blockSignals(True)
@@ -23789,6 +24752,25 @@ class MusicWidget(QMainWindow):
                     "В понравившихся" if song.liked else "Нравится"
                 )
             self.lbl_status.setText("В понравившихся" if song.liked else "")
+        elif parse_rating_action(action) is not None:
+            value = parse_rating_action(action)
+            set_rating = getattr(
+                getattr(self, "_events", None), "set_track_rating", None
+            )
+            if set_rating is not None:
+                set_rating(song.track_id, value)
+            wave = getattr(self, "_wave", None)
+            if wave is not None:
+                with contextlib.suppress(Exception):
+                    wave.feedback_rating(
+                        wave_engine.Candidate.from_song(
+                            song, normalize=normalize_artist
+                        ),
+                        value,
+                    )
+            self.lbl_status.setText(
+                f"Оценка трека: {value}" if value else "Оценка трека снята"
+            )
         elif action == "queue":
             self._radio_queue.insert(0, song)
             self.lbl_status.setText("Добавлено в очередь")
@@ -24040,7 +25022,11 @@ class MusicWidget(QMainWindow):
                     0, lambda _r=cached, _k=req_key: self._on_stream_resolved(_r, _k)
                 )
                 return
-            self._stream_worker = StreamResolveWorker(song.video_id, max_height)
+            prefer_backup = bool(getattr(self, "_prefer_backup_next_resolve", False))
+            self._prefer_backup_next_resolve = False
+            self._stream_worker = StreamResolveWorker(
+                song.video_id, max_height, prefer_backup=prefer_backup
+            )
             self._stream_worker.finished.connect(
                 lambda _r, _k=req_key: self._on_stream_resolved(_r, _k)
             )
@@ -24345,6 +25331,13 @@ class MusicWidget(QMainWindow):
                 cache.pop(key, None)
         for key in [k for k in _YT_INFO_CACHE if self.current_song.video_id in k]:
             _YT_INFO_CACHE.pop(key, None)
+        # резервный поток: со второй попытки восстановления приоритет у Invidious
+        retries = 1
+        if ls is not None:
+            retries = int(getattr(ls, "_stream_retries", 1) or 1)
+        self._prefer_backup_next_resolve = backup_preference_for_retry(
+            retries, backup_stream_enabled()
+        )
         self._start_video_download(self.current_song, allow_stream=True)
 
     def _retry_stream_when_online(self) -> None:
@@ -25589,6 +26582,16 @@ class MusicWidget(QMainWindow):
         lf_action.triggered.connect(self._connect_lastfm)
         stats_action = menu.addAction("Статистика прослушивания…")
         stats_action.triggered.connect(self._show_stats)
+        backup_action = menu.addAction("Резервный поток при блокировке YouTube")
+        backup_action.setCheckable(True)
+        backup_action.setChecked(backup_stream_enabled())
+        backup_action.toggled.connect(self._toggle_backup_stream)
+        autoq_action = menu.addAction("Авто-снижение качества при перегрузке видео")
+        autoq_action.setCheckable(True)
+        autoq_action.setChecked(auto_quality_downgrade_enabled())
+        autoq_action.toggled.connect(self._toggle_auto_quality_downgrade)
+        remote_action = menu.addAction("Управление с телефона (QR)…")
+        remote_action.triggered.connect(self._show_phone_remote)
         cache_action = menu.addAction("Кэш: размер и очистка…")
         cache_action.triggered.connect(self._show_cache_dialog)
         downloaded_only_action = menu.addAction("Только загруженные")
@@ -25642,9 +26645,196 @@ class MusicWidget(QMainWindow):
             self.list_results.add_song(song)
         self.lbl_status.setText(f"Плейлист {playlist_id}: {len(payload)} треков")
 
+    def _remote_snapshot(self) -> dict:
+        """Снимок для телефона: текущий трек, пауза и громкость."""
+        now = None
+        song = getattr(self, "current_song", None)
+        if song is not None:
+            now = {
+                "title": str(getattr(song, "title", "") or ""),
+                "artists": str(getattr(song, "artists", "") or ""),
+                "video_id": str(getattr(song, "video_id", "") or ""),
+            }
+        playing = False
+        player = getattr(self, "player", None)
+        if player is not None:
+            playing = bool(getattr(player, "is_playing", False))
+        if getattr(self, "_video_active", False):
+            playing = True
+        return {
+            "now": now,
+            "playing": playing,
+            "volume": max(0, min(100, int(getattr(self, "_volume", 80) or 0))),
+        }
+
+    def _show_phone_remote(self) -> None:
+        """Запуск локального пульта: QR для телефона + jam-очередь (хост играет)."""
+        server = getattr(self, "_remote_server", None)
+        if server is None:
+            session = RemoteSession()
+            commands: queue.Queue = queue.Queue()
+            self._remote_commands = commands
+
+            def _enqueue(action, payload):
+                commands.put((action, dict(payload or {})))
+                return {"ok": True}
+
+            session.set_state(self._remote_snapshot())
+            server = PhoneRemoteServer(
+                session, on_command=_enqueue, host="0.0.0.0", port=0
+            )
+            server.start()
+            self._remote_server = server
+            self._remote_session = session
+            timer = QTimer(self)
+            timer.setInterval(400)
+            timer.timeout.connect(self._remote_tick)
+            timer.start()
+            self._remote_timer = timer
+            self.lbl_status.setText("Пульт телефона включён (QR в меню)")
+        session = self._remote_session
+        urls = [server.url_for(ip) for ip in lan_ipv4_addresses()]
+        dialog = PhoneRemoteDialog(
+            urls, session, on_stop=self._stop_phone_remote, parent=self
+        )
+        dialog.exec()
+
+    def _stop_phone_remote(self) -> None:
+        server = getattr(self, "_remote_server", None)
+        if server is not None:
+            with contextlib.suppress(Exception):
+                server.stop()
+            self._remote_server = None
+        timer = getattr(self, "_remote_timer", None)
+        if timer is not None:
+            timer.stop()
+            self._remote_timer = None
+
+    def _remote_tick(self) -> None:
+        """GUI-поток: разобрать команды телефона и обновить снимок состояния."""
+        commands = getattr(self, "_remote_commands", None)
+        if commands is not None:
+            while True:
+                try:
+                    action, payload = commands.get_nowait()
+                except queue.Empty:
+                    break
+                with contextlib.suppress(Exception):
+                    self._handle_remote_command(action, payload)
+        session = getattr(self, "_remote_session", None)
+        if session is not None:
+            session.set_state(self._remote_snapshot())
+
+    def _handle_remote_command(self, action: str, payload: dict) -> None:
+        if action == "toggle_play":
+            self._toggle_play()
+        elif action == "next":
+            jam = getattr(self, "_remote_session", None)
+            item = jam.pop_next_jam() if jam is not None else None
+            if item:
+                self._play_song(
+                    Song(
+                        video_id=item["video_id"],
+                        title=item.get("title") or item["video_id"],
+                        artists=item.get("artists") or "",
+                    )
+                )
+            else:
+                self._next()
+        elif action == "prev":
+            self._prev()
+        elif action == "volume":
+            try:
+                self._set_main_volume(int(payload.get("value")))
+            except (TypeError, ValueError):
+                pass
+        elif action == "seek_relative":
+            try:
+                seconds = float(payload.get("seconds") or payload.get("value") or 0)
+            except (TypeError, ValueError):
+                return
+            if (
+                getattr(self, "_video_active", False)
+                and self._lyrics_screen is not None
+            ):
+                self._lyrics_screen._seek_by(int(seconds * 1000))
+            else:
+                seek_relative = getattr(self.player, "seek_relative", None)
+                if seek_relative is not None:
+                    seek_relative(seconds)
+
+    def _toggle_auto_quality_downgrade(self, checked: bool) -> None:
+        """Настройка авто-снижения качества при перегрузке видео."""
+        set_auto_quality_downgrade_enabled(bool(checked))
+        self.lbl_status.setText(
+            "Авто-снижение качества включено"
+            if checked
+            else "Авто-снижение качества выключено"
+        )
+
+    def _auto_quality_step_down(self) -> bool:
+        """Governor на максимуме: понижаем разрешение потока на ступень.
+
+        Не чаще раза в кулдаун; выбранное качество сохраняется и видно
+        в комбобоксе, вручную можно поднять обратно.
+        """
+        if not auto_quality_downgrade_enabled():
+            return False
+        song = getattr(self, "current_song", None)
+        if (
+            not song
+            or getattr(song, "source", "") != "youtube"
+            or not getattr(self, "_video_enabled", False)
+        ):
+            return False
+        now = time.monotonic()
+        if (
+            now - float(getattr(self, "_auto_q_down_at", 0.0) or 0.0)
+            < AUTO_QUALITY_COOLDOWN_S
+        ):
+            return False
+        nxt = should_auto_downgrade_quality(
+            GOVERNOR_MAX_STEP, getattr(self, "_video_quality", "auto") or "auto"
+        )
+        if not nxt:
+            return False
+        self._auto_q_down_at = now
+        self._video_quality = nxt
+        self._quality_request = nxt
+        self.settings.setValue("video_quality", nxt)
+        ls = getattr(self, "_lyrics_screen", None)
+        if ls is not None and hasattr(ls, "cmb_quality"):
+            idx = ls.cmb_quality.findText(nxt)
+            if idx >= 0:
+                ls.cmb_quality.blockSignals(True)
+                ls.cmb_quality.setCurrentIndex(idx)
+                ls.cmb_quality.blockSignals(False)
+        log_video(f"auto quality step down to {nxt} (governor max)")
+        self.lbl_status.setText(f"Видео тормозит — качество снижено до {nxt}")
+        self._capture_resume_position()
+        cache = self.__dict__.get("_stream_url_cache")
+        if cache:
+            for key in [k for k in cache if k[0] == song.video_id]:
+                cache.pop(key, None)
+        self._start_video_download(song)
+        return True
+
+    def _toggle_backup_stream(self, checked: bool) -> None:
+        """Настройка «Резервный поток»: при смерти потока приоритет у Invidious."""
+        set_backup_stream_enabled(bool(checked))
+        self.lbl_status.setText(
+            "Резервный поток включён: при блокировке — сначала Invidious"
+            if checked
+            else "Резервный поток выключен"
+        )
+
     def _show_stats(self) -> None:
         rows = self._events.listening_rows()
-        StatsDialog(rows, self).exec()
+        try:
+            ratings = self._events.track_ratings()
+        except Exception:
+            ratings = {}
+        StatsDialog(rows, self, ratings=ratings).exec()
 
     def _show_cache_dialog(self) -> None:
         """Размеры кэшей и очистка по папкам (загруженные — только с подтверждением)."""
@@ -26518,7 +27708,9 @@ class MusicWidget(QMainWindow):
         for key in [k for k in _YT_INFO_CACHE if song.video_id in k]:
             _YT_INFO_CACHE.pop(key, None)
         max_height, _auto = self._video_quality_params()
-        worker = StreamResolveWorker(song.video_id, max_height)
+        worker = StreamResolveWorker(
+            song.video_id, max_height, prefer_backup=backup_stream_enabled()
+        )
         self._track_worker(worker)
 
         def _done(result, _song_id=song.video_id, _apply=apply_url, _dead=dead_url):
@@ -27240,6 +28432,7 @@ class MusicWidget(QMainWindow):
         shutil.rmtree(self._temp_dir, ignore_errors=True)
         if self._tray is not None:
             self._tray.hide()
+        self._stop_phone_remote()
         super().closeEvent(event)
 
 

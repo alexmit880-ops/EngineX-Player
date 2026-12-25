@@ -65,7 +65,51 @@ ACTION_WEIGHT = {
     "skip": -1.0,
     "dislike": -5.0,
     "undislike": 5.0,
+    # персональные оценки 1–5 (таблица track_ratings)
+    "rate5": 3.0,
+    "rate4": 1.5,
+    "rate3": 0.2,
+    "rate2": -1.5,
+    "rate1": -3.0,
 }
+TITLE_STOPWORDS = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "and",
+        "of",
+        "to",
+        "in",
+        "on",
+        "for",
+        "песня",
+        "трек",
+        "музыка",
+        "официальный",
+        "клип",
+        "видео",
+    }
+)
+
+
+def daypart_of_ts(ts: float) -> str:
+    """Часть суток по локальному времени метки: morning/day/evening/night."""
+    hour = datetime.fromtimestamp(ts).hour
+    if 6 <= hour < 12:
+        return "morning"
+    if 12 <= hour < 18:
+        return "day"
+    if 18 <= hour < 23:
+        return "evening"
+    return "night"
+
+
+def _title_words(title: str, artist_words: set) -> list:
+    words = re.findall(r"[a-zа-яё0-9]{3,}", (title or "").lower())
+    return [w for w in words if w not in TITLE_STOPWORDS and w not in artist_words]
+
+
 IGNORED_TAGS = frozenset(
     {
         "music",
@@ -206,10 +250,20 @@ class TasteProfile:
         self._dislikes: dict[str, float] = {}  # track_id -> время активного дизлайка
         self._artist_dislikes: dict[str, float] = defaultdict(float)
         self._tag_tracks: dict[str, set] = defaultdict(set)
+        # вкус по времени суток: daypart -> artist_norm -> вес
+        self.daypart_artists: dict[str, dict] = defaultdict(lambda: defaultdict(float))
+        # темы из названий треков: слово -> вес
+        self.title_words: dict[str, float] = defaultdict(float)
 
     # --- загрузка
     def apply(
-        self, track_id: str, artist: str, tags, action: str, ts: float | None = None
+        self,
+        track_id: str,
+        artist: str,
+        tags,
+        action: str,
+        ts: float | None = None,
+        title: str = "",
     ):
         ts = self.now if ts is None else ts
         decay = 0.5 ** (max(0.0, self.now - ts) / 86400.0 / HALF_LIFE_DAYS)
@@ -217,12 +271,19 @@ class TasteProfile:
         an = self.normalize(artist or "")
         if an and weight:
             self.artists[an] += weight * decay
+            self.daypart_artists[daypart_of_ts(ts)][an] += weight * decay
         if weight:
             for t in _split_tags(tags):
                 if t not in IGNORED_TAGS:
                     self.tags[t] += weight * decay * TAG_FACTOR
                     self._tag_tracks[t].add(track_id)
-        if action == "like":
+            artist_word_set = set(re.findall(r"[a-zа-яё0-9]+", an))
+            for word in set(_title_words(title, artist_word_set)):
+                self.title_words[word] += weight * decay * 0.5
+        if action in ("rate5", "rate4"):
+            self.liked.pop(track_id, None)
+            self.liked[track_id] = ts
+        elif action == "like":
             self.liked.pop(track_id, None)
             self.liked[track_id] = ts
         elif action == "unlike":
@@ -237,14 +298,29 @@ class TasteProfile:
         elif action in ("play", "complete", "skip"):
             self.recent[track_id] = max(ts, self.recent.get(track_id, 0.0))
 
+    def apply_rating(self, track_id, artist, tags, rating, ts=None, title=""):
+        """Персональная оценка 1–5 — сильный сигнал вкуса; 0 — без изменений."""
+        try:
+            value = int(round(float(rating)))
+        except (TypeError, ValueError):
+            return
+        value = max(0, min(5, value))
+        if value == 0:
+            return
+        self.apply(track_id, artist, tags, f"rate{value}", ts, title=title)
+
     @classmethod
     def from_rows(
         cls, rows: Iterable, now: float | None = None, normalize=norm_artist
     ) -> "TasteProfile":
-        """rows: (track_id, artist, tags, action, created_at), по возрастанию времени."""
+        """rows: (track_id, artist, tags, action, created_at[, title]), по возрастанию времени."""
         prof = cls(now, normalize)
-        for track_id, artist, tags, action, created_at in rows:
-            prof.apply(track_id, artist, tags, action, _to_ts(created_at))
+        for row in rows:
+            track_id, artist, tags, action, created_at = row[:5]
+            title = row[5] if len(row) > 5 else ""
+            prof.apply(
+                track_id, artist, tags, action, _to_ts(created_at), title=title or ""
+            )
         prof.finalize_tags()
         return prof
 
@@ -261,10 +337,40 @@ class TasteProfile:
     def from_connection(
         cls, con: sqlite3.Connection, now=None, normalize=norm_artist
     ) -> "TasteProfile":
-        rows = con.execute(
-            "SELECT track_id, artist, tags, action, created_at FROM events ORDER BY created_at, rowid"
-        )
-        return cls.from_rows(rows, now, normalize)
+        try:
+            rows = con.execute(
+                "SELECT track_id, artist, tags, action, created_at, title "
+                "FROM events ORDER BY created_at, rowid"
+            ).fetchall()
+        except sqlite3.Error:  # очень старая база без колонки title
+            rows = con.execute(
+                "SELECT track_id, artist, tags, action, created_at "
+                "FROM events ORDER BY created_at, rowid"
+            ).fetchall()
+        prof = cls.from_rows(rows, now, normalize)
+        # персональные оценки из track_ratings (если таблицы ещё нет — пропускаем)
+        try:
+            rating_rows = con.execute(
+                """
+                SELECT r.track_id, r.rating, r.updated_at, e.artist, e.tags, e.title
+                FROM track_ratings r
+                LEFT JOIN events e ON e.rowid = (
+                    SELECT rowid FROM events WHERE track_id = r.track_id ORDER BY rowid DESC LIMIT 1
+                )
+                """
+            ).fetchall()
+        except sqlite3.Error:
+            rating_rows = []
+        for track_id, rating, updated_at, artist, tags, title in rating_rows:
+            prof.apply_rating(
+                track_id,
+                artist or "",
+                tags or "",
+                rating,
+                _to_ts(updated_at) or None,
+                title=title or "",
+            )
+        return prof
 
     @classmethod
     def from_db(cls, path, now=None, normalize=norm_artist) -> "TasteProfile":
@@ -593,6 +699,7 @@ class Wave:
         self._now = now
         self.timeout = timeout
         self.seed_artist: str | None = None  # «похоже на то, что играет сейчас»
+        self._consecutive_skips = 0
         self._served: dict[str, float] = {}
         self._recent_artists: deque = deque(maxlen=max(1, self.settings.artist_gap))
 
@@ -641,6 +748,19 @@ class Wave:
         tags = [t for t in c.tags if t not in IGNORED_TAGS]
         t_mean = sum(p.tags.get(t, 0.0) for t in tags) / len(tags) if tags else 0.0
         s = math.tanh(a / 3.0) + 0.4 * math.tanh(t_mean)
+        # вкус этого времени суток: артист, кого слушают сейчас по привычке
+        daypart_w = p.daypart_artists.get(daypart_of_ts(self._now()), {}).get(
+            c.artist_norm, 0.0
+        )
+        if daypart_w:
+            s += 0.3 * math.tanh(daypart_w / 3.0)
+        # темы из названий: слова из любимых треков в заголовке кандидата
+        artist_word_set = set(re.findall(r"[a-zа-яё0-9]+", c.artist_norm))
+        title_vals = [
+            p.title_words.get(w, 0.0) for w in _title_words(c.title, artist_word_set)
+        ]
+        if title_vals:
+            s += 0.3 * math.tanh((sum(title_vals) / len(title_vals)) / 3.0)
         if any(m in c.tags for m in self.settings.mood_tags):
             s += 0.3
         if self.seed_artist and c.artist_norm == self.seed_artist:
@@ -653,6 +773,17 @@ class Wave:
             return "Похоже на то, что играет сейчас"
         if p.artists.get(c.artist_norm, 0.0) >= FAMILIAR_THRESHOLD:
             return f"Вы часто слушаете {c.artist}"
+        artist_word_set = set(re.findall(r"[a-zа-яё0-9]+", c.artist_norm))
+        title_hits = sorted(
+            (
+                w
+                for w in _title_words(c.title, artist_word_set)
+                if p.title_words.get(w, 0.0) > 1.0
+            ),
+            key=lambda w: -p.title_words[w],
+        )
+        if title_hits:
+            return "Тема из ваших треков: " + ", ".join(title_hits[:2])
         if any(m in c.tags for m in self.settings.mood_tags):
             return "Под настроение"
         via = getattr(c, "via", "")
@@ -706,7 +837,7 @@ class Wave:
         for _ in range(n):
             order = (
                 (disc, fam)
-                if self.rng.random() < self.settings.novelty
+                if self.rng.random() < self.effective_novelty()
                 else (fam, disc)
             )
             chosen = None
@@ -740,7 +871,28 @@ class Wave:
     def next_batch(self, n: int = 8) -> list:
         return self.pick(self.fetch_candidates(), n)
 
+    def effective_novelty(self) -> float:
+        """Доля нового: после 5 пропусков подряд временно добавляем exploration."""
+        novelty = self.settings.novelty
+        if self._consecutive_skips >= 5:
+            novelty = min(1.0, novelty + 0.3)
+        return novelty
+
     def feedback(self, c: Candidate, action: str):
         """Мгновенно учитывает действие пользователя (like, dislike, skip, complete...)."""
-        self.profile.apply(c.track_id, c.artist, c.tags, action, self._now())
+        self.profile.apply(
+            c.track_id, c.artist, c.tags, action, self._now(), title=c.title
+        )
         self._served[c.track_id] = self._now()
+        if action == "skip":
+            self._consecutive_skips += 1
+        elif action in ("like", "complete"):
+            self._consecutive_skips = 0
+
+    def feedback_rating(self, c: Candidate, rating) -> None:
+        """Персональная оценка 1–5 сразу в живой профиль волны."""
+        self.profile.apply_rating(
+            c.track_id, c.artist, c.tags, rating, self._now(), title=c.title
+        )
+        if isinstance(rating, (int, float)) and rating >= 4:
+            self._consecutive_skips = 0
