@@ -152,6 +152,19 @@ def test_remote_server_serves_page_only_with_token():
         server.stop()
 
 
+def test_remote_page_js_sends_token_to_api():
+    # страница без токена в запросах получала 403: состояние вечно «Загрузка…»
+    _session, _commands, server = _server()
+    try:
+        _status, body, _ctype = _get(server.url_for())
+        assert "URLSearchParams" in body
+        assert "api/state?t=" in body
+        assert "api/command?t=" in body
+        assert "X-Remote-Token" in body
+    finally:
+        server.stop()
+
+
 def test_remote_server_state_and_commands_over_http():
     _session, commands, server = _server()
     try:

@@ -4334,16 +4334,22 @@ small{color:#999}</style></head><body>
 <div><input id="url" placeholder="Ссылка на YouTube"><button onclick="propose()">Предложить трек</button></div>
 <div id="jam"></div><small>Хост играет на компьютере; телефон — пульт и очередь джема.</small>
 <script>
-let guestId = localStorage.getItem('guest_id') || '';
+const token = new URLSearchParams(location.search).get('t') || '';
+let guestId = '';
+try { guestId = localStorage.getItem('guest_id') || ''; } catch(e) {}
 async function api(action, extra={}) {
-  const r = await fetch('api/command', {method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({action, guest_id: guestId, ...extra})});
+  const r = await fetch('api/command?t=' + encodeURIComponent(token),
+    {method:'POST', headers:{'Content-Type':'application/json', 'X-Remote-Token': token},
+     body: JSON.stringify({action, guest_id: guestId, ...extra})});
   return r.json();
 }
 async function cmd(action, extra={}) { await api(action, extra); refresh(); }
 async function joinJam() {
   const r = await api('join', {name: document.getElementById('name').value});
-  if (r.guest_id) { guestId = r.guest_id; localStorage.setItem('guest_id', guestId); }
+  if (r.guest_id) {
+    guestId = r.guest_id;
+    try { localStorage.setItem('guest_id', guestId); } catch(e) {}
+  }
 }
 async function propose() {
   await api('propose', {url: document.getElementById('url').value});
@@ -4351,7 +4357,9 @@ async function propose() {
 }
 async function refresh() {
   try {
-    const r = await fetch('api/state'); const s = await r.json();
+    const r = await fetch('api/state?t=' + encodeURIComponent(token),
+      {headers:{'X-Remote-Token': token}});
+    const s = await r.json();
     const now = s.now || {};
     document.getElementById('now').textContent =
       (s.playing ? '▶ ' : '⏸ ') + (now.title || 'Ничего не играет') +
