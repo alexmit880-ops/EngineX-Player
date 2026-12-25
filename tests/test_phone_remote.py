@@ -7,6 +7,7 @@ Acceptance: сервер на localhost реально отвечает по HTT
 """
 
 import json
+import types
 import urllib.error
 import urllib.request
 
@@ -231,6 +232,80 @@ def test_remote_server_jam_flow_over_http():
         assert reply["passed"] is True
     finally:
         server.stop()
+
+
+# --- библиотека на телефоне: любимое, текущий список, поиск ---
+
+
+def test_session_library_snapshot_and_search_results():
+    session = main.RemoteSession(token="t")
+    session.set_library(
+        favorites=[{"video_id": "f1", "title": "Fav", "artists": "A"}],
+        context=[{"video_id": "c1", "title": "Ctx", "artists": "B"}],
+    )
+    session.set_search_results([{"video_id": "s1", "title": "Found", "artists": "C"}])
+    snap = session.state_snapshot()
+    assert snap["favorites"][0]["video_id"] == "f1"
+    assert snap["context"][0]["video_id"] == "c1"
+    assert snap["search_results"][0]["title"] == "Found"
+
+
+def test_remote_server_forwards_play_and_search_commands():
+    _session, commands, server = _server()
+    try:
+        base = server.url_for().split("?")[0]
+        status, reply = _post(
+            base + "/api/command?t=test-token-123",
+            {"action": "play", "video_id": "abc123"},
+        )
+        assert status == 200 and reply["ok"] is True
+        status, reply = _post(
+            base + "/api/command?t=test-token-123",
+            {"action": "search", "query": "daft punk"},
+        )
+        assert reply["ok"] is True
+        assert ("play", {"video_id": "abc123"}) in commands
+        assert ("search", {"query": "daft punk"}) in commands
+    finally:
+        server.stop()
+
+
+def test_remote_page_has_library_search_and_volume_buttons():
+    _session, _commands, server = _server()
+    try:
+        _status, body, _ctype = _get(server.url_for())
+        assert "search" in body.lower()
+        assert "favorites" in body.lower() or "любим" in body.lower()
+        assert "volume_step" in body  # кнопки громкости, не только ползунок
+        assert "oninput" in body
+    finally:
+        server.stop()
+
+
+class _FakePlayer:
+    def __init__(self):
+        self.volume = None
+
+    def set_volume(self, value):
+        self.volume = value
+
+
+def test_handle_remote_command_volume_reaches_player():
+    scr = types.SimpleNamespace(
+        _volume=80,
+        player=_FakePlayer(),
+        _lyrics_screen=None,
+    )
+    for name in ("_set_main_volume", "_handle_remote_command"):
+        fn = getattr(main.MusicWidget, name, None)
+        assert fn is not None, name
+        setattr(scr, name, types.MethodType(fn, scr))
+    scr._handle_remote_command("volume", {"value": 42})
+    assert scr._volume == 42
+    assert scr.player.volume == 42
+    scr._handle_remote_command("volume_step", {"delta": -10})
+    assert scr._volume == 32
+    assert scr.player.volume == 32
 
 
 # --- QR и диалог ---

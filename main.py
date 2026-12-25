@@ -4240,6 +4240,9 @@ class RemoteSession:
         self._jam: list[dict] = []
         self._skip_votes: set[str] = set()
         self._state: dict = {}
+        self._favorites: list[dict] = []
+        self._context: list[dict] = []
+        self._search_results: list[dict] = []
 
     def authorize(self, provided: str) -> bool:
         return remote_authorized(self.token, provided)
@@ -4304,12 +4307,39 @@ class RemoteSession:
         with self._lock:
             self._state = dict(snapshot or {})
 
+    @staticmethod
+    def _clean_songs(items) -> list[dict]:
+        out = []
+        for item in items or []:
+            if isinstance(item, dict) and str(item.get("video_id") or ""):
+                out.append(
+                    {
+                        "video_id": str(item["video_id"]),
+                        "title": str(item.get("title") or ""),
+                        "artists": str(item.get("artists") or ""),
+                    }
+                )
+        return out
+
+    def set_library(self, favorites=(), context=()) -> None:
+        """Любимое и текущий список с хоста — для выбора контента с телефона."""
+        with self._lock:
+            self._favorites = self._clean_songs(favorites)
+            self._context = self._clean_songs(context)
+
+    def set_search_results(self, results=()) -> None:
+        with self._lock:
+            self._search_results = self._clean_songs(results)
+
     def state_snapshot(self) -> dict:
         with self._lock:
             snapshot = dict(self._state)
             snapshot["guests"] = list(self._guests.values())
             snapshot["jam"] = [dict(item) for item in self._jam]
             snapshot["skip_votes"] = len(self._skip_votes & set(self._guests))
+            snapshot["favorites"] = [dict(item) for item in self._favorites]
+            snapshot["context"] = [dict(item) for item in self._context]
+            snapshot["search_results"] = [dict(item) for item in self._search_results]
             return snapshot
 
 
@@ -4329,10 +4359,19 @@ small{color:#999}</style></head><body>
 <button onclick="cmd('next')">⏭</button>
 <button onclick="cmd('vote_skip')">Пропустить (голос)</button>
 </div>
-<div>Громкость <input type="range" min="0" max="100" onchange="cmd('volume',{value:+this.value})"></div>
+<div>Громкость
+<button onclick="cmd('volume_step',{delta:-10})">🔉 −</button>
+<input id="vol" type="range" min="0" max="100" oninput="cmdVol(this.value)">
+<button onclick="cmd('volume_step',{delta:10})">🔊 +</button></div>
 <div><input id="name" placeholder="Имя гостя"><button onclick="joinJam()">Войти в джем</button></div>
 <div><input id="url" placeholder="Ссылка на YouTube"><button onclick="propose()">Предложить трек</button></div>
-<div id="jam"></div><small>Хост играет на компьютере; телефон — пульт и очередь джема.</small>
+<div id="jam"></div>
+<h3>🔎 Поиск</h3>
+<div><input id="q" placeholder="Что послушать?"><button onclick="doSearch()">Найти</button></div>
+<div id="results"></div>
+<h3>📃 Сейчас в списке</h3><div id="context"></div>
+<h3>❤️ Любимое</h3><div id="favorites"></div>
+<small>Хост играет на компьютере; телефон — пульт, поиск и очередь джема.</small>
 <script>
 const token = new URLSearchParams(location.search).get('t') || '';
 let guestId = '';
@@ -4355,6 +4394,27 @@ async function propose() {
   await api('propose', {url: document.getElementById('url').value});
   document.getElementById('url').value = ''; refresh();
 }
+function cmdVol(v) {
+  if (window._volT) clearTimeout(window._volT);
+  window._volT = setTimeout(() => api('volume', {value: +v}), 150);
+}
+function playId(id) { api('play', {video_id: id}).then(refresh); }
+async function doSearch() {
+  await api('search', {query: document.getElementById('q').value});
+  setTimeout(refresh, 1200);
+}
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g,
+    c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function songRow(s) {
+  return '<div><button data-id="' + esc(s.video_id) + '" onclick="playId(this.dataset.id)">▶ '
+    + esc(s.title || s.video_id) + (s.artists ? ' — ' + esc(s.artists) : '') + '</button></div>';
+}
+function renderList(elId, songs) {
+  const el = document.getElementById(elId);
+  el.innerHTML = (songs && songs.length) ? songs.map(songRow).join('') : '<small>— пусто</small>';
+}
 async function refresh() {
   try {
     const r = await fetch('api/state?t=' + encodeURIComponent(token),
@@ -4364,9 +4424,16 @@ async function refresh() {
     document.getElementById('now').textContent =
       (s.playing ? '▶ ' : '⏸ ') + (now.title || 'Ничего не играет') +
       (now.artists ? ' — ' + now.artists : '');
+    const vol = document.getElementById('vol');
+    if (vol && document.activeElement !== vol && typeof s.volume === 'number') {
+      vol.value = s.volume;
+    }
     document.getElementById('jam').innerHTML = (s.jam||[]).map(
-      j => '<div>🎶 ' + j.title + ' <small>от ' + j.added_by + '</small></div>').join('')
-      + '<div><small>Гости: ' + (s.guests||[]).join(', ') + '</small></div>';
+      j => '<div>🎶 ' + esc(j.title) + ' <small>от ' + esc(j.added_by) + '</small></div>').join('')
+      + '<div><small>Гости: ' + (s.guests||[]).map(esc).join(', ') + '</small></div>';
+    renderList('results', s.search_results);
+    renderList('context', s.context);
+    renderList('favorites', s.favorites);
   } catch(e) {}
 }
 refresh(); setInterval(refresh, 3000);
@@ -4484,7 +4551,16 @@ class PhoneRemoteServer:
         if action == "vote_skip":
             vote = session.vote_skip(str(payload.get("guest_id") or ""))
             return {"ok": True, **vote}
-        if action in ("toggle_play", "next", "prev", "volume", "seek_relative"):
+        if action in (
+            "toggle_play",
+            "next",
+            "prev",
+            "volume",
+            "volume_step",
+            "seek_relative",
+            "play",
+            "search",
+        ):
             if self.on_command is None:
                 return {"ok": False, "error": "no handler"}
             rest = {k: v for k, v in payload.items() if k != "action"}
@@ -26734,6 +26810,69 @@ class MusicWidget(QMainWindow):
         session = getattr(self, "_remote_session", None)
         if session is not None:
             session.set_state(self._remote_snapshot())
+            favorites = [
+                self._remote_song_dict(song)
+                for song in (getattr(self, "_liked_songs", []) or [])[:50]
+            ]
+            context_songs: list = []
+            candidates = self.__dict__.get("_play_context_songs") or []
+            if candidates:
+                context_songs = list(candidates)[:30]
+            else:
+                for cand in self._list_candidates():
+                    if cand:
+                        context_songs = list(cand)[:30]
+                        break
+            session.set_library(
+                favorites=favorites,
+                context=[self._remote_song_dict(song) for song in context_songs],
+            )
+            by_id = {
+                item["video_id"]: song
+                for item, song in zip(
+                    favorites, (getattr(self, "_liked_songs", []) or [])[:50]
+                )
+            }
+            for song in context_songs:
+                by_id[str(getattr(song, "video_id", "") or "")] = song
+            for song in self.__dict__.get("_remote_search_songs", []) or []:
+                by_id[str(getattr(song, "video_id", "") or "")] = song
+            by_id.pop("", None)
+            self.__dict__["_remote_songs_by_id"] = by_id
+
+    @staticmethod
+    def _remote_song_dict(song) -> dict:
+        return {
+            "video_id": str(getattr(song, "video_id", "") or ""),
+            "title": str(getattr(song, "title", "") or ""),
+            "artists": str(getattr(song, "artists", "") or ""),
+        }
+
+    def _remote_search(self, query: str) -> None:
+        """Поиск с телефона: хост ищет своим сервисом в фоне, результат — в сессию."""
+        query = str(query or "").strip()
+        service = getattr(self, "service", None)
+        session = getattr(self, "_remote_session", None)
+        if not query or service is None or session is None:
+            return
+        worker = SearchWorker(service, query)
+        self._track_worker(worker)
+
+        def _done(result) -> None:
+            try:
+                _query, payload = result
+            except (TypeError, ValueError):
+                payload = []
+            songs = (
+                [s for s in payload if isinstance(s, Song)][:30]
+                if isinstance(payload, list)
+                else []
+            )
+            self.__dict__["_remote_search_songs"] = songs
+            session.set_search_results([self._remote_song_dict(song) for song in songs])
+
+        worker.finished.connect(_done)
+        worker.start()
 
     def _handle_remote_command(self, action: str, payload: dict) -> None:
         if action == "toggle_play":
@@ -26758,6 +26897,23 @@ class MusicWidget(QMainWindow):
                 self._set_main_volume(int(payload.get("value")))
             except (TypeError, ValueError):
                 pass
+        elif action == "volume_step":
+            try:
+                delta = int(payload.get("delta") or 0)
+            except (TypeError, ValueError):
+                return
+            self._set_main_volume(int(getattr(self, "_volume", 80) or 0) + delta)
+        elif action == "search":
+            self._remote_search(str(payload.get("query") or ""))
+        elif action == "play":
+            video_id = str(payload.get("video_id") or "").strip()
+            if not video_id:
+                return
+            by_id = self.__dict__.get("_remote_songs_by_id", {}) or {}
+            song = by_id.get(video_id)
+            if song is None:
+                song = Song(video_id=video_id)
+            self._play_song(song)
         elif action == "seek_relative":
             try:
                 seconds = float(payload.get("seconds") or payload.get("value") or 0)
