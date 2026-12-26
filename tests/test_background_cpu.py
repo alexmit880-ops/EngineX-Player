@@ -10,7 +10,8 @@ import main
 
 def test_mpv_launch_args_light_profile_and_timeout(monkeypatch):
     monkeypatch.setattr(main, "_system_http_proxy", lambda: "")
-    args = main.mpv_launch_args("mpv.exe", 42, r"\\.\pipe\a")
+    # сильный/неизвестный GPU: spline36; слабый роняет в bilinear (см. test_audio_underrun)
+    args = main.mpv_launch_args("mpv.exe", 42, r"\\.\pipe\a", weak_gpu=False)
     assert "--profile=high-quality" not in args
     assert not any("ewa_lanczossharp" in a for a in args)
     assert "--scale=spline36" in args and "--cscale=spline36" in args
