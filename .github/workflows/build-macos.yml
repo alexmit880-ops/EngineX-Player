@@ -1,0 +1,96 @@
+name: Build macOS
+
+# Сборка .app/.dmg на macos-latest (Apple Silicon): PyInstaller + бандл mpv/ffmpeg
+# из Homebrew с библиотеками (dylibbundler) и ad-hoc подписью.
+# Нотаризация не выполняется (нет Apple Developer ID): пользователь открывает
+# приложение правым кликом — «Open» при первом запуске.
+# Запуск: вручную (workflow_dispatch) или по тегу v* — тогда .dmg прикладывается
+# к GitHub-релизу.
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Install mpv, ffmpeg and dylibbundler (Homebrew)
+        run: |
+          brew install mpv ffmpeg dylibbundler
+
+      - name: PyInstaller (.app)
+        run: |
+          python -m PyInstaller --noconfirm --windowed \
+            --name "EngineX Player" \
+            --collect-data ytmusicapi \
+            --add-data "assets:assets" \
+            --distpath dist --workpath build --specpath . \
+            main.py
+
+      - name: Bundle mpv and ffmpeg into the .app
+        run: |
+          APP="dist/EngineX Player.app"
+          RES="$APP/Contents/Resources"
+          FW="$APP/Contents/Frameworks"
+          mkdir -p "$RES" "$FW"
+          cp "$(brew --prefix mpv)/bin/mpv" "$RES/mpv"
+          cp "$(brew --prefix ffmpeg)/bin/ffmpeg" "$RES/ffmpeg"
+          cp "$(brew --prefix ffmpeg)/bin/ffprobe" "$RES/ffprobe"
+          chmod +x "$RES/mpv" "$RES/ffmpeg" "$RES/ffprobe"
+          dylibbundler -a -x "$RES/mpv" -b -d "$FW" -p @executable_path/../Frameworks
+          dylibbundler -a -x "$RES/ffmpeg" -b -d "$FW" -p @executable_path/../Frameworks
+          dylibbundler -a -x "$RES/ffprobe" -b -d "$FW" -p @executable_path/../Frameworks
+          codesign --force --deep --sign - "$APP"
+          "$RES/mpv" --version | head -1
+
+      - name: Smoke test (headless start)
+        run: |
+          APP="dist/EngineX Player.app"
+          "$APP/Contents/MacOS/EngineX Player" &
+          APP_PID=$!
+          sleep 8
+          if kill -0 $APP_PID 2>/dev/null; then
+            echo "app stayed up"
+            kill $APP_PID || true
+          else
+            echo "app exited early"
+            exit 1
+          fi
+
+      - name: Create DMG
+        run: |
+          mkdir -p dmg-staging
+          cp -R "dist/EngineX Player.app" dmg-staging/
+          hdiutil create -volname "EngineX Player" -srcfolder dmg-staging \
+            -ov -format UDZO "dist/EngineX-Player-macOS.dmg"
+          shasum -a 256 "dist/EngineX-Player-macOS.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EngineX-Player-macOS
+          path: dist/EngineX-Player-macOS.dmg
+
+      - name: Attach DMG to the GitHub release (tag builds only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ github.ref_name }}" \
+            "dist/EngineX-Player-macOS.dmg" --clobber
