@@ -6076,6 +6076,83 @@ def rtx_hardware_supported() -> bool:
     return any(is_nvidia_rtx_gpu(name) for name in display_adapter_names())
 
 
+_WEAK_GPU_PATTERNS = (
+    # Polaris целиком — отдельными моделями, чтобы не зацепить RX 5700 (Navi)
+    r"RX\s*(?:470|480|550|560|570|580|590)(?![0-9])",
+    r"RADEON\s+HD\b",
+    r"GEFORCE\s+(?:GT|GTS|G940|G950|710|720|730|740|750|920|930|1010|1030)(?![0-9])",
+    r"GEFORCE\s+GTX\s*(?:950|960|1050)(?![0-9])",
+    r"INTEL.*\b(?:HD|UHD)\b",
+    r"INTEL.*IRIS\s*XE\b",
+)
+_STRONG_GPU_PATTERNS = (r"\bRTX\b", r"RX\s*(?:6[0-9]{3}|7[0-9]{3}|9[0-9]{3})(?![0-9])")
+
+
+def gpu_tier(adapter_names=None) -> str:
+    """Класс видеокарты по именам адаптеров: weak | strong | unknown.
+
+    weak» — Polaris уровня RX 570 и слабее, старые GT, встроенная графика
+    Intel: нейросетевая интерполяция (RIFE) там не тянет кадр в реальном
+    времени. Остальное, что не strong, — unknown (не предупреждаем зря).
+    """
+    names = (
+        [str(n) for n in adapter_names]
+        if adapter_names is not None
+        else display_adapter_names()
+    )
+    for name in names:
+        text = name.upper()
+        if any(re.search(p, text) for p in _WEAK_GPU_PATTERNS):
+            return "weak"
+    for name in names:
+        text = name.upper()
+        if any(re.search(p, text) for p in _STRONG_GPU_PATTERNS):
+            return "strong"
+    return "unknown"
+
+
+def gpu_is_weak(adapter_names=None) -> bool:
+    return gpu_tier(adapter_names) == "weak"
+
+
+def default_enhance_mode(adapter_names=None) -> str:
+    """Стартовый режим улучшения: на слабом GPU — лёгкий sharpen, иначе off."""
+    return "sharpen" if gpu_is_weak(adapter_names) else "off"
+
+
+def enhance_mode_warning(mode: str, adapter_names=None) -> Optional[str]:
+    """Предупреждение о тяжёлом режиме на слабом GPU; None — всё нормально."""
+    mode = str(mode or "off")
+    if mode not in ("rife", "anime4k") or not gpu_is_weak(adapter_names):
+        return None
+    if mode == "rife":
+        return (
+            "RIFE тяжёл для вашей видеокарты и может тормозить видео; "
+            "governor при перегрузке снимет его автоматически."
+        )
+    return (
+        "Anime4K на вашей видеокарте может тормозить видео; "
+        "governor при перегрузке уберёт шейдеры автоматически."
+    )
+
+
+def seed_initial_enhance_mode(settings, adapter_names=None) -> bool:
+    """Первый запуск на слабом GPU: один раз ставим стартовый sharpen-режим.
+
+    Работает только если пользователь ещё ничего не выбирал сам.
+    """
+    try:
+        if settings.contains("video_enhance"):
+            return False
+    except Exception:
+        return False
+    mode = default_enhance_mode(adapter_names)
+    if mode == "off":
+        return False
+    settings.setValue("video_enhance", mode)
+    return True
+
+
 def rtx_prefs_enabled(settings=None) -> bool:
     """Включён ли RTX-фильтр видео (VSR или HDR) в QSettings и поддерживает ли GPU."""
     try:
@@ -16616,6 +16693,11 @@ class LyricsScreen(QWidget):
         self._apply_enhancement()
         self._apply_rtx_vsr()
         self._gov_reset()  # базовая конфигурация рендера изменилась
+        warning = enhance_mode_warning(mode)
+        if warning:
+            show_status = getattr(self, "set_video_status", None)
+            if callable(show_status):
+                show_status(warning)
 
     def _toggle_enhancement(self, checked: bool) -> None:
         self._set_enhance_mode("anime4k" if checked else "off")
@@ -20425,6 +20507,9 @@ class MusicWidget(QMainWindow):
         self._tray: Optional[QSystemTrayIcon] = None
         self._force_quit = False
         self.settings = QSettings("SubQ", "YouTubeMusicWidget")
+        # первый запуск на слабом GPU: стартовый лёгкий режим вместо тяжёлого
+        with contextlib.suppress(Exception):
+            seed_initial_enhance_mode(self.settings)
         self._history: list[str] = normalize_str_list(
             self.settings.value("search_history", [])
         )
