@@ -54,9 +54,9 @@ jobs:
           cp "$(brew --prefix ffmpeg)/bin/ffmpeg" "$RES/ffmpeg"
           cp "$(brew --prefix ffmpeg)/bin/ffprobe" "$RES/ffprobe"
           chmod +x "$RES/mpv" "$RES/ffmpeg" "$RES/ffprobe"
-          dylibbundler -a -x "$RES/mpv" -b -d "$FW" -p @executable_path/../Frameworks
-          dylibbundler -a -x "$RES/ffmpeg" -b -d "$FW" -p @executable_path/../Frameworks
-          dylibbundler -a -x "$RES/ffprobe" -b -d "$FW" -p @executable_path/../Frameworks
+          dylibbundler -x "$RES/mpv" -b -d "$FW" -p @executable_path/../Frameworks -of
+          dylibbundler -x "$RES/ffmpeg" -b -d "$FW" -p @executable_path/../Frameworks -of
+          dylibbundler -x "$RES/ffprobe" -b -d "$FW" -p @executable_path/../Frameworks -of
           codesign --force --deep --sign - "$APP"
           "$RES/mpv" --version | head -1
 
