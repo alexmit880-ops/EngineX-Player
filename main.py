@@ -6493,7 +6493,10 @@ def apply_mpv_audio(
 ) -> None:
     """Применяет профиль/5.1/калибровку/DRC к mpv-движку (видео или музыке)."""
     profile = str(settings.value("audio_profile", "stereo") or "stereo")
-    surround = str(settings.value("mpv_51", "false")).lower() == "true"
+    # relief после шквала WASAPI-андеранов: не форсим 5.1 для этого файла
+    surround = str(settings.value("mpv_51", "false")).lower() == "true" and not getattr(
+        engine, "_underrun_relief", False
+    )
     upmix = str(settings.value("upmix_mode", "auto") or "auto")
     hrtf = mpv_hrtf_filter(settings) if profile == "binaural" else ""
     binaural = bool(hrtf)
@@ -7304,14 +7307,21 @@ def mpv_launch_args(
     audio_filter: str = "",
     audio_channels: str = "auto",
     rtx: bool = False,
+    weak_gpu: Optional[bool] = None,
 ) -> list[str]:
     """Аргументы запуска mpv: встроен в окно, управление по IPC.
 
     Профиль рендера намеренно лёгкий: spline36 вместо ewa_lanczossharp,
     без interpolation/deband/динамического tone-mapping — тяжёлый профиль
     на gpu-next давал перекомпиляции шейдеров по 4–14 с и перегруз в fullscreen.
+    На слабом GPU (weak_gpu) скейлеры упрощаем до bilinear — spline36 на
+    Polaris даёт рваный пейсинг кадров. Аудиобуфер 0.4 с вместо умолчания
+    mpv заметно реже даёт WASAPI-андераны.
     rtx=True (только для окна): нативное d3d11va-декодирование под d3d11vpp.
     """
+    if weak_gpu is None:
+        weak_gpu = hwnd is not None and gpu_is_weak()
+    scale = "bilinear" if weak_gpu else "spline36"
     hwdec = "d3d11va" if (rtx and hwnd is not None) else "auto-safe"
     args = [
         exe,
@@ -7337,12 +7347,13 @@ def mpv_launch_args(
         "--demuxer-readahead-secs=30",
         "--network-timeout=15",
         "--audio-samplerate=48000",
-        "--scale=spline36",
-        "--cscale=spline36",
-        "--dscale=mitchell",
+        "--audio-buffer=0.4",
+        f"--scale={scale}",
+        f"--cscale={scale}",
+        "--dscale=bilinear" if weak_gpu else "--dscale=mitchell",
         "--video-sync=display-resample",
         "--interpolation=no",
-        "--tscale=mitchell",
+        "--tscale=bilinear" if weak_gpu else "--tscale=mitchell",
         "--deband=no",
         "--tone-mapping=bt.2390",
         "--hdr-compute-peak=no",
@@ -14918,6 +14929,8 @@ class MpvEngine(QObject):
             self._paused = False
             self._frame_drops = 0
             self._est_frames = 0
+            self._underrun_relief = False
+            self._underrun_times = []
         # следим за метаданными потока (название трека в радио)
         self._send(["observe_property", 9, "metadata"])
         # источник истины о текущем треке - плейлист mpv
@@ -15490,6 +15503,30 @@ class MpvEngine(QObject):
             text = payload.get("text") or ""
             if text.strip():
                 log_video(f"mpv: {text.strip()}")
+                if "Audio device underrun" in text:
+                    self._note_audio_underrun()
+
+    def _note_audio_underrun(self, now: Optional[float] = None) -> bool:
+        """Шквал WASAPI-андеранов за 60 с (>=6) — облегчаем вывод для этого файла.
+
+        Форсированный 5.1 на ряде устройств (HDMI-мониторы, «виртуальный»
+        5.1) голодает каждые пару секунд; стерео-вывод и больший буфер
+        это снимают. Флаг _underrun_relief учитывает apply_mpv_audio,
+        иначе приложение тут же вернёт 5.1 при следующем audio-params.
+        Возвращает True ровно в момент срабатывания relief.
+        """
+        now = time.monotonic() if now is None else float(now)
+        recent = [t for t in getattr(self, "_underrun_times", []) if now - t <= 60.0]
+        recent.append(now)
+        self._underrun_times = recent
+        if len(recent) >= 6 and not getattr(self, "_underrun_relief", False):
+            self._underrun_relief = True
+            with contextlib.suppress(Exception):
+                self.set_property("audio-channels", "stereo")
+                self.set_property("audio-buffer", "0.5")
+            log_video("audio underrun relief: stereo output for this file")
+            return True
+        return False
 
 
 def _is_physical_letter(event, letter: str) -> bool:
