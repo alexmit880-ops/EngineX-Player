@@ -112,7 +112,7 @@ winget install SubQ.EngineXPlayer
 
 Готовые сборки публикуются в [Releases](https://github.com/alexmit880-ops/EngineX-Player/releases):
 
-1. откройте последний релиз и скачайте установщик (`EngineX-Player-Setup.exe`);
+1. откройте последний релиз и скачайте установщик (`EngineX-Player-Setup.exe` для Windows или `EngineX-Player-macOS.dmg` для macOS — Apple Silicon, сборка в GitHub Actions, без нотаризации: первый запуск — правый клик → «Open»);
 2. сверьте SHA-256 с значением из описания релиза:
    ```powershell
    certutil -hashfile EngineX-Player-Setup.exe SHA256
