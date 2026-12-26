@@ -3485,21 +3485,48 @@ def ensure_ffmpeg() -> Optional[str]:
             return None
 
 
-def _find_mpv() -> Optional[str]:
-    """Ищет mpv.exe: PATH, типичные места установки, папка tools."""
-    exe = shutil.which("mpv")
-    if exe:
-        return exe
+def mpv_ipc_address(pid: int, counter: int, platform: Optional[str] = None) -> str:
+    """Адрес IPC mpv: Windows — named pipe, macOS/Linux — unix-сокет в temp."""
+    platform = sys.platform if platform is None else platform
+    name = f"ytmw_mpv_{int(pid)}_{int(counter)}"
+    if platform == "win32":
+        return "\\\\.\\pipe\\" + name
+    return f"{tempfile.gettempdir()}/{name}.sock"
+
+
+def _mpv_candidates() -> list[Path]:
+    """Кандидаты пути к mpv по приоритету для текущей платформы."""
+    candidates: list[Path] = []
+    if sys.platform == "darwin":
+        # бандл .app: Contents/MacOS/<exe> -> Contents/Resources/mpv
+        candidates.append(
+            Path(sys.executable).resolve().parent.parent / "Resources" / "mpv"
+        )
+        candidates.append(Path("/opt/homebrew/bin/mpv"))
+        candidates.append(Path("/usr/local/bin/mpv"))
     base = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / (
         "SubQ/YouTubeMusicWidget/tools/mpv"
     )
-    candidates = [
+    candidates += [
         base / "mpv.exe",
         Path(r"C:\Program Files\MPV Player\mpv.exe"),
         Path(r"C:\Program Files\mpv\mpv.exe"),
         Path(r"C:\mpv\mpv.exe"),
         Path.home() / "scoop" / "apps" / "mpv" / "current" / "mpv.exe",
     ]
+    return candidates
+
+
+def _find_mpv() -> Optional[str]:
+    """Ищет mpv: на macOS сначала бандл/Homebrew, затем PATH и прочие места."""
+    candidates = _mpv_candidates()
+    if sys.platform == "darwin":
+        for candidate in candidates[:3]:
+            if candidate.exists():
+                return str(candidate)
+    exe = shutil.which("mpv")
+    if exe:
+        return exe
     for candidate in candidates:
         if candidate.exists():
             return str(candidate)
@@ -7379,13 +7406,15 @@ def _find_ffmpeg() -> Optional[str]:
         return str(Path(exe).parent)
     candidates = [
         str(_ffmpeg_tools_dir()),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
         r"C:\ffmpeg\bin",
         r"C:\Program Files\ffmpeg\bin",
         r"C:\Program Files (x86)\ffmpeg\bin",
         str(Path.home() / "ffmpeg" / "bin"),
     ]
     for folder in candidates:
-        if Path(folder, "ffmpeg.exe").exists():
+        if Path(folder, "ffmpeg.exe").exists() or Path(folder, "ffmpeg").exists():
             return folder
     return None
 
@@ -14581,7 +14610,11 @@ class MpvEngine(QObject):
         hwnd = int(self._target.winId()) if self._target is not None else None
         rtx = hwnd is not None and rtx_prefs_enabled()
         args = mpv_launch_args(
-            exe, hwnd, "\\\\.\\pipe\\" + self._pipe, self._volume, rtx=rtx
+            exe,
+            hwnd,
+            mpv_ipc_address(os.getpid(), MpvEngine._PIPE_COUNTER),
+            self._volume,
+            rtx=rtx,
         )
         if self._config_dir:
             args.append(f"--config-dir={self._config_dir}")
@@ -28856,11 +28889,23 @@ def _write_json_file(path: Path, data) -> None:
         pass
 
 
+def app_data_dir_path(platform=None, home=None, environ=None) -> Path:
+    """Путь папки данных по платформе (Windows — как раньше, macOS/Linux — XDG-стиль)."""
+    platform = sys.platform if platform is None else platform
+    home = Path.home() if home is None else Path(home)
+    environ = os.environ if environ is None else environ
+    if platform == "win32":
+        return Path(environ.get("LOCALAPPDATA", str(home))) / "SubQ/YouTubeMusicWidget"
+    if platform == "darwin":
+        return home / "Library/Application Support/SubQ/YouTubeMusicWidget"
+    xdg = environ.get("XDG_DATA_HOME")
+    base = Path(xdg) if xdg else home / ".local/share"
+    return base / "SubQ/YouTubeMusicWidget"
+
+
 def _app_data_dir() -> Path:
     """Папка данных приложения (настройки, кэши, журнал)."""
-    folder = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / (
-        "SubQ/YouTubeMusicWidget"
-    )
+    folder = app_data_dir_path()
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 

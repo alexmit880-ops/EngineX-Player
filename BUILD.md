@@ -76,3 +76,16 @@ mpv-RIFE v1.0.0 с https://github.com/Lafourkad/mpv-RIFE/releases и кладё�
 его в `assets\rife\`. Вручную: скачать `mpv-RIFE-v1.0.0-win64.zip`
 и распаковать так, чтобы `assets\rife\rife.vpy` и `assets\rife\python.exe`
 существовали. Без каталога приложение просто отключает режим RIFE.
+
+## macOS (GitHub Actions)
+
+Сборка — `.github/workflows/build-macos.yml` (раннер `macos-latest`,
+Apple Silicon): PyInstaller собирает `.app`, в `Contents/Resources` кладутся
+бинарники mpv/ffmpeg/ffprobe из Homebrew, их dylib-библиотеки собирает
+dylibbundler в `Contents/Frameworks`, приложение подписывается ad-hoc
+(`codesign --sign -`) и упаковывается в `.dmg`.
+
+Запуск: вручную (workflow_dispatch, артефакт к прогону) или по тегу `v*`
+(.dmg прикладывается к GitHub-релизу). Нотаризации нет (нет Apple Developer
+ID): при первом запуске — правый клик → «Open». RIFE на macOS не бандлится
+(режим сам отключён без рантайма), RTX VSR/HDR недоступны по железу.
