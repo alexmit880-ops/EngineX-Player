@@ -6,6 +6,14 @@
 
 **Медиаплеер для Windows: музыка, видео, радио, IPTV и 5.1-звук в одном тёмном окне.**
 
+> **EN:** Native Windows media player (PyQt6 + mpv) — YouTube Music, video,
+> internet radio, IPTV and 5.1 sound in one window. AI video enhancement
+> (Anime4K / FSR / RIFE frame interpolation) with overload protection, a
+> personal "My Wave" recommender trained on your own listening journal,
+> phone remote control via QR code with a shared jam queue, and no Electron.
+> GPL-3.0. Install: `winget install SubQ.EngineXPlayer` (once the winget PR
+> is merged) or grab the setup from [Releases](https://github.com/alexmit880-ops/EngineX-Player/releases).
+
 [![Release](https://img.shields.io/github/v/release/alexmit880-ops/EngineX-Player?label=release&color=f43f5e)](https://github.com/alexmit880-ops/EngineX-Player/releases)
 [![Downloads](https://img.shields.io/github/downloads/alexmit880-ops/EngineX-Player/total?label=downloads&color=green)](https://github.com/alexmit880-ops/EngineX-Player/releases)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-f43f5e)](LICENSE)
@@ -77,7 +85,30 @@
 - сохранение геометрии окна и пропорций списков;
 - компактный режим, системный трей, один экземпляр приложения.
 
+**Новое в 1.2.78–1.2.80**
+- панель «Статистика видео» (источник/вывод, кодек, потери кадров, ступень
+  governor) и сравнение «до/после» для апскейлеров — улучшение временно
+  снимается одной кнопкой, настройки при этом не меняются;
+- история прослушиваний со статистикой: серии дней, самый загруженный день,
+  персональные оценки треков 1–5 (⋮ в списке) и экспорт в CSV/JSON;
+- управление с телефона по QR: пульт, поиск, текущий список и любимое,
+  jam-очередь совместного прослушивания (хост играет на компьютере);
+- «Волна» v2: вкус по времени суток, темы из названий треков, оценки 1–5
+  как сильный сигнал, exploration после серии пропусков;
+- резервный поток при блокировках YouTube (Invidious после второй попытки) и
+  авто-снижение качества при перегрузке рендера;
+- видеоулучшение: FSR 1.0 + Adaptive Sharpen, Anime4K CNN, RIFE 4.6
+  (интерполяция), RTX VSR/HDR на NVIDIA RTX.
+
 ## Скачать
+
+Через winget (после мержа [PR в winget-pkgs](https://github.com/microsoft/winget-pkgs/pull/517876)):
+
+```powershell
+winget install SubQ.EngineXPlayer
+```
+
+Или вручную:
 
 Готовые сборки публикуются в [Releases](https://github.com/alexmit880-ops/EngineX-Player/releases):
 
