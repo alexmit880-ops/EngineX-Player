@@ -1,0 +1,507 @@
+"""Acceptance checks for IPTV: search by name, full library, favorites/recent,
+working mirror selection, channel zapping in player, and Tricolor/Zhivi seed.
+
+Written before implementation; these checks describe user-visible behavior.
+"""
+
+from __future__ import annotations
+
+import pytest
+from PyQt6.QtCore import QEvent, Qt
+from PyQt6.QtGui import QKeyEvent
+from PyQt6.QtWidgets import QApplication
+
+import main
+
+
+@pytest.fixture(scope="session")
+def qapp():
+    app = QApplication.instance() or QApplication([])
+    yield app
+
+
+class FakeSettings:
+    def __init__(self, values=None):
+        self.values = dict(values or {})
+
+    def value(self, key, default=None):
+        return self.values.get(key, default)
+
+    def setValue(self, key, value):
+        self.values[key] = value
+
+
+def _channels_650():
+    channels = [
+        {
+            "name": f"Архивный канал {i:04d}",
+            "group": "AAA Архив",
+            "url": f"http://example.test/old/{i}",
+            "alive": True,
+            "checked_at": "2026-12-28T10:00",
+            "probe_v": main.PROBE_VERSION,
+        }
+        for i in range(650)
+    ]
+    channels += [
+        {
+            "name": "Живи! (Спортивный)",
+            "group": "Спортивные",
+            "tvg_id": "zhivi",
+            "url": "http://live.test/zhivi",
+            "alive": True,
+            "checked_at": "2026-12-28T10:00",
+            "probe_v": main.PROBE_VERSION,
+        },
+        {
+            "name": "Живи Активно",
+            "group": "Познавательные",
+            "tvg_id": "zhivi_active",
+            "url": "http://live.test/zhivi-active",
+            "alive": True,
+            "checked_at": "2026-12-28T10:00",
+            "probe_v": main.PROBE_VERSION,
+        },
+        {
+            "name": "Матч ТВ HD",
+            "group": "Спортивные",
+            "tvg_id": "matchtv",
+            "url": "http://live.test/match",
+            "alive": True,
+            "checked_at": "2026-12-28T10:00",
+            "probe_v": main.PROBE_VERSION,
+        },
+        {
+            "name": "Обычный",
+            "group": "Живи",
+            "url": "http://live.test/ordinary",
+            "alive": True,
+            "checked_at": "2026-12-28T10:00",
+            "probe_v": main.PROBE_VERSION,
+        },
+    ]
+    return channels
+
+
+def _seedless_settings(extra=None):
+    """Settings already on the current builtin version, so the seed does not
+    alter controlled test fixtures."""
+    values = {"iptv_builtin_version": getattr(main, "IPTV_BUILTIN_VERSION", "")}
+    values.update(extra or {})
+    return FakeSettings(values)
+
+
+def test_name_search_finds_channels_and_shows_more_than_500(
+    qapp, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(main, "_app_data_dir", lambda: tmp_path)
+    main.save_iptv_library(_channels_650())
+    dialog = main.IptvDialog(_seedless_settings())
+    try:
+        # library must not be cut at 500 entries: late groups stay reachable
+        assert dialog.list.count() > 500
+        texts = [dialog.list.item(i).text() for i in range(dialog.list.count())]
+        assert any("Живи! (Спортивный)" in text for text in texts)
+        assert any("Матч ТВ HD" in text for text in texts)
+
+        # search is strictly by channel name, not by group
+        dialog.ed_search.setText("живи")
+        qapp.processEvents()
+        assert dialog.list.count() >= 2
+        texts = [dialog.list.item(i).text() for i in range(dialog.list.count())]
+        assert all("живи" in text.casefold() for text in texts)
+        assert any("Живи! (Спортивный)" in text for text in texts)
+        assert any("Живи Активно" in text for text in texts)
+        assert not any("Обычный" in text for text in texts)
+
+        # multi-word query works regardless of punctuation/case
+        dialog.ed_search.setText("ЖИВИ СПОРТИВНЫЙ")
+        qapp.processEvents()
+        assert dialog.list.count() == 1
+        assert "Живи! (Спортивный)" in dialog.list.item(0).text()
+
+        dialog.ed_search.setText("нет такого канала")
+        qapp.processEvents()
+        assert dialog.list.count() == 0
+        assert (
+            "ничего" in dialog.lbl_info.text().casefold()
+            or "0" in dialog.lbl_info.text()
+        )
+    finally:
+        dialog.close()
+
+
+def test_favorites_recent_and_live_mirror_selection(qapp, tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "_app_data_dir", lambda: tmp_path)
+    channels = [
+        {
+            "name": "Живи! (Спортивный)",
+            "group": "Спортивные",
+            "tvg_id": "zhivi",
+            "url": "http://dead.test/zhivi",
+            "alive": False,
+            "fails": 1,
+            "headers": ["User-Agent: DeadUA"],
+        },
+        {
+            "name": "Живи! (Спортивный)",
+            "group": "Спортивные",
+            "tvg_id": "zhivi",
+            "url": "http://live.test/zhivi",
+            "alive": True,
+            "headers": ["User-Agent: LiveUA"],
+            "checked_at": "2026-12-28T10:00",
+            "probe_v": main.PROBE_VERSION,
+        },
+        {
+            "name": "Волейбол",
+            "group": "Спортивные",
+            "tvg_id": "volleyball",
+            "url": "http://live.test/volleyball",
+            "alive": True,
+            "checked_at": "2026-12-28T10:00",
+            "probe_v": main.PROBE_VERSION,
+        },
+    ]
+    main.save_iptv_library(channels)
+    settings = _seedless_settings()
+    dialog = main.IptvDialog(settings)
+    try:
+        assert dialog.list.count() == 2
+        item = next(
+            dialog.list.item(i)
+            for i in range(dialog.list.count())
+            if "Живи" in dialog.list.item(i).text()
+        )
+        # dead mirror must not win over live one
+        assert item.data(Qt.ItemDataRole.UserRole) == "http://live.test/zhivi"
+        assert item.data(Qt.ItemDataRole.UserRole + 1) == ["User-Agent: LiveUA"]
+        # grouped mirrors shown as one channel with 2 sources
+        assert "2 ист." in item.text()
+
+        dialog.list.setCurrentItem(item)
+        dialog._toggle_favorite()
+        assert "zhivi" in str(settings.value("iptv_favorites", "")).casefold()
+        assert "★" in item.text()
+
+        # favorites filter
+        fav_index = dialog.cmb_group.findData("__fav__")
+        assert fav_index >= 0
+        dialog.cmb_group.setCurrentIndex(fav_index)
+        qapp.processEvents()
+        assert dialog.list.count() == 1
+        assert "Живи" in dialog.list.item(0).text()
+
+        # queue uses one primary source per visible channel
+        playable = dialog.playable_channels()
+        assert len(playable) == 1
+        assert playable[0]["url"] == "http://live.test/zhivi"
+
+        # playing emits the live mirror, not the dead one, and saves last_played
+        got = []
+        dialog.channel_selected.connect(lambda *args: got.append(args))
+        dialog._play_item(dialog.list.item(0))
+        assert got and got[0][0] == "Живи! (Спортивный)"
+        assert got[0][1] == "http://live.test/zhivi"
+        assert got[0][2] == ["User-Agent: LiveUA"]
+        assert got[0][3] == "zhivi"
+        saved = {c["url"]: c for c in main.load_iptv_library()}
+        assert saved["http://live.test/zhivi"].get("last_played")
+        assert "last_played" not in saved["http://dead.test/zhivi"]
+    finally:
+        dialog.close()
+
+    # reopen: favorite and recent survive, default list shows star
+    dialog2 = main.IptvDialog(settings)
+    try:
+        texts = [dialog2.list.item(i).text() for i in range(dialog2.list.count())]
+        fav_text = next(t for t in texts if "Живи" in t)
+        assert "★" in fav_text
+        recent_index = dialog2.cmb_group.findData("__recent__")
+        assert recent_index >= 0
+        dialog2.cmb_group.setCurrentIndex(recent_index)
+        qapp.processEvents()
+        assert dialog2.list.count() == 1
+        assert "Живи" in dialog2.list.item(0).text()
+        dialog2.list.setCurrentRow(0)
+        assert dialog2.btn_fav.isChecked()
+    finally:
+        dialog2.close()
+
+
+def test_check_worker_keeps_all_targets_and_selected_check_uses_mirrors(
+    qapp, tmp_path, monkeypatch
+):
+    channels = [
+        {
+            "name": f"Канал {i}",
+            "url": f"http://example.test/{i}",
+            "alive": i % 2 == 0,
+        }
+        for i in range(605)
+    ]
+    worker = main.IptvCheckWorker(channels)
+    assert len(worker._targets) == 605
+
+    monkeypatch.setattr(main, "_app_data_dir", lambda: tmp_path)
+    main.save_iptv_library(
+        [
+            {
+                "name": "Живи! (Спортивный)",
+                "group": "Спортивные",
+                "tvg_id": "zhivi",
+                "url": "http://live.test/zhivi",
+                "alive": True,
+            },
+            {
+                "name": "Живи! (Спортивный)",
+                "group": "Спортивные",
+                "tvg_id": "zhivi",
+                "url": "http://backup.test/zhivi",
+                "alive": True,
+            },
+            {
+                "name": "Волейбол",
+                "group": "Спортивные",
+                "tvg_id": "volleyball",
+                "url": "http://live.test/volleyball",
+                "alive": True,
+            },
+        ]
+    )
+    dialog = main.IptvDialog(_seedless_settings())
+    try:
+        captured = []
+        dialog._check_channels = lambda channels=None: captured.append(channels)
+        item = next(
+            dialog.list.item(i)
+            for i in range(dialog.list.count())
+            if "Живи" in dialog.list.item(i).text()
+        )
+        dialog.list.setCurrentItem(item)
+        dialog._check_selected()
+        assert captured and len(captured[0]) == 2
+        assert {c["url"] for c in captured[0]} == {
+            "http://live.test/zhivi",
+            "http://backup.test/zhivi",
+        }
+    finally:
+        dialog.close()
+
+
+def test_player_arrow_keys_switch_channels_and_show_osd(qapp):
+    screen = main.LyricsScreen(lambda: 0)
+    try:
+        screen._video_active = True
+        screen.set_iptv_mode(True)
+        steps = []
+        opened = []
+        screen.channel_step.connect(steps.append)
+        screen.iptv_requested.connect(lambda: opened.append(True))
+
+        seeks = []
+        screen._seek_by = lambda ms: seeks.append(ms)
+        left = QKeyEvent(
+            QEvent.Type.KeyPress, Qt.Key.Key_Left, Qt.KeyboardModifier.NoModifier
+        )
+        screen.keyPressEvent(left)
+        right = QKeyEvent(
+            QEvent.Type.KeyPress, Qt.Key.Key_Right, Qt.KeyboardModifier.NoModifier
+        )
+        screen.keyPressEvent(right)
+        assert steps == [-1, 1]
+        assert seeks == []
+
+        screen.show_channel_osd("Живи! (Спортивный)", "1 / 2")
+        assert "Живи!" in screen.lbl_channel_osd.text()
+        assert not screen.lbl_channel_osd.isHidden()
+
+        # "Каналы" button in video controls opens the channel picker
+        screen.btn_iptv_channels.click()
+        assert opened == [True]
+
+        # normal video (not IPTV) keeps seek behaviour
+        screen.set_iptv_mode(False)
+        screen.keyPressEvent(left)
+        assert seeks == [-5000]
+        assert steps == [-1, 1]
+    finally:
+        screen.close()
+
+
+def test_iptv_step_cycles_filtered_queue(qapp):
+    class Stub:
+        def __init__(self):
+            self._iptv_queue = [
+                main.Song(
+                    "tv:http://a", "Первый", source="radio", source_url="http://a"
+                ),
+                main.Song(
+                    "tv:http://b", "Второй", source="radio", source_url="http://b"
+                ),
+            ]
+            self._iptv_index = 0
+            self.current_song = self._iptv_queue[0]
+            self.calls = []
+
+        def _play_iptv_channel(self, name, url, headers, tvg_id, _auto=False):
+            self.calls.append((name, url))
+
+    stub = Stub()
+    assert main.MusicWidget._iptv_step(stub, 1) is True
+    assert stub._iptv_index == 1
+    assert stub.calls[-1] == ("Второй", "http://b")
+    assert main.MusicWidget._iptv_step(stub, 1) is True
+    assert stub._iptv_index == 0 and stub.calls[-1] == ("Первый", "http://a")
+    assert main.MusicWidget._iptv_step(stub, -1) is True
+    assert stub._iptv_index == 1 and stub.calls[-1] == ("Второй", "http://b")
+
+
+def test_builtin_seed_adds_tricolor_channels_and_links_zhivi(
+    qapp, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(main, "_app_data_dir", lambda: tmp_path)
+    version, builtin = main.load_iptv_builtin()
+    assert version and builtin
+    by_name = {c["name"]: c for c in builtin}
+    zhivi = by_name["Живи! (Спортивный)"]
+    assert zhivi["group"] == "Спортивные"
+    assert zhivi["url"] == "http://176.113.48.221:8986/55"
+    for required in (
+        "Живи Активно",
+        "Волейбол",
+        "Спортивный",
+        "Матч ТВ HD",
+        "Матч! Арена",
+        "Матч! Игра",
+        "Матч! Страна",
+        "Матч Премьер",
+        "КХЛ",
+        "CGTN Русский",
+        "Магас",
+        "Ямал Медиа",
+        "TV Губерния",
+        "Чаваш Ен",
+        "Буряад ТВ",
+    ):
+        assert required in by_name, f"нет канала {required} в наборе Триколор"
+    urls = [c["url"] for c in builtin]
+    assert len(urls) == len(set(urls))
+    assert all(c.get("alive") is True for c in builtin)
+    assert all(c.get("probe_v") == main.PROBE_VERSION for c in builtin)
+
+    # existing old library gets new live sources, legacy dead Zhivi links to seed
+    old = [
+        {
+            "name": "Живи",
+            "group": "Развлекательные",
+            "url": "http://195.18.23.20:8000/play/10/index.m3u8",
+            "alive": None,
+            "last_played": "2026-12-01T12:00:00",
+        }
+    ]
+    main.save_iptv_library(old)
+    settings = FakeSettings()
+    added_channels, added = main.ensure_iptv_builtin(settings)
+    assert added >= len(builtin)
+    stored = {c["url"]: c for c in added_channels}
+    legacy = stored["http://195.18.23.20:8000/play/10/index.m3u8"]
+    assert legacy["tvg_id"] == "zhivi"
+    assert legacy["group"] == "Спортивные"
+    assert legacy["name"] == "Живи! (Спортивный)"
+    assert legacy["last_played"] == "2026-12-01T12:00:00"  # user history kept
+    assert zhivi["url"] in stored
+
+    # mirror selection prefers live seeded URL over old unknown one
+    mirrors = [legacy, stored[zhivi["url"]]]
+    assert main.iptv_pick_primary(mirrors)["url"] == zhivi["url"]
+
+    # second run is idempotent
+    again, added_again = main.ensure_iptv_builtin(settings)
+    assert added_again == 0
+    assert len(again) == len(added_channels)
+
+
+def test_queue_index_resolves_by_channel_key_for_mirror_urls(qapp):
+    """Рабочий источник-зеркало сохраняет позицию канала в очереди."""
+
+    class Stub:
+        _iptv_queue = [
+            main.Song(
+                "tv:http://live.test/one",
+                "Первый",
+                source="radio",
+                source_url="http://live.test/one",
+                tvg_id="one",
+            ),
+            main.Song(
+                "tv:http://live.test/zhivi",
+                "Живи! (Спортивный)",
+                source="radio",
+                source_url="http://live.test/zhivi",
+                tvg_id="zhivi",
+            ),
+        ]
+
+    stub = Stub()
+    # точный URL основного источника
+    assert (
+        main.MusicWidget._iptv_index_for(
+            stub, "Живи! (Спортивный)", "zhivi", "http://live.test/zhivi"
+        )
+        == 1
+    )
+    # зеркало рабочего источника: URL другой, канал тот же
+    assert (
+        main.MusicWidget._iptv_index_for(
+            stub, "Живи! (Спортивный)", "zhivi", "http://backup.test/zhivi"
+        )
+        == 1
+    )
+    # старое название исторического трека тоже ведёт на тот же канал
+    assert (
+        main.MusicWidget._iptv_index_for(stub, "Живи", "", "http://backup.test/z") == 1
+    )
+    assert (
+        main.MusicWidget._iptv_index_for(stub, "Нет такого", "nope", "http://x") == -1
+    )
+
+
+def test_dialog_done_stops_check_worker_on_accept(qapp, tmp_path, monkeypatch):
+    """Запуск канала (accept) не оставляет фоновую проверку работать."""
+    monkeypatch.setattr(main, "_app_data_dir", lambda: tmp_path)
+    main.save_iptv_library(_channels_650()[:3])
+    dialog = main.IptvDialog(_seedless_settings())
+    try:
+        calls = []
+
+        class FakeWorker:
+            def isRunning(self):  # noqa: N802 - Qt API name
+                return True
+
+            def stop(self):
+                calls.append("stop")
+
+            def wait(self, _ms):
+                calls.append("wait")
+
+        dialog._check_worker = FakeWorker()
+        dialog.accept()
+        assert calls == ["stop", "wait"]
+    finally:
+        dialog.close()
+
+
+def test_failed_save_does_not_mark_builtin_version(tmp_path, monkeypatch):
+    """Неудавшаяся запись библиотеки не помечает сид применённым."""
+    monkeypatch.setattr(main, "_app_data_dir", lambda: tmp_path)
+    main.save_iptv_library([{"name": "Живи", "url": "http://old.test/zhivi"}])
+
+    def boom(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(main.os, "replace", boom)
+    settings = FakeSettings()
+    main.ensure_iptv_builtin(settings)
+    assert settings.value("iptv_builtin_version", "") == ""
+    assert main.save_iptv_library([{"url": "http://x"}]) is False

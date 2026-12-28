@@ -11001,7 +11001,134 @@ SERVICE_ICONS = {
 }
 
 ARCHIVE_AUDIO_EXTS = (".mp3", ".flac", ".ogg", ".m4a", ".opus", ".wav")
-IPTV_SHOW_LIMIT = 500
+IPTV_SHOW_LIMIT = 5000
+IPTV_BUILTIN_ASSET = "assets/iptv_builtin.json"
+IPTV_BUILTIN_VERSION = "2026-12-28-tricolor-2"
+
+# Канонические имена/группы/идентификаторы для каналов из подписки Триколор:
+# старые записи пользователя (без tvg_id) склеиваются с проверенными источниками.
+IPTV_CANONICAL_CHANNELS = {
+    "живи": {
+        "name": "Живи! (Спортивный)",
+        "group": "Спортивные",
+        "tvg_id": "zhivi",
+    },
+    "живи спортивный": {
+        "name": "Живи! (Спортивный)",
+        "group": "Спортивные",
+        "tvg_id": "zhivi",
+    },
+    "живи активно": {"tvg_id": "zhivi_active"},
+    "волейбол": {"tvg_id": "volleyball"},
+    "спортивный": {"tvg_id": "sportivny"},
+    "матч тв": {"tvg_id": "matchtv"},
+    "матч тв hd": {"tvg_id": "matchtv"},
+    "матч": {"tvg_id": "matchtv"},
+    "матч!": {"tvg_id": "matchtv"},
+    "матч hd": {"tvg_id": "matchtv"},
+    "матч арена": {"tvg_id": "matcharena"},
+    "матч игра": {"tvg_id": "matchigra"},
+    "матч страна": {"tvg_id": "matchstrana"},
+    "матч премьер": {"tvg_id": "matchpremier"},
+    "кхл": {"tvg_id": "khl"},
+    "старт": {"tvg_id": "start"},
+    "extreme sports": {"tvg_id": "extreme"},
+    "cgtn русский": {"tvg_id": "cgtn_ru"},
+    "cgtn russian hd": {"tvg_id": "cgtn_ru"},
+    "магас": {"tvg_id": "magas"},
+    "ямал медиа": {"tvg_id": "yamal"},
+    "ямал регион": {"tvg_id": "yamal"},
+    "tv губерния": {"tvg_id": "tvgub"},
+    "чаваш ен": {"tvg_id": "chavash"},
+    "буряад тв": {"tvg_id": "buryaad"},
+}
+
+
+def _iptv_norm_name(text: str) -> str:
+    """Нормализация названия канала для поиска и сопоставления."""
+    value = str(text or "").casefold().replace("ё", "е")
+    value = re.sub(r"[^\w]+", " ", value, flags=re.UNICODE)
+    return " ".join(value.split())
+
+
+def iptv_name_matches(name: str, query: str) -> bool:
+    """Поиск по имени канала: все слова запроса должны быть в названии."""
+    needle = _iptv_norm_name(query)
+    if not needle:
+        return True
+    haystack = _iptv_norm_name(name)
+    return all(token in haystack for token in needle.split())
+
+
+def canonicalize_iptv_channel(channel: dict) -> dict:
+    """Приводит известные каналы к общему ключу и названию (история сохраняется)."""
+    result = dict(channel)
+    spec = IPTV_CANONICAL_CHANNELS.get(_iptv_norm_name(result.get("name", "")))
+    if not spec:
+        return result
+    for key, value in spec.items():
+        if key == "name" or key == "group" or not result.get(key):
+            result[key] = value
+    return result
+
+
+def iptv_pick_primary(mirrors: list[dict]) -> dict:
+    """Основной источник канала: живой важнее непроверенного, затем мёртвый."""
+    if not mirrors:
+        return {}
+
+    def rank(item: dict) -> int:
+        alive = item.get("alive")
+        if alive is True:
+            return 0
+        if alive is None:
+            return 1
+        return 2
+
+    return min(mirrors, key=rank)
+
+
+def load_iptv_favorites(settings) -> set[str]:
+    raw = settings.value("iptv_favorites", "") if settings is not None else ""
+    if isinstance(raw, (list, tuple, set)):
+        return {str(item) for item in raw if item}
+    try:
+        data = json.loads(str(raw or ""))
+    except ValueError:
+        return set()
+    if not isinstance(data, list):
+        return set()
+    return {str(item) for item in data if item}
+
+
+def save_iptv_favorites(settings, keys) -> None:
+    if settings is None:
+        return
+    settings.setValue(
+        "iptv_favorites",
+        json.dumps(sorted({str(key) for key in keys if key}), ensure_ascii=False),
+    )
+
+
+def iptv_channels_to_songs(channels: list[dict]) -> list[Song]:
+    """Преобразует записи библиотеки в песни очереди IPTV (по одной на источник)."""
+    songs: list[Song] = []
+    for channel in channels or []:
+        url = str(channel.get("url") or "").strip()
+        if not url:
+            continue
+        songs.append(
+            Song(
+                video_id=f"tv:{url}",
+                title=str(channel.get("name") or "Канал"),
+                artists=str(channel.get("group") or "IPTV"),
+                source="radio",
+                source_url=url,
+                http_headers=[str(h) for h in (channel.get("headers") or [])],
+                tvg_id=str(channel.get("tvg_id") or ""),
+            )
+        )
+    return songs
 
 
 def iptv_channel_key(title: str, tvg_id: str = "") -> str:
@@ -11009,7 +11136,11 @@ def iptv_channel_key(title: str, tvg_id: str = "") -> str:
     tid = str(tvg_id or "").strip().casefold()
     if tid:
         return f"id:{tid}"
-    return "name:" + " ".join(str(title or "").casefold().split())
+    # известные каналы связываем по каноническому tvg-id даже без него в записи
+    spec = IPTV_CANONICAL_CHANNELS.get(_iptv_norm_name(title))
+    if spec and spec.get("tvg_id"):
+        return f"id:{spec['tvg_id']}"
+    return "name:" + _iptv_norm_name(title)
 
 
 def find_iptv_mirror(songs, current, tried_urls=()) -> Optional["Song"]:
@@ -11099,13 +11230,18 @@ def load_iptv_library() -> list[dict]:
     return [item for item in data if isinstance(item, dict) and item.get("url")]
 
 
-def save_iptv_library(channels: list[dict]) -> None:
-    try:
-        iptv_library_path().write_text(
-            json.dumps(channels, ensure_ascii=False), encoding="utf-8"
-        )
-    except OSError:
-        pass
+def save_iptv_library(channels: list[dict]) -> bool:
+    """Атомарно и под замком библиотеки: True только если файл записан целиком."""
+    path = iptv_library_path()
+    with _IPTV_LIBRARY_LOCK:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps(channels, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, path)
+            return True
+        except OSError:
+            return False
 
 
 def merge_iptv_library(
@@ -11118,7 +11254,8 @@ def merge_iptv_library(
         if url:
             merged[url] = dict(item)
     added = duplicates = 0
-    for item in incoming or []:
+    for raw_item in incoming or []:
+        item = canonicalize_iptv_channel(raw_item)
         url = str(item.get("url") or "").strip()
         if not url:
             continue
@@ -11136,6 +11273,8 @@ def merge_iptv_library(
                 "checked_at": str(item.get("checked_at") or ""),
                 "last_played": str(item.get("last_played") or ""),
             }
+            if item.get("probe_v") is not None:
+                merged[url]["probe_v"] = int(item.get("probe_v") or 0)
             added += 1
         else:
             duplicates += 1
@@ -11144,6 +11283,8 @@ def merge_iptv_library(
                     base[key] = str(item[key])
             if item.get("headers"):
                 base["headers"] = [str(h) for h in item["headers"]]
+            if item.get("probe_v") is not None:
+                base["probe_v"] = int(item.get("probe_v") or 0)
     channels = list(merged.values())[:limit]
     return channels, {
         "added": added,
@@ -11221,7 +11362,73 @@ def sort_iptv_channels(channels: list[dict]) -> list[dict]:
     return sorted(channels or [], key=key)
 
 
-_IPTV_LIBRARY_LOCK = threading.Lock()
+_IPTV_LIBRARY_LOCK = (
+    threading.RLock()
+)  # RLock: save_iptv_library зовут из locked-секций
+
+
+def load_iptv_builtin() -> tuple[str, list[dict]]:
+    """Проверенный набор каналов из подписки Триколор, встроенный в приложение."""
+    try:
+        data = json.loads(_asset_path(IPTV_BUILTIN_ASSET).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "", []
+    if not isinstance(data, dict):
+        return "", []
+    version = str(data.get("version") or "")
+    channels = [
+        {**item, "probe_v": PROBE_VERSION}
+        for item in (data.get("channels") or [])
+        if isinstance(item, dict) and item.get("url")
+    ]
+    return version, channels
+
+
+def ensure_iptv_builtin(settings) -> tuple[list[dict], int]:
+    """Один раз добавляет встроенные каналы Триколора и связывает старые записи.
+
+    Пользовательская библиотека, источники и история (last_played) сохраняются;
+    добавленные источники помечаются проверенными.
+    """
+    version, builtin = load_iptv_builtin()
+    if not version or not builtin:
+        return load_iptv_library(), 0
+    applied = ""
+    if settings is not None:
+        applied = str(settings.value("iptv_builtin_version", "") or "")
+    if applied == version:
+        return load_iptv_library(), 0
+    with _IPTV_LIBRARY_LOCK:
+        # ключи избранного мигрируем по старым именам до канонизации
+        fav_map: dict[str, str] = {}
+        existing: list[dict] = []
+        for item in load_iptv_library():
+            tid = str(item.get("tvg_id") or "").strip().casefold()
+            legacy_key = (
+                f"id:{tid}"
+                if tid
+                else "name:" + " ".join(str(item.get("name") or "").casefold().split())
+            )
+            canon = canonicalize_iptv_channel(item)
+            new_key = iptv_channel_key(
+                str(canon.get("name") or ""), str(canon.get("tvg_id") or "")
+            )
+            if legacy_key != new_key:
+                fav_map[legacy_key] = new_key
+            existing.append(canon)
+        if fav_map and settings is not None:
+            favorites = load_iptv_favorites(settings)
+            migrated = {fav_map.get(key, key) for key in favorites}
+            if migrated != favorites:
+                save_iptv_favorites(settings, migrated)
+        # лимит не должен отрезать встроенные каналы в конце списка
+        merged, stats = merge_iptv_library(
+            existing, builtin, limit=max(5000, len(existing) + len(builtin))
+        )
+        # версия - только после успешной записи, иначе сид потерян навсегда
+        if save_iptv_library(merged) and settings is not None:
+            settings.setValue("iptv_builtin_version", version)
+    return merged, int(stats.get("added") or 0)
 
 
 def save_iptv_check_results(
@@ -12086,7 +12293,7 @@ class IptvCheckWorker(QThread):
             if url and url not in seen:
                 seen.add(url)
                 self._targets.append((url, list(channel.get("headers") or [])))
-        self._targets = self._targets[:600]
+        # не обрезаем список: иначе каналы из конца библиотеки никогда не проверятся
 
     def stop(self) -> None:
         """Просит завершиться: диалог закрывается, ждать полной проверки не нужно."""
@@ -15657,6 +15864,8 @@ class LyricsScreen(QWidget):
     comments_requested = pyqtSignal(str)
     similar_chosen = pyqtSignal(object)  # Song из панели похожих (фулскрин)
     autoplay_changed = pyqtSignal(bool)
+    channel_step = pyqtSignal(int)  # IPTV: стрелки влево/вправо — соседний канал
+    iptv_requested = pyqtSignal()  # IPTV: открыть список каналов поверх видео
 
     def __init__(self, position_provider, parent=None) -> None:
         super().__init__(parent)
@@ -15680,6 +15889,7 @@ class LyricsScreen(QWidget):
         self._art_mode = False
         self._stream_source = False
         self._stream_live = False
+        self._iptv_mode = False
         self._stream_subtitle_path = ""
         self._comments_video_id = ""
         self._comments_loaded_for = ""
@@ -15757,6 +15967,10 @@ class LyricsScreen(QWidget):
         self._status_timer.setSingleShot(True)
         self._status_timer.setInterval(3000)
         self._status_timer.timeout.connect(self._auto_hide_status)
+        self._channel_osd_timer = QTimer(self)
+        self._channel_osd_timer.setSingleShot(True)
+        self._channel_osd_timer.setInterval(3500)
+        self._channel_osd_timer.timeout.connect(self.lbl_channel_osd.hide)
         self._speed = 1.0
 
     def _build_ui(self) -> None:
@@ -15858,6 +16072,14 @@ class LyricsScreen(QWidget):
         self.lbl_video_status.hide()
         self.lbl_video_status.setParent(self)
 
+        self.lbl_channel_osd = QLabel("", self)
+        self.lbl_channel_osd.setStyleSheet(
+            "color:#fff; background: rgba(18,18,20,0.82); border-radius: 10px;"
+            " padding: 8px 16px; font-size: 15px; font-weight: 700;"
+        )
+        self.lbl_channel_osd.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_channel_osd.hide()
+
         # элементы управления как на YouTube
         self.video_controls = QWidget()
         self.video_controls.setObjectName("videoControls")
@@ -15922,6 +16144,11 @@ class LyricsScreen(QWidget):
         self.btn_settings.setFixedSize(28, 24)
         self.btn_settings.setToolTip("Настройки видео: качество, скорость, субтитры")
         self.btn_settings.clicked.connect(self._show_video_menu)
+        self.btn_iptv_channels = QPushButton("ТВ")
+        self.btn_iptv_channels.setFixedSize(30, 24)
+        self.btn_iptv_channels.setToolTip("Список IPTV-каналов (T)")
+        self.btn_iptv_channels.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_iptv_channels.clicked.connect(self.iptv_requested.emit)
         self.btn_comments = QPushButton("")
         self.btn_comments.setCheckable(True)
         self.btn_comments.setFixedSize(28, 24)
@@ -15949,6 +16176,7 @@ class LyricsScreen(QWidget):
             self.btn_full,
             self.btn_autoplay,
             self.btn_settings,
+            self.btn_iptv_channels,
             self.btn_comments,
             self.btn_similar,
             self.btn_dialogue,
@@ -15985,6 +16213,7 @@ class LyricsScreen(QWidget):
         vc.addWidget(self.btn_comments)
         vc.addWidget(self.btn_similar)
         vc.addWidget(self.btn_dialogue)
+        vc.addWidget(self.btn_iptv_channels)
         vc.addWidget(self.btn_settings)
         vc.addWidget(self.btn_full)
         outer = QVBoxLayout(self.video_controls)
@@ -17434,6 +17663,7 @@ class LyricsScreen(QWidget):
         self.lbl_subtitle.hide()
         if not self._embedded:
             self.lbl_cover.show()
+        self.set_iptv_mode(False)
         self.set_video_status("")
         self._apply_mpv_subtitles()
         self._set_lyrics_overlay(False)
@@ -17444,6 +17674,28 @@ class LyricsScreen(QWidget):
             if update_size is not None:
                 update_size()
         self.video_stopped.emit()
+
+    def set_iptv_mode(self, enabled: bool) -> None:
+        """Включает/выключает управление IPTV: стрелки листают каналы."""
+        self._iptv_mode = bool(enabled)
+        if not self._iptv_mode:
+            self._channel_osd_timer.stop()
+            self.lbl_channel_osd.hide()
+
+    def show_channel_osd(self, title: str, subtitle: str = "") -> None:
+        """Показывает плашку с названием канала поверх видео."""
+        self.lbl_channel_osd.setText(
+            f"{title}  ·  {subtitle}" if subtitle else str(title)
+        )
+        self.lbl_channel_osd.adjustSize()
+        self.lbl_channel_osd.show()
+        self.lbl_channel_osd.raise_()
+        if self.video.isVisible():
+            self._layout_video_overlays()
+        else:
+            hint = self.lbl_channel_osd.sizeHint()
+            self.lbl_channel_osd.move(max(8, (self.width() - hint.width()) // 2), 28)
+        self._channel_osd_timer.start()
 
     def _fs_pause_for_transition(self) -> None:
         """Ставим mpv на паузу перед resize в/из fullscreen.
@@ -17930,6 +18182,17 @@ class LyricsScreen(QWidget):
             16,
         )
         self.lbl_video_status.raise_()
+        if self.lbl_channel_osd.isVisible():
+            hint = self.lbl_channel_osd.sizeHint()
+            osd_w = max(120, min(video.width() - 2 * margin, hint.width()))
+            osd_h = max(28, hint.height())
+            self.lbl_channel_osd.setGeometry(
+                video.x() + max(margin, (video.width() - osd_w) // 2),
+                video.y() + 30,
+                osd_w,
+                osd_h,
+            )
+            self.lbl_channel_osd.raise_()
         if self._lyrics_overlay and self.list_lyrics.isVisible():
             height = max(80, min(int(video.height() * 0.26), 150))
             self.list_lyrics.setGeometry(
@@ -18178,6 +18441,28 @@ class LyricsScreen(QWidget):
         QTimer.singleShot(600, self._fs_resume_after_transition)
 
     def eventFilter(self, obj, event) -> bool:  # type: ignore[override]
+        # в IPTV-режиме стрелки листают каналы, даже если фокус у слайдера:
+        # QSlider сам съедает Left/Right, и keyPressEvent экрана их не видит
+        if (
+            obj in (self.slider_pos, self.slider_vol)
+            and event.type() == QEvent.Type.KeyPress
+            and self._video_active
+            and self._iptv_mode
+            and not (
+                event.modifiers()
+                & (
+                    Qt.KeyboardModifier.ControlModifier
+                    | Qt.KeyboardModifier.AltModifier
+                    | Qt.KeyboardModifier.MetaModifier
+                )
+            )
+        ):
+            if event.key() == Qt.Key.Key_Left:
+                self.channel_step.emit(-1)
+                return True
+            if event.key() == Qt.Key.Key_Right:
+                self.channel_step.emit(1)
+                return True
         if (
             obj is self.slider_pos
             and event.type() == QEvent.Type.MouseButtonPress
@@ -18222,6 +18507,22 @@ class LyricsScreen(QWidget):
         if key == Qt.Key.Key_Escape and self.window().isFullScreen():
             self._exit_fullscreen()
             return
+        if self._video_active and self._iptv_mode:
+            if event.modifiers() & (
+                Qt.KeyboardModifier.ControlModifier
+                | Qt.KeyboardModifier.AltModifier
+                | Qt.KeyboardModifier.MetaModifier
+            ):
+                pass  # Ctrl/Alt/Meta+клавиша - не наши жесты
+            elif key == Qt.Key.Key_Left:
+                self.channel_step.emit(-1)
+                return
+            elif key == Qt.Key.Key_Right:
+                self.channel_step.emit(1)
+                return
+            elif _is_physical_letter(event, "T"):
+                self.iptv_requested.emit()
+                return
         if self._video_active and self._player is not None:
             if _is_physical_letter(event, "A"):
                 self._toggle_autocrop()
@@ -18677,10 +18978,11 @@ class IptvDialog(QDialog):
         super().__init__(parent)
         self.settings = settings
         self._channels: list[dict] = []
+        self._favorites: set[str] = set()
         self._source = ""
         self._workers: list[IptvLoadWorker] = []
         self.setWindowTitle("IPTV каналы")
-        self.resize(560, 540)
+        self.resize(700, 580)
         lay = QVBoxLayout(self)
 
         source_row = QHBoxLayout()
@@ -18713,9 +19015,15 @@ class IptvDialog(QDialog):
         lay.addLayout(saved_row)
 
         self.ed_search = QLineEdit()
-        self.ed_search.setPlaceholderText("Фильтр по названию или группе…")
+        self.ed_search.setPlaceholderText("Поиск по названию канала…")
+        self.ed_search.setClearButtonEnabled(True)
+        self.ed_search.setToolTip(
+            "Поиск по имени канала (Ctrl+F). Можно несколько слов."
+        )
         self.ed_search.textChanged.connect(self._fill_list)
         lay.addWidget(self.ed_search)
+        search_shortcut = QShortcut(QKeySequence("Ctrl+F"), self)
+        search_shortcut.activated.connect(self._focus_search)
 
         filter_row = QHBoxLayout()
         self.cmb_group = QComboBox()
@@ -18723,12 +19031,20 @@ class IptvDialog(QDialog):
         self.cmb_group.currentIndexChanged.connect(self._fill_list)
         self.chk_dead = QCheckBox("Показывать без сигнала")
         self.chk_dead.toggled.connect(self._fill_list)
+        self.btn_fav = QPushButton("☆ В избранное")
+        self.btn_fav.setCheckable(True)
+        self.btn_fav.setToolTip("Закрепить канал в избранном (★)")
+        self.btn_fav.clicked.connect(self._toggle_favorite)
         filter_row.addWidget(self.cmb_group, 1)
         filter_row.addWidget(self.chk_dead)
+        filter_row.addWidget(self.btn_fav)
         lay.addLayout(filter_row)
 
         self.list = QListWidget()
         self.list.itemDoubleClicked.connect(self._play_item)
+        self.list.currentItemChanged.connect(
+            lambda current, _previous: self._sync_fav_button(current)
+        )
         lay.addWidget(self.list, 1)
 
         bottom = QHBoxLayout()
@@ -18739,6 +19055,11 @@ class IptvDialog(QDialog):
             "Фоновая проверка: жив ли каждый канал (первые килобайты потока)"
         )
         self.btn_check.clicked.connect(lambda: self._check_channels())
+        self.btn_check_sel = QPushButton("Проверить выбранный")
+        self.btn_check_sel.setToolTip(
+            "Быстро проверить все источники (зеркала) выбранного канала"
+        )
+        self.btn_check_sel.clicked.connect(self._check_selected)
         self.btn_clean = QPushButton("Удалить без сигнала")
         self.btn_clean.setToolTip("Убрать из библиотеки каналы, не прошедшие проверку")
         self.btn_clean.clicked.connect(self._remove_dead)
@@ -18748,15 +19069,33 @@ class IptvDialog(QDialog):
         close.clicked.connect(self.reject)
         bottom.addWidget(self.lbl_info, 1)
         bottom.addWidget(self.btn_clean)
+        bottom.addWidget(self.btn_check_sel)
         bottom.addWidget(self.btn_check)
         bottom.addWidget(play)
         bottom.addWidget(close)
         lay.addLayout(bottom)
+        self._sync_fav_button(None)
         self._refresh_saved()
         self._load_cache()
 
     def channels(self) -> list[dict]:
         return list(self._channels)
+
+    def _focus_search(self) -> None:
+        self.ed_search.setFocus()
+        self.ed_search.selectAll()
+
+    def playable_channels(self) -> list[dict]:
+        """Основной источник каждого видимого канала (в порядке списка)."""
+        result: list[dict] = []
+        by_url = {str(c.get("url") or ""): c for c in self._channels}
+        for index in range(self.list.count()):
+            item = self.list.item(index)
+            url = str(item.data(Qt.ItemDataRole.UserRole) or "")
+            channel = by_url.get(url)
+            if channel is not None:
+                result.append(dict(channel))
+        return result
 
     def _saved_playlists(self) -> list[dict]:
         raw = str(self.settings.value("iptv_playlists", "") or "")
@@ -18843,16 +19182,25 @@ class IptvDialog(QDialog):
                 )
                 if self._channels:
                     save_iptv_library(self._channels)
+        self._channels, _seeded = ensure_iptv_builtin(self.settings)
+        self._favorites = load_iptv_favorites(self.settings)
         self._refresh_group_filter()
         self._fill_list()
         # автосканирование убрано: проверка каналов — только по кнопке,
         # иначе диалог при открытии сразу уходит в долгое сканирование
 
-    def reject(self) -> None:
+    def _stop_check_worker(self) -> None:
         worker = getattr(self, "_check_worker", None)
         if worker is not None and worker.isRunning():
             worker.stop()
             worker.wait(3000)
+
+    def done(self, result) -> None:  # accept() и reject() идут через done()
+        self._stop_check_worker()
+        super().done(result)
+
+    def reject(self) -> None:
+        self._stop_check_worker()
         super().reject()
 
     def _save_cache(self, source: str) -> None:
@@ -18868,6 +19216,8 @@ class IptvDialog(QDialog):
         self.cmb_group.blockSignals(True)
         self.cmb_group.clear()
         self.cmb_group.addItem("Все жанры", "")
+        self.cmb_group.addItem("★ Избранное", "__fav__")
+        self.cmb_group.addItem("🕘 Недавние", "__recent__")
         for group in groups:
             self.cmb_group.addItem(group, group)
         self.cmb_group.setCurrentIndex(max(0, self.cmb_group.findData(current)))
@@ -18918,42 +19268,59 @@ class IptvDialog(QDialog):
                 "(кнопка «Проверить каналы»)"
             )
 
-    def _fill_list(self) -> None:
-        query = self.ed_search.text().strip().lower()
+    def _item_base_text(self, primary: dict, items: list[dict]) -> str:
+        name = str(primary.get("name") or "")
+        group = str(primary.get("group") or "")
+        text = name + (f"  ·  {group}" if group else "")
+        if len(items) > 1:
+            text += f"  ·  {len(items)} ист."
+        if primary.get("alive") is False:
+            text += "  ·  нет сигнала"
+        elif primary.get("alive") is True:
+            stamp = str(primary.get("checked_at") or "")
+            short = stamp[11:16] if len(stamp) >= 16 else stamp
+            if short:
+                text += f"  ·  живой {short}"
+        return text
+
+    def _fill_list(self, *_args) -> None:
+        query = self.ed_search.text().strip()
         group_filter = str(self.cmb_group.currentData() or "")
         show_dead = self.chk_dead.isChecked()
+        recent_keys = {
+            iptv_channel_key(
+                str(channel.get("name") or ""), str(channel.get("tvg_id") or "")
+            )
+            for channel in self._channels
+            if str(channel.get("last_played") or "")
+        }
         grouped: dict[str, list[dict]] = {}
         for channel in sort_iptv_channels(self._channels):
             name = str(channel.get("name") or "")
             group = str(channel.get("group") or "")
-            if group_filter and group != group_filter:
+            key = iptv_channel_key(name, str(channel.get("tvg_id") or ""))
+            if group_filter == "__fav__":
+                if key not in self._favorites:
+                    continue
+            elif group_filter == "__recent__":
+                if key not in recent_keys:
+                    continue
+            elif group_filter and group != group_filter:
                 continue
-            if not show_dead and channel.get("alive") is False:
+            if query and not iptv_name_matches(name, query):
                 continue
-            if query and query not in name.lower() and query not in group.lower():
-                continue
-            grouped.setdefault(
-                iptv_channel_key(name, str(channel.get("tvg_id") or "")), []
-            ).append(channel)
+            grouped.setdefault(key, []).append(channel)
         self.list.clear()
         shown = 0
-        for items in grouped.values():
+        for key, items in grouped.items():
             if shown >= IPTV_SHOW_LIMIT:
                 break
-            primary = next((c for c in items if c.get("alive") is not False), items[0])
-            name = str(primary.get("name") or "")
-            group = str(primary.get("group") or "")
-            text = name + (f"  ·  {group}" if group else "")
-            if len(items) > 1:
-                text += f"  ·  {len(items)} ист."
-            if primary.get("alive") is False:
-                text += "  ·  нет сигнала"
-            elif primary.get("alive") is True:
-                stamp = str(primary.get("checked_at") or "")
-                short = stamp[11:16] if len(stamp) >= 16 else stamp
-                if short:
-                    text += f"  ·  живой {short}"
-            item = QListWidgetItem(text)
+            primary = iptv_pick_primary(items)
+            if primary.get("alive") is False and not show_dead:
+                continue
+            base_text = self._item_base_text(primary, items)
+            star = key in self._favorites
+            item = QListWidgetItem(("★ " if star else "") + base_text)
             if primary.get("alive") is False:
                 item.setForeground(QColor("#70707d"))
             item.setData(Qt.ItemDataRole.UserRole, primary.get("url"))
@@ -18961,14 +19328,25 @@ class IptvDialog(QDialog):
                 Qt.ItemDataRole.UserRole + 1, list(primary.get("headers") or [])
             )
             item.setData(Qt.ItemDataRole.UserRole + 2, str(primary.get("tvg_id") or ""))
+            item.setData(Qt.ItemDataRole.UserRole + 3, key)
+            item.setData(Qt.ItemDataRole.UserRole + 4, str(primary.get("group") or ""))
+            item.setData(Qt.ItemDataRole.UserRole + 5, str(primary.get("name") or ""))
+            item.setData(Qt.ItemDataRole.UserRole + 6, base_text)
             self.list.addItem(item)
             shown += 1
+        if self.list.count() and self.list.currentRow() < 0:
+            self.list.setCurrentRow(0)
+        else:
+            self._sync_fav_button(self.list.currentItem())
         total = len(self._channels)
         if not total:
             self.lbl_info.setText("Библиотека пуста: загрузите M3U")
             return
         alive = sum(1 for c in self._channels if c.get("alive") is True)
         dead = sum(1 for c in self._channels if c.get("alive") is False)
+        if shown == 0 and (query or group_filter):
+            self.lbl_info.setText(f"Ничего не найдено · в библиотеке {total} каналов")
+            return
         text = f"Библиотека: {total}"
         if alive:
             text += f" · живых {alive}"
@@ -18977,6 +19355,38 @@ class IptvDialog(QDialog):
         if shown != total:
             text += f" · показано {shown}"
         self.lbl_info.setText(text)
+
+    def _sync_fav_button(self, item=None) -> None:
+        key = str(item.data(Qt.ItemDataRole.UserRole + 3) or "") if item else ""
+        favorite = bool(key and key in self._favorites)
+        self.btn_fav.blockSignals(True)
+        self.btn_fav.setEnabled(bool(key))
+        self.btn_fav.setChecked(favorite)
+        self.btn_fav.setText("★ В избранном" if favorite else "☆ В избранное")
+        self.btn_fav.blockSignals(False)
+
+    def _toggle_favorite(self) -> None:
+        item = self.list.currentItem()
+        if item is None:
+            return
+        key = str(item.data(Qt.ItemDataRole.UserRole + 3) or "")
+        if not key:
+            return
+        if key in self._favorites:
+            self._favorites.discard(key)
+        else:
+            self._favorites.add(key)
+        save_iptv_favorites(self.settings, self._favorites)
+        group_filter = str(self.cmb_group.currentData() or "")
+        if group_filter == "__fav__":
+            self._fill_list()
+            return
+        base_text = str(item.data(Qt.ItemDataRole.UserRole + 6) or "")
+        if not base_text:
+            base_text = item.text().lstrip("★ ").strip()
+            item.setData(Qt.ItemDataRole.UserRole + 6, base_text)
+        item.setText(("★ " if key in self._favorites else "") + base_text)
+        self._sync_fav_button(item)
 
     def _play_item(self, item) -> None:
         if item is None:
@@ -18991,16 +19401,50 @@ class IptvDialog(QDialog):
             if str(channel.get("url") or "") == url:
                 channel["last_played"] = stamp
                 break
-        save_iptv_library(self._channels)
+        # пишем поверх свежей копии с диска, а не устаревшей памяти диалога:
+        # иначе воскрешаем удалённые проверкой каналы и теряем их статусы
+        fresh = load_iptv_library()
+        stamped = False
+        for channel in fresh:
+            if str(channel.get("url") or "") == url:
+                channel["last_played"] = stamp
+                stamped = True
+                break
+        save_iptv_library(fresh if stamped else self._channels)
         headers = item.data(Qt.ItemDataRole.UserRole + 1) or []
         tvg_id = str(item.data(Qt.ItemDataRole.UserRole + 2) or "")
+        name = str(item.data(Qt.ItemDataRole.UserRole + 5) or "")
+        if not name:
+            name = item.text().lstrip("★ ").split("  ·  ")[0]
         self.channel_selected.emit(
-            item.text().split("  ·  ")[0],
+            name,
             url,
             [str(h) for h in headers],
             tvg_id,
         )
         self.accept()
+
+    def _check_selected(self) -> None:
+        """Проверяет все зеркала выбранного канала (быстро и без всей библиотеки)."""
+        item = self.list.currentItem()
+        if item is None:
+            self.lbl_info.setText("Выберите канал для проверки")
+            return
+        key = str(item.data(Qt.ItemDataRole.UserRole + 3) or "")
+        if not key:
+            return
+        targets = [
+            channel
+            for channel in self._channels
+            if iptv_channel_key(
+                str(channel.get("name") or ""), str(channel.get("tvg_id") or "")
+            )
+            == key
+        ]
+        if not targets:
+            self.lbl_info.setText("Канал не найден в библиотеке")
+            return
+        self._check_channels(targets)
 
     def _remove_dead(self) -> None:
         """Убирает из библиотеки каналы, помеченные как без сигнала."""
@@ -19026,8 +19470,12 @@ class IptvDialog(QDialog):
             getattr(self, "_check_worker", None) is not None
             and self._check_worker.isRunning()
         ):
+            self.lbl_info.setText("Проверка уже идёт…")
             return
         self.btn_check.setEnabled(False)
+        btn_sel = getattr(self, "btn_check_sel", None)
+        if btn_sel is not None:
+            btn_sel.setEnabled(False)
         self._check_before = len(self._channels)
         worker = IptvCheckWorker(targets)
         self._check_worker = worker
@@ -19046,6 +19494,9 @@ class IptvDialog(QDialog):
         before = getattr(self, "_check_before", len(self._channels))
         removed = max(0, before - len(self._channels))
         self.btn_check.setEnabled(True)
+        btn_sel = getattr(self, "btn_check_sel", None)
+        if btn_sel is not None:
+            btn_sel.setEnabled(True)
         self._refresh_group_filter()
         self._fill_list()
         alive_count = sum(1 for c in self._channels if c.get("alive") is True)
@@ -20724,9 +21175,11 @@ class MusicWidget(QMainWindow):
         self._resume_position_ms = 0
         # локальные папки: следующие/предыдущие идут только из выбранной папки
         self._iptv_queue: list[Song] = []
+        self._iptv_mirrors: list[Song] = []
         self._iptv_index = 0
         self._iptv_current_url = ""
         self._iptv_tried: set[str] = set()
+        self._iptv_dialog_open = False
         self._dl_retry_tried: set[str] = set()
         self._direct_fallback_tried: set[str] = set()
         try:
@@ -21030,6 +21483,8 @@ class MusicWidget(QMainWindow):
         )
         self._lyrics_screen.comments_requested.connect(self._on_comments_requested)
         self._lyrics_screen.stream_retry.connect(self._on_video_stream_retry)
+        self._lyrics_screen.channel_step.connect(self._iptv_step)
+        self._lyrics_screen.iptv_requested.connect(self._open_iptv)
         self._lyrics_screen.governor_overloaded.connect(
             lambda: self._auto_quality_step_down()
         )
@@ -22536,31 +22991,74 @@ class MusicWidget(QMainWindow):
             self.home_list.add_song(song)
 
     def _open_iptv(self) -> None:
-        dialog = IptvDialog(self.settings, self)
-        dialog.channel_selected.connect(self._play_iptv_channel)
-        dialog.exec()
-        channels = dialog.channels()
-        self._iptv_queue = [
-            Song(
-                video_id=f"tv:{ch.get('url')}",
-                title=str(ch.get("name") or "Канал"),
-                artists=str(ch.get("group") or "IPTV"),
-                source="radio",
-                source_url=str(ch.get("url")),
-                http_headers=list(ch.get("headers") or []),
-                tvg_id=str(ch.get("tvg_id") or ""),
+        if getattr(self, "_iptv_dialog_open", False):
+            return
+        self._iptv_dialog_open = True
+        played = False
+        try:
+            dialog = IptvDialog(self.settings, self)
+            dialog.channel_selected.connect(self._play_iptv_channel)
+            # Accepted приходит только из _play_item: отмена не трогает очередь
+            played = dialog.exec() == int(QDialog.DialogCode.Accepted)
+            # все зеркала нужны для переподключения, а очередь стрелок —
+            # только видимые (отфильтрованные) каналы по одному на канал
+            self._iptv_mirrors = iptv_channels_to_songs(dialog.channels())
+            if played:
+                new_queue = iptv_channels_to_songs(dialog.playable_channels())
+                if new_queue:
+                    self._iptv_queue = new_queue
+                elif not self._iptv_queue:
+                    self._iptv_queue = self._iptv_primary_queue(dialog.channels())
+            elif not self._iptv_queue:
+                self._iptv_queue = self._iptv_primary_queue(dialog.channels())
+        finally:
+            self._iptv_dialog_open = False
+        if not played:
+            return
+        current = self.current_song
+        if (
+            current is None
+            or not current.video_id.startswith("tv:")
+            or not self._iptv_queue
+        ):
+            return
+        index = self._iptv_index_for(current.title, current.tvg_id, current.source_url)
+        if index < 0:
+            return
+        self._iptv_index = index
+        screen = self._lyrics_screen
+        if screen is not None:
+            entry = self._iptv_queue[index]
+            screen.show_channel_osd(
+                entry.title, f"IPTV · {index + 1} / {len(self._iptv_queue)}"
             )
-            for ch in channels
-            if ch.get("url")
-        ]
-        self._iptv_index = next(
-            (
-                index
-                for index, song in enumerate(self._iptv_queue)
-                if song.source_url == self._iptv_current_url
-            ),
-            0,
-        )
+
+    def _iptv_index_for(self, title: str, tvg_id: str, url: str) -> int:
+        """Позиция канала в очереди: сначала по точному URL, затем по ключу канала.
+
+        Рабочий источник может быть зеркалом, которого нет в очереди
+        (там по одному основному URL на канал) - позиция всё равно та же.
+        """
+        queue = getattr(self, "_iptv_queue", []) or []
+        for index, song in enumerate(queue):
+            if url and song.source_url == url:
+                return index
+        key = iptv_channel_key(title, tvg_id)
+        for index, song in enumerate(queue):
+            if iptv_channel_key(song.title, getattr(song, "tvg_id", "")) == key:
+                return index
+        return -1
+
+    def _iptv_primary_queue(self, channels: list[dict]) -> list[Song]:
+        """Очередь из всех каналов по одному основному источнику на канал."""
+        groups: dict[str, list[dict]] = {}
+        for channel in channels or []:
+            key = iptv_channel_key(
+                str(channel.get("name") or ""), str(channel.get("tvg_id") or "")
+            )
+            groups.setdefault(key, []).append(channel)
+        primaries = [iptv_pick_primary(items) for items in groups.values()]
+        return iptv_channels_to_songs([p for p in primaries if p])
 
     def _play_iptv_channel(
         self,
@@ -22576,7 +23074,11 @@ class MusicWidget(QMainWindow):
         key = iptv_channel_key(name, tvg_id)
         working = getattr(self, "_iptv_working", {}).get(key, "")
         if working and working != url:
-            for known in [*self._iptv_queue, *self._play_history]:
+            for known in [
+                *getattr(self, "_iptv_mirrors", []),
+                *self._iptv_queue,
+                *self._play_history,
+            ]:
                 if (
                     str(getattr(known, "source_url", "") or "") == working
                     and iptv_channel_key(known.title, getattr(known, "tvg_id", ""))
@@ -22603,6 +23105,20 @@ class MusicWidget(QMainWindow):
             tvg_id=str(tvg_id or ""),
         )
         self._play_url_media(song, url, None, header_list)
+        screen = self._lyrics_screen
+        if screen is not None:
+            queue = getattr(self, "_iptv_queue", [])
+            # рабочий источник может отличаться от основного URL очереди:
+            # позицию ищем по ключу канала, а не только по точному URL
+            index = self._iptv_index_for(name, tvg_id, url)
+            if index >= 0:
+                self._iptv_index = index
+                subtitle = f"IPTV · {index + 1} / {len(queue)}"
+            else:
+                subtitle = "IPTV"
+            show_osd = getattr(screen, "show_channel_osd", None)
+            if callable(show_osd):
+                show_osd(name, subtitle)
         if song.video_id.startswith("tv:"):
             QTimer.singleShot(6000, lambda s=song: self._note_iptv_working(s))
 
@@ -22884,11 +23400,26 @@ class MusicWidget(QMainWindow):
             ):
                 self._cycle_theme()
                 return True
-            # T не отбираем только у текстовых полей: театр работает и с видео
-            if not isinstance(focus, (QLineEdit, QTextEdit)) and _is_physical_letter(
-                event, "T"
-            ):
-                self._toggle_theater()
+            # T не отбираем у полей ввода и с модификаторами: театр работает и с видео
+            t_blocked = isinstance(
+                focus, (QLineEdit, QComboBox, QDoubleSpinBox, QTextEdit)
+            ) or bool(
+                mods
+                & (
+                    Qt.KeyboardModifier.ControlModifier
+                    | Qt.KeyboardModifier.AltModifier
+                    | Qt.KeyboardModifier.MetaModifier
+                )
+            )
+            if not t_blocked and _is_physical_letter(event, "T"):
+                if (
+                    self._video_active
+                    and self.current_song is not None
+                    and self.current_song.video_id.startswith("tv:")
+                ):
+                    self._open_iptv()
+                else:
+                    self._toggle_theater()
                 return True
             # F как T: глобально через фильтр главного окна, а не только
             # когда фокус на видео-экране (иначе клавиша мертва до клика по видео)
@@ -23071,6 +23602,7 @@ class MusicWidget(QMainWindow):
                 headers,
                 live=song.source == "radio",
             )
+            self._lyrics_screen.set_iptv_mode(song.video_id.startswith("tv:"))
             self._apply_resume_to_screen()  # длинная запись — с сохранённой секунды
             if audio_url:
                 self._prefetch_alt_audio(song, audio_url)
@@ -23802,6 +24334,7 @@ class MusicWidget(QMainWindow):
             ]
             if tv_songs:
                 self._iptv_queue = tv_songs
+                self._iptv_mirrors = list(tv_songs)
                 self._iptv_index = next(
                     (
                         i
@@ -26232,7 +26765,9 @@ class MusicWidget(QMainWindow):
             return False
         tried = getattr(self, "_iptv_tried", set())
         tried.add(str(song.source_url or ""))
-        mirror = find_iptv_mirror(self._iptv_queue, song, tried)
+        mirror = find_iptv_mirror(getattr(self, "_iptv_mirrors", []), song, tried)
+        if mirror is None:
+            mirror = find_iptv_mirror(self._iptv_queue, song, tried)
         if mirror is None:
             # очередь могла не собраться (канал из истории): ищем там
             mirror = find_iptv_mirror(self._play_history, song, tried)
