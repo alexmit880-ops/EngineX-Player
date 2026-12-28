@@ -6856,3 +6856,148 @@ def test_ryd_worker_result_roundtrip():
     )
     w._drain_ryd()
     assert w.lbl_now_album._text == "My Album · Дизлайки: 12.3 тыс."
+
+
+# --- губернатор без интерполяции, «Плавность», HLS-позиция/заголовки, TLS ---
+
+
+def test_governor_actions_without_interpolation() -> None:
+    """Интерполяция выключена: нет холостой ступени, сразу шейдеры/vf."""
+    assert main.governor_actions(0, False) == {
+        "interpolation_off": True,
+        "shaders_off": False,
+        "bilinear": False,
+    }
+    assert main.governor_actions(1, False)["shaders_off"] is True
+    assert main.governor_actions(1, False)["bilinear"] is False
+    assert main.governor_actions(2, False)["bilinear"] is True
+    # с включённой интерполяцией прежняя раскладка ступеней
+    assert main.governor_actions(1, True) == {
+        "interpolation_off": True,
+        "shaders_off": False,
+        "bilinear": False,
+    }
+    assert main.governor_actions(2, True)["shaders_off"] is True
+    assert main.governor_actions(3, True)["bilinear"] is True
+
+
+def test_smooth_interp_defaults_off_and_local_only() -> None:
+    """«Плавность» по умолчанию выключена и действует только на локальных файлах."""
+
+    class FakeSettings:
+        def __init__(self) -> None:
+            self.data: dict = {}
+
+        def value(self, key, default=None):
+            return self.data.get(key, default)
+
+        def setValue(self, key, value) -> None:
+            self.data[key] = value
+
+    settings = FakeSettings()
+    assert main.smooth_interp_enabled(settings) is False
+    assert main.set_smooth_interp_enabled(True, settings) is True
+    assert main.smooth_interp_enabled(settings) is True
+    assert main.smooth_interp_value(True, is_stream=False) == "yes"
+    assert main.smooth_interp_value(True, is_stream=True) == "no"
+    assert main.smooth_interp_value(False, is_stream=False) == "no"
+
+
+def test_engine_load_start_option() -> None:
+    """Смена качества HLS: loadfile получает опцию start с запомненной позицией."""
+    from PyQt6.QtCore import QObject
+
+    engine = main.MpvEngine.__new__(main.MpvEngine)
+    QObject.__init__(engine)
+    sent: list = []
+    engine._send = lambda command, request_id=None: sent.append((command, request_id))
+    engine._custom_ua = False
+    engine._default_user_agent = ""
+    engine._custom_referrer = False
+    engine._default_referrer = ""
+    engine.load("http://x/vod.m3u8", start=123.5)
+    loadfile = [cmd for cmd, _ in sent if cmd[0] == "loadfile"]
+    assert loadfile and loadfile[-1] == [
+        "loadfile",
+        "http://x/vod.m3u8",
+        "replace",
+        {"start": "123.500"},
+    ]
+    sent.clear()
+    engine.load("http://x/vod.m3u8")
+    loadfile = [cmd for cmd, _ in sent if cmd[0] == "loadfile"]
+    assert loadfile[-1] == ["loadfile", "http://x/vod.m3u8", "replace"]
+
+
+def test_fetch_hls_variants_uses_stream_headers(monkeypatch) -> None:
+    """Мастер-плейлист запрашивается с теми же User-Agent/Referer, что и поток."""
+    captured: dict = {}
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, _size):
+            return b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nv.m3u8\n"
+
+    def fake_urlopen(request, timeout=0):
+        captured["headers"] = {k.lower(): v for k, v in request.header_items()}
+        return FakeResponse()
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    variants = main._fetch_hls_variants(
+        "https://cdn.example.com/master.m3u8",
+        ["User-Agent: MyPlayer/1.0", "Referer: https://site.example/watch"],
+    )
+    assert variants and variants[0]["bandwidth"] == 800000
+    assert captured["headers"].get("user-agent") == "MyPlayer/1.0"
+    assert captured["headers"].get("referer") == "https://site.example/watch"
+    assert main._header_value(["Referer: https://a/b"], "User-Agent") == ""
+
+
+def test_iptv_tls_bad_hosts_and_bypass(monkeypatch) -> None:
+    """Помечаются только хосты с битым сертификатом; bypass - лишь одобренные пользователем."""
+    statuses = {
+        ("bad.example", 443): "cert",
+        ("ok.example", 443): "ok",
+        ("dead.example", 443): "other",
+    }
+    monkeypatch.setattr(
+        main,
+        "_tls_handshake_status",
+        lambda host, port, timeout=4.0: statuses.get((host, port), "other"),
+    )
+    bad = main.iptv_tls_cert_bad_hosts(
+        [
+            "https://bad.example/a.m3u8",
+            "https://bad.example/b.m3u8",
+            "https://ok.example/c.m3u8",
+            "https://dead.example/d.m3u8",
+            "http://bad.example/plain.m3u8",
+        ]
+    )
+    assert bad == {"bad.example"}
+
+    class FakeSettings:
+        def __init__(self) -> None:
+            self.data: dict = {}
+
+        def value(self, key, default=None):
+            return self.data.get(key, default)
+
+        def setValue(self, key, value) -> None:
+            self.data[key] = value
+
+    settings = FakeSettings()
+    url = "https://bad.example/a.m3u8"
+    assert main._tls_bypass_allowed(url, settings) is False
+    main._store_iptv_tls_hosts_setting(settings, "iptv_tls_bad_hosts", bad)
+    assert main._tls_bypass_allowed(url, settings) is False  # ещё не одобрен
+    main._store_iptv_tls_hosts_setting(
+        settings, "iptv_tls_approved_hosts", {"BAD.example"}
+    )
+    assert main._tls_bypass_allowed(url, settings) is True
+    assert main._tls_bypass_allowed("https://ok.example/c.m3u8", settings) is False

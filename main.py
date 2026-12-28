@@ -6244,7 +6244,8 @@ def governor_decide(
 
     Шаг вверх - сразу при доле > 3% (окно от 100 кадров), шаг вниз -
     после трёх подряд здоровых окон (доля < 0,5%): без дёрганий туда-сюда.
-    Ступени: 1 - без интерполяции, 2 - без шейдеров, 3 - лёгкое масштабирование.
+    Что упрощает ступень - governor_actions (ступень интерполяции есть,
+    только когда интерполяция вообще включена).
     """
     step = max(0, min(GOVERNOR_MAX_STEP, int(step)))
     if frames_delta < 100:
@@ -6258,6 +6259,26 @@ def governor_decide(
             return step - 1, 0
         return step, streak
     return step, healthy_streak
+
+
+def governor_actions(step: int, interp_enabled: bool) -> dict:
+    """Что упрощает ступень регулятора.
+
+    С включённой интерполяцией: 1 - без интерполяции, 2 - без шейдеров/vf,
+    3 - bilinear. Без неё ступени интерполяции нет: 1 - без шейдеров/vf, 2+ - bilinear.
+    """
+    step = int(step or 0)
+    if interp_enabled:
+        return {
+            "interpolation_off": step >= 1,
+            "shaders_off": step >= 2,
+            "bilinear": step >= 3,
+        }
+    return {
+        "interpolation_off": True,
+        "shaders_off": step >= 1,
+        "bilinear": step >= 2,
+    }
 
 
 QUALITY_LADDER = ("Максимум", "1080p", "720p", "480p", "360p")
@@ -6290,6 +6311,25 @@ def set_auto_quality_downgrade_enabled(enabled: bool, settings=None) -> bool:
         settings = QSettings("SubQ", "YouTubeMusicWidget")
     settings.setValue("auto_quality_downgrade", "true" if enabled else "false")
     return bool(enabled)
+
+
+def smooth_interp_enabled(settings=None) -> bool:
+    """«Плавность» (интерполяция кадров mpv): по умолчанию выключена."""
+    if settings is None:
+        settings = QSettings("SubQ", "YouTubeMusicWidget")
+    return str(settings.value("smooth_interp", "false") or "false").lower() == "true"
+
+
+def set_smooth_interp_enabled(enabled: bool, settings=None) -> bool:
+    if settings is None:
+        settings = QSettings("SubQ", "YouTubeMusicWidget")
+    settings.setValue("smooth_interp", "true" if enabled else "false")
+    return bool(enabled)
+
+
+def smooth_interp_value(enabled: bool, is_stream: bool) -> str:
+    """Интерполяция - только для локальных файлов (у потоков video-sync=audio)."""
+    return "yes" if enabled and not is_stream else "no"
 
 
 def should_auto_downgrade_quality(
@@ -8237,20 +8277,36 @@ def parse_hls_variants(text: str, base_url: str) -> list[dict]:
     return variants
 
 
-def _fetch_hls_variants(url: str) -> list[dict]:
-    """Мастер-плейлист по сети; любые сбои — пустой список (меню качества HLS не покажется)."""
+def _header_value(headers, name: str) -> str:
+    """Значение заголовка (без имени) из списка вида 'Name: value'; пусто, если нет."""
+    prefix = name.lower() + ":"
+    for header in headers or []:
+        text = str(header)
+        if text.lower().startswith(prefix):
+            return text.split(":", 1)[1].strip()
+    return ""
+
+
+def _fetch_hls_variants(url: str, headers=None) -> list[dict]:
+    """Мастер-плейлист по сети; любые сбои — пустой список (меню качества HLS не покажется).
+
+    Запрашивается с теми же User-Agent/Referer, что и сам поток (headers загрузки):
+    провайдеры часто отдают плейлист только «своему» клиенту.
+    """
     import urllib.request
 
-    try:
-        request = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 Chrome/120 Safari/537.36"
-                )
-            },
+    request_headers = {
+        "User-Agent": _header_value(headers, "User-Agent")
+        or (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 Chrome/120 Safari/537.36"
         )
+    }
+    referer = _header_value(headers, "Referer") or _header_value(headers, "Referrer")
+    if referer:
+        request_headers["Referer"] = referer
+    try:
+        request = urllib.request.Request(url, headers=request_headers)
         with urllib.request.urlopen(request, timeout=8) as response:
             text = response.read(1048576).decode("utf-8", "ignore")
         if "#EXTM3U" not in text:
@@ -11297,6 +11353,80 @@ def find_iptv_mirror(songs, current, tried_urls=()) -> Optional["Song"]:
 PROBE_VERSION = 2  # версия алгоритма проверки: старые статусы перепроверяются
 
 
+def _tls_handshake_status(host: str, port: int, timeout: float = 4.0) -> str:
+    """Рукопожатие TLS с проверкой сертификата: 'ok' | 'cert' | 'other'."""
+    import socket
+    import ssl
+
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as raw:
+            with ssl.create_default_context().wrap_socket(raw, server_hostname=host):
+                return "ok"
+    except ssl.SSLCertVerificationError:
+        return "cert"
+    except Exception:
+        return "other"
+
+
+def iptv_tls_cert_bad_hosts(urls, timeout: float = 4.0, workers: int = 16) -> set:
+    """Хосты (https), чей сертификат не проходит проверку: истёк, не тому выдан, нет издателя.
+
+    Сетевые и прочие сбои сюда не попадают - помечаем ровно проблему сертификата.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from urllib.parse import urlparse
+
+    hosts: set[tuple[str, int]] = set()
+    for url in urls or []:
+        parsed = urlparse(str(url or ""))
+        if parsed.scheme == "https" and parsed.hostname:
+            hosts.add((parsed.hostname, parsed.port or 443))
+    if not hosts:
+        return set()
+    bad: set[str] = set()
+    with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
+        for (host, port), status in zip(
+            hosts,
+            pool.map(lambda hp: _tls_handshake_status(hp[0], hp[1], timeout), hosts),
+        ):
+            if status == "cert":
+                bad.add(host)
+    return bad
+
+
+def _iptv_tls_hosts_setting(settings, key: str) -> set:
+    try:
+        data = json.loads(str(settings.value(key, "[]") or "[]"))
+    except (ValueError, TypeError):
+        return set()
+    if not isinstance(data, list):
+        return set()
+    return {str(item).lower() for item in data if item}
+
+
+def _store_iptv_tls_hosts_setting(settings, key: str, hosts) -> None:
+    settings.setValue(key, json.dumps(sorted({str(h).lower() for h in hosts})))
+
+
+def iptv_tls_host_of(url: str) -> str:
+    from urllib.parse import urlparse
+
+    return (urlparse(str(url or "")).hostname or "").lower()
+
+
+def _tls_bypass_allowed(url: str, settings=None) -> bool:
+    """Открыть без проверки сертификата можно только хост из списка плохих,
+    который пользователь сам одобрил («открыть всё равно» в диалоге IPTV)."""
+    host = iptv_tls_host_of(url)
+    if not host:
+        return False
+    if settings is None:
+        settings = QSettings("SubQ", "YouTubeMusicWidget")
+    return host in _iptv_tls_hosts_setting(
+        settings, "iptv_tls_bad_hosts"
+    ) and host in _iptv_tls_hosts_setting(settings, "iptv_tls_approved_hosts")
+
+
 def _probe_url(url: str, headers: dict, timeout, depth: int = 0) -> bool:
     """Проверяет поток по цепочке: HLS-плейлист -> вариант -> первый сегмент."""
     from urllib.parse import urljoin
@@ -12472,6 +12602,23 @@ class IptvCheckWorker(QThread):
 
     def results(self) -> dict[str, bool]:
         return dict(self._results)
+
+
+class IptvTlsWorker(QThread):
+    """Фоновая проверка сертификатов хостов каналов (только https, по хосту)."""
+
+    finished = pyqtSignal(object)  # set[str] хостов с плохим сертификатом
+
+    def __init__(self, urls) -> None:
+        super().__init__()
+        self._urls = [str(u) for u in urls if u]
+
+    def run(self) -> None:
+        try:
+            bad = iptv_tls_cert_bad_hosts(self._urls)
+        except Exception:
+            bad = set()
+        self.finished.emit(bad)
 
 
 class ArchiveSearchWorker(QThread):
@@ -15266,6 +15413,7 @@ class MpvEngine(QObject):
         audio_source: str = "",
         headers: Optional[list] = None,
         append: bool = False,
+        start: float = 0.0,
     ) -> None:
         self._has_media = True
         idle_timer = getattr(self, "_idle_timer", None)
@@ -15369,6 +15517,9 @@ class MpvEngine(QObject):
             except Exception:
                 pass
         command = ["loadfile", source, "append" if append else "replace"]
+        if start and not append:
+            # старт с запомненной позиции (смена качества HLS на VOD)
+            command.append({"start": f"{float(start):.3f}"})
         # ответ loadfile несёт playlist_entry_id: по нему отфильтруем
         # устаревшие end-file от предыдущего файла (поздний таймаут старого URL)
         self._send(command, request_id=None if append else 30)
@@ -16840,6 +16991,10 @@ class LyricsScreen(QWidget):
         autoplay.setCheckable(True)
         autoplay.setChecked(self.btn_autoplay.isChecked())
         autoplay.toggled.connect(self.btn_autoplay.setChecked)
+        smooth = menu.addAction("Плавность (интерполяция, только локальные файлы)")
+        smooth.setCheckable(True)
+        smooth.setChecked(smooth_interp_enabled())
+        smooth.toggled.connect(self._toggle_smooth_interp)
         fill = menu.addAction("Заполнить экран")
         fill.setCheckable(True)
         fill.setChecked(
@@ -16914,7 +17069,7 @@ class LyricsScreen(QWidget):
         local.triggered.connect(self._open_local_video)
         menu.exec(self.btn_settings.mapToGlobal(self.btn_settings.rect().topLeft()))
 
-    def _kick_hls_variants(self, path: str) -> None:
+    def _kick_hls_variants(self, path: str, headers=None) -> None:
         """Фоном читает мастер-плейлист HLS: меню «Качество HLS» покажет варианты."""
         self._hls_variants = []
         if not path.startswith(("http://", "https://")):
@@ -16923,22 +17078,29 @@ class LyricsScreen(QWidget):
             return
 
         def fetch() -> None:
-            variants = _fetch_hls_variants(path)
+            variants = _fetch_hls_variants(path, headers)
             if getattr(self, "_current_path", "") == path:
                 self._hls_variants = variants
 
         threading.Thread(target=fetch, daemon=True).start()
 
     def _set_hls_variant(self, kbps: int) -> None:
-        """Качество HLS: лимит битрейта в кбит/с (0 — авто/максимум), перезагрузка потока."""
+        """Качество HLS: лимит битрейта в кбит/с (0 — авто/максимум), перезагрузка потока.
+
+        Позицию запоминаем (time-pos движка) и передаём стартом новой загрузки,
+        чтобы VOD не начинался сначала; у живого эфира позиции нет - не страшно.
+        """
         self._hls_bitrate_kbps = int(kbps)
         path = getattr(self, "_current_path", "")
         if not path:
             return
+        pos_ms = int(getattr(self._mpv, "_position_ms", 0) or 0) if self._mpv else 0
         self._play_mpv(
             path,
             live=getattr(self, "_stream_live", False),
             captions=getattr(self, "_stream_subtitle_path", ""),
+            start_pos=pos_ms / 1000.0 if pos_ms > 1500 else 0.0,
+            keep_hls_bitrate=True,
         )
 
     def _set_quality(self, level: str) -> None:
@@ -17103,13 +17265,18 @@ class LyricsScreen(QWidget):
         headers: Optional[list] = None,
         live: bool = False,
         captions: str = "",
+        start_pos: float = 0.0,
+        keep_hls_bitrate: bool = False,
     ) -> bool:
         log_video(f"play_video(mpv) path={path[:120]}")
         self._video_stopping = False  # новый запуск отменяет предыдущий stop
         self._stream_live = live
         self._stream_subtitle_path = captions
         self._current_path = path
-        self._kick_hls_variants(path)
+        if not keep_hls_bitrate:
+            # новый канал/файл: лимит качества HLS с прошлой загрузки не наследуется
+            self._hls_bitrate_kbps = 0
+        self._kick_hls_variants(path, headers)
         self._stream_source = bool(audio_source) or path.startswith(
             ("http://", "https://")
         )
@@ -17142,10 +17309,15 @@ class LyricsScreen(QWidget):
         if self._speed != 1.0:
             self._mpv.set_speed(self._speed)
         hls_kbps = int(getattr(self, "_hls_bitrate_kbps", 0) or 0)
-        if hls_kbps:
-            # выбор качества HLS: mpv берёт вариант не выше лимита (кбит/с)
-            self._mpv.set_property("hls-bitrate", str(hls_kbps))
-        self._mpv.load(path, audio_source, headers)
+        # выбор качества HLS: mpv берёт вариант не выше лимита (кбит/с);
+        # ставим всегда (0 - без лимита), иначе свойство унаследуется от прошлой загрузки
+        self._mpv.set_property("hls-bitrate", str(hls_kbps))
+        # TLS: без проверки - только для хостов, которые пользователь сам одобрил
+        # в диалоге IPTV («открыть всё равно» на конкретном канале)
+        self._mpv.set_property(
+            "tls-verify", "no" if _tls_bypass_allowed(path) else "yes"
+        )
+        self._mpv.load(path, audio_source, headers, start=start_pos)
         self._last_progress_ms = -1
         self._last_progress_at = time.monotonic()
         self._video_cache_seen = None
@@ -17199,6 +17371,11 @@ class LyricsScreen(QWidget):
 
     def _toggle_enhancement(self, checked: bool) -> None:
         self._set_enhance_mode("anime4k" if checked else "off")
+
+    def _toggle_smooth_interp(self, checked: bool) -> None:
+        """«Плавность»: интерполяция кадров, по умолчанию выкл, только локальные файлы."""
+        set_smooth_interp_enabled(bool(checked))
+        self._gov_reset()  # база регулятора + применение свойства
 
     # ----- RTX Video Super Resolution / RTX Video HDR (NVIDIA d3d11vpp) -----
 
@@ -17490,12 +17667,17 @@ class LyricsScreen(QWidget):
         self._gov_healthy = 0
         self._gov_last = None
         self._gov_base = {
-            "interpolation": "no",
+            "interpolation": smooth_interp_value(
+                smooth_interp_enabled(), bool(getattr(self, "_stream_source", False))
+            ),
             "glsl-shaders": getattr(self, "_enhance_shaders", ""),
             "scale": getattr(self, "_enhance_scale", "bilinear"),
             "cscale": getattr(self, "_enhance_cscale", "bilinear"),
             "dscale": getattr(self, "_enhance_dscale", "bilinear"),
         }
+        mpv = getattr(self, "_mpv", None)
+        if mpv is not None:
+            mpv.set_property("interpolation", self._gov_base["interpolation"])
         timer = getattr(self, "_gov_timer", None)
         if timer is None:
             timer = self._gov_timer = QTimer(self)
@@ -17527,21 +17709,21 @@ class LyricsScreen(QWidget):
                 self.governor_overloaded.emit()
 
     def _apply_governor_step(self) -> None:
-        """Ступени: 1 - без интерполяции, 2 - без шейдеров и RIFE/RTX (vf), 3 - bilinear."""
+        """Упрощение по governor_actions; без включённой интерполяции её ступени нет."""
         step = getattr(self, "_gov_step", 0)
         base = getattr(self, "_gov_base", {}) or {}
-        interp = base.get("interpolation", "no")
+        base_interp = base.get("interpolation", "no")
+        actions = governor_actions(step, base_interp == "yes")
+        interp = "no" if actions["interpolation_off"] else base_interp
         shaders = base.get("glsl-shaders", "")
         scales = {k: base.get(k, "bilinear") for k in ("scale", "cscale", "dscale")}
         # RIFE/RTX живут в vf, а не в шейдерах: без этого governor для них — no-op.
         # _rtx_vf_sent не затираем: это запомненный «правильный» vf для восстановления.
         vf = str(getattr(self, "_rtx_vf_sent", "") or base.get("vf", "") or "")
-        if step >= 1:
-            interp = "no"
-        if step >= 2:
+        if actions["shaders_off"]:
             shaders = ""
             vf = ""
-        if step >= 3:
+        if actions["bilinear"]:
             scales = {k: "bilinear" for k in scales}
         self._mpv.set_property("interpolation", interp)
         self._mpv.set_property("glsl-shaders", shaders)
@@ -19180,6 +19362,15 @@ class IptvDialog(QDialog):
         self._favorites: set[str] = set()
         self._source = ""
         self._workers: list[IptvLoadWorker] = []
+        # хосты с непроходящим сертификатом: из прошлого запуска + свежая проверка фоном
+        self._tls_bad_hosts: set[str] = _iptv_tls_hosts_setting(
+            settings, "iptv_tls_bad_hosts"
+        )
+        self._tls_approved_hosts: set[str] = _iptv_tls_hosts_setting(
+            settings, "iptv_tls_approved_hosts"
+        )
+        self._tls_worker = None
+        self._tls_checked_urls: frozenset = frozenset()
         self.setWindowTitle("IPTV каналы")
         self.resize(700, 580)
         lay = QVBoxLayout(self)
@@ -19396,10 +19587,12 @@ class IptvDialog(QDialog):
 
     def done(self, result) -> None:  # accept() и reject() идут через done()
         self._stop_check_worker()
+        self._stop_tls_worker()
         super().done(result)
 
     def reject(self) -> None:
         self._stop_check_worker()
+        self._stop_tls_worker()
         super().reject()
 
     def _save_cache(self, source: str) -> None:
@@ -19438,6 +19631,7 @@ class IptvDialog(QDialog):
             self._load_source(url)
 
     def _load_source(self, source: str) -> None:
+        self._tls_checked_urls = frozenset()  # новый плейлист - сертификаты заново
         self._source = source
         self.lbl_info.setText("Загружаю плейлист…")
         worker = IptvLoadWorker(source)
@@ -19482,7 +19676,42 @@ class IptvDialog(QDialog):
                 text += f"  ·  живой {short}"
         return text
 
+    def _tls_marked_base(self, base_text: str, url: str) -> str:
+        host = iptv_tls_host_of(url)
+        if host and host in self._tls_bad_hosts:
+            return base_text + "  ⚠ сертификат"
+        return base_text
+
+    def _kick_tls_check(self) -> None:
+        """Фоновая проверка сертификатов хостов текущего списка (раз на состав URL)."""
+        urls = frozenset(
+            str(c.get("url") or "") for c in self._channels if c.get("url")
+        )
+        if not urls or urls == self._tls_checked_urls:
+            return
+        if self._tls_worker is not None and self._tls_worker.isRunning():
+            return
+        self._tls_checked_urls = urls
+        worker = IptvTlsWorker(sorted(urls))
+        worker.finished.connect(self._on_tls_checked)
+        self._tls_worker = worker
+        worker.start()
+
+    def _on_tls_checked(self, bad_hosts) -> None:
+        fresh = {str(h).lower() for h in (bad_hosts or set())}
+        if fresh == self._tls_bad_hosts:
+            return
+        self._tls_bad_hosts = fresh
+        _store_iptv_tls_hosts_setting(self.settings, "iptv_tls_bad_hosts", fresh)
+        self._fill_list()
+
+    def _stop_tls_worker(self) -> None:
+        worker = getattr(self, "_tls_worker", None)
+        if worker is not None and worker.isRunning():
+            worker.wait(2000)
+
     def _fill_list(self, *_args) -> None:
+        self._kick_tls_check()
         query = self.ed_search.text().strip()
         group_filter = str(self.cmb_group.currentData() or "")
         show_dead = self.chk_dead.isChecked()
@@ -19519,7 +19748,13 @@ class IptvDialog(QDialog):
                 continue
             base_text = self._item_base_text(primary, items)
             star = key in self._favorites
-            item = QListWidgetItem(("★ " if star else "") + base_text)
+            marked = self._tls_marked_base(base_text, str(primary.get("url") or ""))
+            item = QListWidgetItem(("★ " if star else "") + marked)
+            if marked != base_text:
+                item.setToolTip(
+                    "Сертификат этого хоста не проходит проверку. "
+                    "При открытии спросим, открывать ли без проверки."
+                )
             if primary.get("alive") is False:
                 item.setForeground(QColor("#70707d"))
             item.setData(Qt.ItemDataRole.UserRole, primary.get("url"))
@@ -19584,7 +19819,12 @@ class IptvDialog(QDialog):
         if not base_text:
             base_text = item.text().lstrip("★ ").strip()
             item.setData(Qt.ItemDataRole.UserRole + 6, base_text)
-        item.setText(("★ " if key in self._favorites else "") + base_text)
+        item.setText(
+            ("★ " if key in self._favorites else "")
+            + self._tls_marked_base(
+                base_text, str(item.data(Qt.ItemDataRole.UserRole) or "")
+            )
+        )
         self._sync_fav_button(item)
 
     def _play_item(self, item) -> None:
@@ -19593,6 +19833,24 @@ class IptvDialog(QDialog):
         url = str(item.data(Qt.ItemDataRole.UserRole) or "")
         if not url:
             return
+        host = iptv_tls_host_of(url)
+        if host in self._tls_bad_hosts and host not in self._tls_approved_hosts:
+            answer = QMessageBox.question(
+                self,
+                "Сертификат хоста",
+                f"Сертификат хоста {host} не проходит проверку "
+                "(истёк, выдан не тому хосту или нет издателя).\n\n"
+                "Открыть канал без проверки сертификата?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                self.lbl_info.setText(f"Канал не открыт: сертификат хоста {host}")
+                return
+            self._tls_approved_hosts.add(host)
+            _store_iptv_tls_hosts_setting(
+                self.settings, "iptv_tls_approved_hosts", self._tls_approved_hosts
+            )
         import datetime
 
         stamp = datetime.datetime.now().isoformat(timespec="seconds")
