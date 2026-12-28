@@ -58,6 +58,9 @@ if (-not $SkipTests) {
         }
     }
     New-Item -ItemType Directory -Force dist | Out-Null
+    # прошлый установщик в dist не должен влиять на тесты: winget-тест
+    # сверяет манифест с dist\EngineX-Player-Setup.exe, если файл на месте
+    Remove-Item "dist\EngineX-Player-Setup.exe" -Force -ErrorAction SilentlyContinue
     Write-Host "--- pytest (quarantine excluded: $($deselect.Count / 2)) ---"
     # Нативные падения импорта/виджетов флапят длинные процессы pytest;
     # набор гоняется чанками по 50 тестов отдельными процессами с повторами
