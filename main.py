@@ -11003,7 +11003,7 @@ SERVICE_ICONS = {
 ARCHIVE_AUDIO_EXTS = (".mp3", ".flac", ".ogg", ".m4a", ".opus", ".wav")
 IPTV_SHOW_LIMIT = 5000
 IPTV_BUILTIN_ASSET = "assets/iptv_builtin.json"
-IPTV_BUILTIN_VERSION = "2026-12-28-tricolor-2"
+IPTV_BUILTIN_VERSION = "2026-12-28-tricolor-3"
 
 # Канонические имена/группы/идентификаторы для каналов из подписки Триколор:
 # старые записи пользователя (без tvg_id) склеиваются с проверенными источниками.
@@ -11132,15 +11132,23 @@ def iptv_channels_to_songs(channels: list[dict]) -> list[Song]:
 
 
 def iptv_channel_key(title: str, tvg_id: str = "") -> str:
-    """Ключ группировки зеркал одного канала: tvg-id или нормализованное имя."""
+    """Ключ группировки зеркал одного канала: tvg-id или нормализованное имя.
+
+    Канонический tvg-id известного канала важнее любого провайдерского:
+    числовые номера плейлистов (ch023) и доменные id (ani.ru) одного
+    канала у разных поставщиков не должны дробить его на несколько
+    карточек в списке - там работает нормализованное имя.
+    """
     tid = str(tvg_id or "").strip().casefold()
-    if tid:
-        return f"id:{tid}"
-    # известные каналы связываем по каноническому tvg-id даже без него в записи
-    spec = IPTV_CANONICAL_CHANNELS.get(_iptv_norm_name(title))
+    norm = _iptv_norm_name(title)
+    spec = IPTV_CANONICAL_CHANNELS.get(norm)
     if spec and spec.get("tvg_id"):
         return f"id:{spec['tvg_id']}"
-    return "name:" + _iptv_norm_name(title)
+    if tid and norm and not re.fullmatch(r"(ch)?\d+|[\w-]+(\.[\w-]+)+", tid):
+        return f"id:{tid}"
+    if norm:
+        return "name:" + norm
+    return f"id:{tid}" if tid else "name:"
 
 
 def find_iptv_mirror(songs, current, tried_urls=()) -> Optional["Song"]:

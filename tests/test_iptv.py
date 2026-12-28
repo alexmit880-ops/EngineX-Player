@@ -564,3 +564,16 @@ def test_i_key_opens_iptv_and_t_no_longer_does(qapp):
         assert opened == [True]  # T список IPTV не открывает
     finally:
         screen.close()
+
+
+def test_channel_key_unifies_provider_local_ids():
+    """Источники одного канала с провайдерскими id (ch023, домен) - один канал."""
+    by_number = main.iptv_channel_key("Звезда", "ch023")
+    by_name = main.iptv_channel_key("Звезда", "")
+    by_domain = main.iptv_channel_key("Ani", "ani.ru")
+    assert by_number == by_name
+    assert by_domain == main.iptv_channel_key("Ani", "")
+    # содержательные id и канонические каналы ключ не теряют
+    assert main.iptv_channel_key("X", "ID9") == "id:id9"
+    assert main.iptv_channel_key("Живи! (Спортивный)", "ch999") == "id:zhivi"
+    assert main.iptv_channel_key("Живи", "") == "id:zhivi"
