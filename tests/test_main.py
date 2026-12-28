@@ -7001,3 +7001,98 @@ def test_iptv_tls_bad_hosts_and_bypass(monkeypatch) -> None:
     )
     assert main._tls_bypass_allowed(url, settings) is True
     assert main._tls_bypass_allowed("https://ok.example/c.m3u8", settings) is False
+
+
+def test_tls_verify_value_resets_and_revoke() -> None:
+    """tls-verify=no только для одобренного хоста; следующий канал - снова с проверкой."""
+
+    class FakeSettings:
+        def __init__(self) -> None:
+            self.data: dict = {}
+
+        def value(self, key, default=None):
+            return self.data.get(key, default)
+
+        def setValue(self, key, value) -> None:
+            self.data[key] = value
+
+    settings = FakeSettings()
+    main.store_iptv_tls_bad_hosts(settings, {"bad.example"})
+    main._store_iptv_tls_hosts_setting(
+        settings, "iptv_tls_approved_hosts", {"bad.example"}
+    )
+    assert main.tls_verify_value("https://bad.example/a.m3u8", settings) == "no"
+    # следующий канал (другой хост) открывается с проверкой
+    assert main.tls_verify_value("https://ok.example/b.m3u8", settings) == "yes"
+    assert main.tls_verify_value("http://bad.example/c.m3u8", settings) == "yes"
+    # отзыв согласия в настройках
+    assert main.revoke_iptv_tls_approval(settings, "BAD.example") is True
+    assert main.tls_verify_value("https://bad.example/a.m3u8", settings) == "yes"
+    assert main.revoke_iptv_tls_approval(settings, "bad.example") is False
+
+
+def test_iptv_tls_bad_hosts_cache_ttl() -> None:
+    """Кэш плохих хостов живёт TTL дней, потом перепроверяется с нуля."""
+    import datetime
+
+    class FakeSettings:
+        def __init__(self) -> None:
+            self.data: dict = {}
+
+        def value(self, key, default=None):
+            return self.data.get(key, default)
+
+        def setValue(self, key, value) -> None:
+            self.data[key] = value
+
+    settings = FakeSettings()
+    t0 = datetime.datetime(2026, 12, 28, 12, 0, 0)
+    main.store_iptv_tls_bad_hosts(settings, {"bad.example"}, now=t0)
+    assert main.load_iptv_tls_bad_hosts(settings, now=t0) == {"bad.example"}
+    day = datetime.timedelta(days=1)
+    assert main.load_iptv_tls_bad_hosts(settings, now=t0 + 3 * day) == {"bad.example"}
+    assert main.load_iptv_tls_bad_hosts(settings, now=t0 + 8 * day) == set()
+    # без отметки времени кэш не доверяем
+    settings.data.pop("iptv_tls_bad_hosts_checked_at", None)
+    assert main.load_iptv_tls_bad_hosts(settings, now=t0) == set()
+
+
+def test_sub_style_choice(monkeypatch, tmp_path) -> None:
+    """«Мой стиль»: SRV3 не берётся, кэш отдаёт ASS; по умолчанию стиль YouTube."""
+
+    class FakeSettings:
+        def __init__(self) -> None:
+            self.data: dict = {}
+
+        def value(self, key, default=None):
+            return self.data.get(key, default)
+
+        def setValue(self, key, value) -> None:
+            self.data[key] = value
+
+    settings = FakeSettings()
+    assert main.sub_style_youtube(settings) is True
+    assert main.set_sub_style_youtube(False, settings) is False
+    assert main.sub_style_youtube(settings) is False
+
+    srv3 = tmp_path / "v.captions.srv3"
+    srv3.write_text("<timedtext/>", encoding="utf-8")
+    ass = tmp_path / "v.captions.ass"
+    ass.write_text("[Events]", encoding="utf-8")
+    monkeypatch.setattr(main, "_captions_srv3_cache_path", lambda _vid: srv3)
+    monkeypatch.setattr(main, "_captions_cache_path", lambda _vid: ass)
+    assert main._cached_captions_path("v", youtube_style=True) == str(srv3)
+    assert main._cached_captions_path("v", youtube_style=False) == str(ass)
+
+    def forbidden(_info):
+        raise AssertionError("srv3 нельзя брать при «моём стиле»")
+
+    monkeypatch.setattr(main, "pick_subtitle_srv3", forbidden)
+    monkeypatch.setattr(main, "pick_subtitle", lambda _info: None)
+    monkeypatch.setattr(
+        main, "_captions_srv3_cache_path", lambda _vid: tmp_path / "nope.srv3"
+    )
+    monkeypatch.setattr(
+        main, "_captions_cache_path", lambda _vid: tmp_path / "nope.ass"
+    )
+    assert main._prepare_captions({}, "v-absent", youtube_style=False) == ""

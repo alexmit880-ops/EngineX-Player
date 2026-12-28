@@ -9725,12 +9725,34 @@ def _captions_srv3_cache_path(video_id: str) -> Path:
     return _video_cache_dir() / f"{safe_name(video_id)}.captions.srv3"
 
 
-def _cached_captions_path(video_id: str) -> str:
-    """Готовые субтитры из кэша (SRV3 предпочтительнее ASS): без сети."""
+def sub_style_youtube(settings=None) -> bool:
+    """Стиль субтитров: True - нативный SRV3 (рендер subrandr), False - ASS в нашем стиле.
+
+    SRV3 рисует собственный рендерер subrandr: sub-scale/sub-pos/фон libass на него
+    не действуют (проверено скриншотами). Поэтому выбор стиля - отдельная настройка;
+    «мой стиль» идёт прежним путём VTT->ASS, где стиль задаём мы.
+    """
+    if settings is None:
+        settings = QSettings("SubQ", "YouTubeMusicWidget")
+    return str(settings.value("sub_style", "youtube") or "youtube") != "mine"
+
+
+def set_sub_style_youtube(enabled: bool, settings=None) -> bool:
+    if settings is None:
+        settings = QSettings("SubQ", "YouTubeMusicWidget")
+    settings.setValue("sub_style", "youtube" if enabled else "mine")
+    return bool(enabled)
+
+
+def _cached_captions_path(video_id: str, youtube_style: bool = None) -> str:
+    """Готовые субтитры из кэша: SRV3 - при стиле YouTube, иначе только ASS."""
+    if youtube_style is None:
+        youtube_style = sub_style_youtube()
     try:
-        srv3 = _captions_srv3_cache_path(video_id)
-        if srv3.is_file() and srv3.stat().st_size > 0:
-            return str(srv3)
+        if youtube_style:
+            srv3 = _captions_srv3_cache_path(video_id)
+            if srv3.is_file() and srv3.stat().st_size > 0:
+                return str(srv3)
         target = _captions_cache_path(video_id)
         if target.is_file() and target.stat().st_size > 0:
             return str(target)
@@ -9766,19 +9788,21 @@ def pop_captions_info(video_id: str) -> Optional[dict]:
     return entry[1]
 
 
-def _prepare_captions(info: dict, video_id: str) -> str:
-    """Скачивает субтитры ролика и превращает их в чистый ASS.
+def _prepare_captions(info: dict, video_id: str, youtube_style: bool = None) -> str:
+    """Субтитры ролика: SRV3 как есть (стиль YouTube) или VTT->ASS в нашем стиле.
 
     После 429 (Too Many Requests) timedtext не долбим 120 секунд:
     субтитры просто пропускаются для следующих роликов.
     """
     global _CAPTIONS_COOLDOWN_UNTIL
-    cached = _cached_captions_path(video_id)
+    if youtube_style is None:
+        youtube_style = sub_style_youtube()
+    cached = _cached_captions_path(video_id, youtube_style)
     if cached:
         return cached
     if time.time() < _CAPTIONS_COOLDOWN_UNTIL:
         return ""
-    srv3 = pick_subtitle_srv3(info)
+    srv3 = pick_subtitle_srv3(info) if youtube_style else None
     if srv3 is not None:
         try:
             response = http_session().get(
@@ -11417,6 +11441,8 @@ def iptv_tls_host_of(url: str) -> str:
 def _tls_bypass_allowed(url: str, settings=None) -> bool:
     """Открыть без проверки сертификата можно только хост из списка плохих,
     который пользователь сам одобрил («открыть всё равно» в диалоге IPTV)."""
+    if not str(url or "").lower().startswith("https://"):
+        return False  # plain http сертификата не имеет - обход не нужен
     host = iptv_tls_host_of(url)
     if not host:
         return False
@@ -11425,6 +11451,59 @@ def _tls_bypass_allowed(url: str, settings=None) -> bool:
     return host in _iptv_tls_hosts_setting(
         settings, "iptv_tls_bad_hosts"
     ) and host in _iptv_tls_hosts_setting(settings, "iptv_tls_approved_hosts")
+
+
+def tls_verify_value(url: str, settings=None) -> str:
+    """Значение tls-verify для одной загрузки: 'no' только одобренному плохому хосту.
+
+    Вычисляется на каждую загрузку, поэтому следующий канал снова идёт с проверкой.
+    """
+    return "no" if _tls_bypass_allowed(url, settings) else "yes"
+
+
+TLS_BAD_HOSTS_TTL_DAYS = 7
+
+
+def store_iptv_tls_bad_hosts(settings, hosts, now=None) -> None:
+    """Кэш плохих хостов с отметкой времени проверки (для срока годности)."""
+    import datetime
+
+    if now is None:
+        now = datetime.datetime.now()
+    _store_iptv_tls_hosts_setting(settings, "iptv_tls_bad_hosts", hosts)
+    settings.setValue(
+        "iptv_tls_bad_hosts_checked_at", now.isoformat(timespec="seconds")
+    )
+
+
+def load_iptv_tls_bad_hosts(settings, now=None) -> set:
+    """Плохие хосты из кэша; после TTL считаем устаревшими (пусто - перепроверим)."""
+    import datetime
+
+    hosts = _iptv_tls_hosts_setting(settings, "iptv_tls_bad_hosts")
+    if not hosts:
+        return set()
+    stamp = str(settings.value("iptv_tls_bad_hosts_checked_at", "") or "")
+    try:
+        checked_at = datetime.datetime.fromisoformat(stamp)
+    except ValueError:
+        return set()  # без даты кэш не доверяем
+    if now is None:
+        now = datetime.datetime.now()
+    if (now - checked_at).days >= TLS_BAD_HOSTS_TTL_DAYS:
+        return set()
+    return hosts
+
+
+def revoke_iptv_tls_approval(settings, host: str) -> bool:
+    """Отзыв согласия на хост: без проверки он больше не открывается."""
+    host = str(host or "").lower()
+    approved = _iptv_tls_hosts_setting(settings, "iptv_tls_approved_hosts")
+    if host not in approved:
+        return False
+    approved.discard(host)
+    _store_iptv_tls_hosts_setting(settings, "iptv_tls_approved_hosts", approved)
+    return True
 
 
 def _probe_url(url: str, headers: dict, timeout, depth: int = 0) -> bool:
@@ -16987,6 +17066,10 @@ class LyricsScreen(QWidget):
         subtitles.setCheckable(True)
         subtitles.setChecked(self.btn_text.isChecked())
         subtitles.toggled.connect(self.btn_text.setChecked)
+        sub_style = menu.addAction("Стиль субтитров как на YouTube (SRV3)")
+        sub_style.setCheckable(True)
+        sub_style.setChecked(sub_style_youtube())
+        sub_style.toggled.connect(self._toggle_sub_style)
         autoplay = menu.addAction("Автовоспроизведение")
         autoplay.setCheckable(True)
         autoplay.setChecked(self.btn_autoplay.isChecked())
@@ -17314,9 +17397,7 @@ class LyricsScreen(QWidget):
         self._mpv.set_property("hls-bitrate", str(hls_kbps))
         # TLS: без проверки - только для хостов, которые пользователь сам одобрил
         # в диалоге IPTV («открыть всё равно» на конкретном канале)
-        self._mpv.set_property(
-            "tls-verify", "no" if _tls_bypass_allowed(path) else "yes"
-        )
+        self._mpv.set_property("tls-verify", tls_verify_value(path))
         self._mpv.load(path, audio_source, headers, start=start_pos)
         self._last_progress_ms = -1
         self._last_progress_at = time.monotonic()
@@ -17371,6 +17452,10 @@ class LyricsScreen(QWidget):
 
     def _toggle_enhancement(self, checked: bool) -> None:
         self._set_enhance_mode("anime4k" if checked else "off")
+
+    def _toggle_sub_style(self, checked: bool) -> None:
+        """Стиль субтитров: SRV3 (subrandr) либо наш ASS. Действует со следующего видео."""
+        set_sub_style_youtube(bool(checked))
 
     def _toggle_smooth_interp(self, checked: bool) -> None:
         """«Плавность»: интерполяция кадров, по умолчанию выкл, только локальные файлы."""
@@ -19363,9 +19448,7 @@ class IptvDialog(QDialog):
         self._source = ""
         self._workers: list[IptvLoadWorker] = []
         # хосты с непроходящим сертификатом: из прошлого запуска + свежая проверка фоном
-        self._tls_bad_hosts: set[str] = _iptv_tls_hosts_setting(
-            settings, "iptv_tls_bad_hosts"
-        )
+        self._tls_bad_hosts: set[str] = load_iptv_tls_bad_hosts(settings)
         self._tls_approved_hosts: set[str] = _iptv_tls_hosts_setting(
             settings, "iptv_tls_approved_hosts"
         )
@@ -19453,12 +19536,19 @@ class IptvDialog(QDialog):
         self.btn_clean = QPushButton("Удалить без сигнала")
         self.btn_clean.setToolTip("Убрать из библиотеки каналы, не прошедшие проверку")
         self.btn_clean.clicked.connect(self._remove_dead)
+        self.btn_tls_hosts = QPushButton("Хосты без проверки…")
+        self.btn_tls_hosts.setToolTip(
+            "Хосты, для которых вы разрешили открывать каналы без проверки "
+            "сертификата. Здесь можно отозвать это согласие."
+        )
+        self.btn_tls_hosts.clicked.connect(self._edit_approved_tls_hosts)
         play = QPushButton("Смотреть")
         play.clicked.connect(lambda: self._play_item(self.list.currentItem()))
         close = QPushButton("Закрыть")
         close.clicked.connect(self.reject)
         bottom.addWidget(self.lbl_info, 1)
         bottom.addWidget(self.btn_clean)
+        bottom.addWidget(self.btn_tls_hosts)
         bottom.addWidget(self.btn_check_sel)
         bottom.addWidget(self.btn_check)
         bottom.addWidget(play)
@@ -19699,10 +19789,19 @@ class IptvDialog(QDialog):
 
     def _on_tls_checked(self, bad_hosts) -> None:
         fresh = {str(h).lower() for h in (bad_hosts or set())}
-        if fresh == self._tls_bad_hosts:
+        checked_hosts = {iptv_tls_host_of(u) for u in self._tls_checked_urls}
+        # сертификат починили: хост снова хороший - согласие больше не нужно
+        fixed = (self._tls_bad_hosts & checked_hosts) - fresh
+        revoked = fixed & self._tls_approved_hosts
+        if revoked:
+            self._tls_approved_hosts -= revoked
+            _store_iptv_tls_hosts_setting(
+                self.settings, "iptv_tls_approved_hosts", self._tls_approved_hosts
+            )
+        store_iptv_tls_bad_hosts(self.settings, fresh)  # освежаем срок кэша
+        if fresh == self._tls_bad_hosts and not revoked:
             return
         self._tls_bad_hosts = fresh
-        _store_iptv_tls_hosts_setting(self.settings, "iptv_tls_bad_hosts", fresh)
         self._fill_list()
 
     def _stop_tls_worker(self) -> None:
@@ -19902,6 +20001,26 @@ class IptvDialog(QDialog):
             self.lbl_info.setText("Канал не найден в библиотеке")
             return
         self._check_channels(targets)
+
+    def _edit_approved_tls_hosts(self) -> None:
+        """Отзыв согласия «открывать без проверки сертификата» для выбранного хоста."""
+        if not self._tls_approved_hosts:
+            self.lbl_info.setText("Нет хостов, открытых без проверки сертификата")
+            return
+        from PyQt6.QtWidgets import QInputDialog
+
+        host, ok = QInputDialog.getItem(
+            self,
+            "Хосты без проверки сертификата",
+            "Отозвать согласие для хоста:",
+            sorted(self._tls_approved_hosts),
+            editable=False,
+        )
+        if not ok or not host:
+            return
+        if revoke_iptv_tls_approval(self.settings, host):
+            self._tls_approved_hosts.discard(host.lower())
+            self.lbl_info.setText(f"Согласие отозвано для хоста {host}")
 
     def _remove_dead(self) -> None:
         """Убирает из библиотеки каналы, помеченные как без сигнала."""
