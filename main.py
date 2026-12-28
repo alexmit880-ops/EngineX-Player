@@ -8163,6 +8163,103 @@ def pick_subtitle(info: dict) -> Optional[dict]:
     return None
 
 
+def pick_subtitle_srv3(info: dict) -> Optional[dict]:
+    """SRV3-дорожка (цвета/позиции): ручные ru/en, затем авто ru/en, затем любые."""
+    if not isinstance(info, dict):
+        return None
+
+    def choose(tracks: dict) -> Optional[dict]:
+        if not isinstance(tracks, dict):
+            return None
+        for lang in ("ru", "en"):
+            for entry in tracks.get(lang) or []:
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("url")
+                    and entry.get("ext") == "srv3"
+                ):
+                    return {"url": entry["url"], "lang": lang}
+        for lang, entries in tracks.items():
+            for entry in entries or []:
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("url")
+                    and entry.get("ext") == "srv3"
+                ):
+                    return {"url": entry["url"], "lang": lang}
+        return None
+
+    manual = choose(info.get("subtitles") or {})
+    if manual is not None:
+        return {**manual, "auto": False}
+    auto = choose(info.get("automatic_captions") or {})
+    if auto is not None:
+        return {**auto, "auto": True}
+    return None
+
+
+def parse_hls_variants(text: str, base_url: str) -> list[dict]:
+    """Варианты мастер-плейлиста HLS: [{url, bandwidth (бит/с), resolution}]."""
+    from urllib.parse import urljoin
+
+    variants: list[dict] = []
+    pending: Optional[dict[str, str]] = None
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if line.startswith("#EXT-X-STREAM-INF"):
+            attrs: dict[str, str] = {}
+            for part in line.split(":", 1)[1].split(","):
+                if "=" in part:
+                    key, value = part.split("=", 1)
+                    attrs[key.strip()] = value.strip().strip('"')
+            pending = attrs
+        elif line and not line.startswith("#"):
+            if pending is not None:
+                try:
+                    bandwidth = int(
+                        pending.get("BANDWIDTH")
+                        or pending.get("AVERAGE-BANDWIDTH")
+                        or 0
+                    )
+                except ValueError:
+                    bandwidth = 0
+                variants.append(
+                    {
+                        "url": urljoin(base_url, line),
+                        "bandwidth": bandwidth,
+                        "resolution": pending.get("RESOLUTION", ""),
+                    }
+                )
+                pending = None
+        elif not line:
+            pending = None
+    variants.sort(key=lambda v: v["bandwidth"], reverse=True)
+    return variants
+
+
+def _fetch_hls_variants(url: str) -> list[dict]:
+    """Мастер-плейлист по сети; любые сбои — пустой список (меню качества HLS не покажется)."""
+    import urllib.request
+
+    try:
+        request = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 Chrome/120 Safari/537.36"
+                )
+            },
+        )
+        with urllib.request.urlopen(request, timeout=8) as response:
+            text = response.read(1048576).decode("utf-8", "ignore")
+        if "#EXTM3U" not in text:
+            return []
+        return parse_hls_variants(text, url)
+    except Exception:
+        return []
+
+
 def parse_vtt(text: str) -> list[tuple[float, float, str]]:
     """WebVTT ролика -> [(начало, конец, текст)] без тегов."""
     import re
@@ -9568,9 +9665,16 @@ def _captions_cache_path(video_id: str) -> Path:
     return _video_cache_dir() / f"{safe_name(video_id)}.captions.ass"
 
 
+def _captions_srv3_cache_path(video_id: str) -> Path:
+    return _video_cache_dir() / f"{safe_name(video_id)}.captions.srv3"
+
+
 def _cached_captions_path(video_id: str) -> str:
-    """Готовый ASS-файл субтитров из кэша: без сети и без ожидания."""
+    """Готовые субтитры из кэша (SRV3 предпочтительнее ASS): без сети."""
     try:
+        srv3 = _captions_srv3_cache_path(video_id)
+        if srv3.is_file() and srv3.stat().st_size > 0:
+            return str(srv3)
         target = _captions_cache_path(video_id)
         if target.is_file() and target.stat().st_size > 0:
             return str(target)
@@ -9618,6 +9722,25 @@ def _prepare_captions(info: dict, video_id: str) -> str:
         return cached
     if time.time() < _CAPTIONS_COOLDOWN_UNTIL:
         return ""
+    srv3 = pick_subtitle_srv3(info)
+    if srv3 is not None:
+        try:
+            response = http_session().get(
+                srv3["url"],
+                headers=info.get("http_headers") or {},
+                timeout=(10, 20),
+            )
+            response.raise_for_status()
+            if "<timedtext" in response.text[:2048]:
+                target = _captions_srv3_cache_path(video_id)
+                target.write_text(response.text, encoding="utf-8")
+                log_video(f"captions srv3 prepared: {srv3['lang']}")
+                return str(target)
+        except Exception as exc:
+            if "429" in str(exc):
+                _CAPTIONS_COOLDOWN_UNTIL = time.time() + 120.0
+                return ""
+            log_video(f"captions srv3 failed, fallback vtt: {exc}")
     track = pick_subtitle(info)
     if track is None:
         return ""
@@ -16673,6 +16796,28 @@ class LyricsScreen(QWidget):
             action.triggered.connect(
                 lambda _checked=False, lvl=level: self._set_quality(lvl)
             )
+        hls_variants = getattr(self, "_hls_variants", []) or []
+        if len(hls_variants) > 1:
+            hls_menu = menu.addMenu("Качество HLS")
+            current_kbps = int(getattr(self, "_hls_bitrate_kbps", 0) or 0)
+            auto_action = hls_menu.addAction("Авто (максимум)")
+            auto_action.setCheckable(True)
+            auto_action.setChecked(current_kbps == 0)
+            auto_action.triggered.connect(
+                lambda _checked=False: self._set_hls_variant(0)
+            )
+            for variant in hls_variants:
+                kbps = max(1, int(variant.get("bandwidth", 0)) // 1000)
+                label = (
+                    f"{variant.get('resolution') or '?'} · "
+                    f"{variant.get('bandwidth', 0) / 1_000_000:.1f} Мбит/с"
+                )
+                action = hls_menu.addAction(label)
+                action.setCheckable(True)
+                action.setChecked(current_kbps == kbps)
+                action.triggered.connect(
+                    lambda _checked=False, k=kbps: self._set_hls_variant(k)
+                )
         speed = menu.addMenu("Скорость")
         for rate, label in (
             (0.5, "0.5x"),
@@ -16768,6 +16913,33 @@ class LyricsScreen(QWidget):
         local = menu.addAction("Открыть локальное видео…")
         local.triggered.connect(self._open_local_video)
         menu.exec(self.btn_settings.mapToGlobal(self.btn_settings.rect().topLeft()))
+
+    def _kick_hls_variants(self, path: str) -> None:
+        """Фоном читает мастер-плейлист HLS: меню «Качество HLS» покажет варианты."""
+        self._hls_variants = []
+        if not path.startswith(("http://", "https://")):
+            return
+        if ".m3u8" not in path.split("?", 1)[0].lower():
+            return
+
+        def fetch() -> None:
+            variants = _fetch_hls_variants(path)
+            if getattr(self, "_current_path", "") == path:
+                self._hls_variants = variants
+
+        threading.Thread(target=fetch, daemon=True).start()
+
+    def _set_hls_variant(self, kbps: int) -> None:
+        """Качество HLS: лимит битрейта в кбит/с (0 — авто/максимум), перезагрузка потока."""
+        self._hls_bitrate_kbps = int(kbps)
+        path = getattr(self, "_current_path", "")
+        if not path:
+            return
+        self._play_mpv(
+            path,
+            live=getattr(self, "_stream_live", False),
+            captions=getattr(self, "_stream_subtitle_path", ""),
+        )
 
     def _set_quality(self, level: str) -> None:
         index = self.cmb_quality.findText(level)
@@ -16937,6 +17109,7 @@ class LyricsScreen(QWidget):
         self._stream_live = live
         self._stream_subtitle_path = captions
         self._current_path = path
+        self._kick_hls_variants(path)
         self._stream_source = bool(audio_source) or path.startswith(
             ("http://", "https://")
         )
@@ -16968,6 +17141,10 @@ class LyricsScreen(QWidget):
         self._mpv.set_volume(self.slider_vol.value())
         if self._speed != 1.0:
             self._mpv.set_speed(self._speed)
+        hls_kbps = int(getattr(self, "_hls_bitrate_kbps", 0) or 0)
+        if hls_kbps:
+            # выбор качества HLS: mpv берёт вариант не выше лимита (кбит/с)
+            self._mpv.set_property("hls-bitrate", str(hls_kbps))
         self._mpv.load(path, audio_source, headers)
         self._last_progress_ms = -1
         self._last_progress_at = time.monotonic()

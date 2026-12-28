@@ -2211,6 +2211,33 @@ def test_pick_subtitle():
     )
 
 
+def test_pick_subtitle_srv3_and_hls_variants():
+    """SRV3-дорожка отдельно от VTT; варианты HLS парсятся из мастер-плейлиста."""
+    info = {
+        "subtitles": {
+            "en": [
+                {"ext": "srv3", "url": "http://en.srv3"},
+                {"ext": "vtt", "url": "http://en.vtt"},
+            ]
+        }
+    }
+    track = main.pick_subtitle_srv3(info)
+    assert track == {"url": "http://en.srv3", "lang": "en", "auto": False}
+    assert main.pick_subtitle_srv3({}) is None
+    text = (
+        "#EXTM3U\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\n"
+        "low.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\n"
+        "https://cdn.example.com/hi.m3u8\n"
+    )
+    variants = main.parse_hls_variants(text, "https://example.com/master.m3u8")
+    assert [v["resolution"] for v in variants] == ["1920x1080", "640x360"]
+    assert variants[1]["url"] == "https://example.com/low.m3u8"
+    assert main.parse_hls_variants("", "https://x/") == []
+    assert main._fetch_hls_variants("http://127.0.0.1:9/x.m3u8") == []
+
+
 def test_parse_vtt_and_merge_rolling():
     """VTT без тегов; «накатывающиеся» автосубтитры оставляют только новое."""
     vtt = (
