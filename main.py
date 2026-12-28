@@ -7370,7 +7370,7 @@ def mpv_launch_args(
         "--subs-with-matching-audio=forced",
         f"--hwdec={hwdec}",
         "--cache=yes",
-        "--demuxer-max-bytes=64MiB",
+        "--demuxer-max-bytes=256MiB",
         "--demuxer-readahead-secs=30",
         "--network-timeout=15",
         "--audio-samplerate=48000",
@@ -12983,6 +12983,39 @@ class AudioPlayer:
         return bool(self._mixer and self._mixer.music.get_busy() and not self._paused)
 
 
+STREAM_RECONNECT_OPTS = (
+    "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5,reconnect_at_eof=1"
+)
+
+
+def apply_stream_buffering(engine, live: bool) -> None:
+    """Буфер сетевых потоков в mpv.
+
+    Живой поток (IPTV/радио): плеер нарочно отстаёт от эфира с запасом
+    (cache-pause до 30 с кэша, ожидание до 5 с), иначе он едет по краю
+    окна HLS и замирает на каждом джиттере сети. Назад держать почти
+    нечего: место в общем потолке демюксера отдаём запасу вперёд.
+    Обычный поток: короткий буфер и без cache-pause (свойство живёт
+    на сессии движка и не должно переезжать в следующие загрузки).
+    """
+    engine.set_property("stream-lavf-o", STREAM_RECONNECT_OPTS)
+    engine.set_property("network-timeout", 30)
+    if live:
+        engine.set_property("cache-secs", 30)
+        engine.set_property("demuxer-readahead-secs", 30)
+        engine.set_property("demuxer-max-back-bytes", "8MiB")
+        engine.set_property("cache-pause", True)
+        engine.set_property("cache-pause-wait", 5)
+        engine.set_property("video-sync", "audio")
+    else:
+        engine.set_property("cache-secs", 15)
+        engine.set_property("demuxer-readahead-secs", 15)
+        engine.set_property("demuxer-max-back-bytes", "32MiB")
+        engine.set_property("cache-pause", False)
+        engine.set_property("video-sync", "display-resample")
+    engine.set_property("interpolation", "no")
+
+
 # --------------------------------------------------------------------------- #
 # Список песен с кастомными строками
 # --------------------------------------------------------------------------- #
@@ -13158,10 +13191,9 @@ class MpvAudioPlayer(QObject):
         if engine is None:
             return False
         # обрывы сети не должны убивать радио-поток
-        engine.set_property(
-            "stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5"
-        )
-        engine.set_property("cache-secs", 10)
+        engine.set_property("stream-lavf-o", STREAM_RECONNECT_OPTS)
+        engine.set_property("network-timeout", 30)
+        engine.set_property("cache-secs", 20)
         engine.set_property("pause", False)
         engine.set_property("mute", False)
         engine.set_volume(self._volume)
@@ -16146,7 +16178,7 @@ class LyricsScreen(QWidget):
         self.btn_settings.clicked.connect(self._show_video_menu)
         self.btn_iptv_channels = QPushButton("ТВ")
         self.btn_iptv_channels.setFixedSize(30, 24)
-        self.btn_iptv_channels.setToolTip("Список IPTV-каналов (T)")
+        self.btn_iptv_channels.setToolTip("Список IPTV-каналов (I)")
         self.btn_iptv_channels.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_iptv_channels.clicked.connect(self.iptv_requested.emit)
         self.btn_comments = QPushButton("")
@@ -16913,27 +16945,9 @@ class LyricsScreen(QWidget):
             self._engine = "qt"
             return False
         if self._stream_source:
-            # сетевые потоки (IPTV, HLS): переподключение и запас кэша
-            self._mpv.set_property(
-                "stream-lavf-o",
-                "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
-            )
-            self._mpv.set_property("cache-secs", 15)
-            self._mpv.set_property("demuxer-readahead-secs", 10)
-            self._mpv.set_property("network-timeout", 15)
-            # не копим часы просмотра в памяти
-            self._mpv.set_property("demuxer-max-back-bytes", "32MiB")
-            if live:
-                # живой поток: часы вещателя важнее частоты монитора
-                self._mpv.set_property("video-sync", "audio")
-                self._mpv.set_property("interpolation", "no")
-                self._mpv.set_property("cache-pause", True)
-                self._mpv.set_property("cache-pause-wait", 2)
-                self._mpv.set_property("demuxer-readahead-secs", 20)
-            else:
-                self._mpv.set_property("video-sync", "display-resample")
-                # без генерации промежуточных кадров: греет GPU и даёт перекомпиляции
-                self._mpv.set_property("interpolation", "no")
+            # сетевые потоки (IPTV, HLS): переподключение и буфер от замираний;
+            # live=True - часы вещателя важнее частоты монитора (video-sync=audio)
+            apply_stream_buffering(self._mpv, live=live)
         _LOUDNESS_HOLD.set()  # не мешаем рендеру фоновым анализом
         self._apply_enhancement()
         self._apply_mpv_hwdec()  # d3d11va для RTX, иначе auto-safe
@@ -18520,7 +18534,7 @@ class LyricsScreen(QWidget):
             elif key == Qt.Key.Key_Right:
                 self.channel_step.emit(1)
                 return
-            elif _is_physical_letter(event, "T"):
+            elif _is_physical_letter(event, "I"):
                 self.iptv_requested.emit()
                 return
         if self._video_active and self._player is not None:
@@ -23400,8 +23414,9 @@ class MusicWidget(QMainWindow):
             ):
                 self._cycle_theme()
                 return True
-            # T не отбираем у полей ввода и с модификаторами: театр работает и с видео
-            t_blocked = isinstance(
+            # T - театральный режим, I - список IPTV; у полей ввода
+            # и с модификаторами клавиши не отбираем
+            key_blocked = isinstance(
                 focus, (QLineEdit, QComboBox, QDoubleSpinBox, QTextEdit)
             ) or bool(
                 mods
@@ -23411,15 +23426,11 @@ class MusicWidget(QMainWindow):
                     | Qt.KeyboardModifier.MetaModifier
                 )
             )
-            if not t_blocked and _is_physical_letter(event, "T"):
-                if (
-                    self._video_active
-                    and self.current_song is not None
-                    and self.current_song.video_id.startswith("tv:")
-                ):
-                    self._open_iptv()
-                else:
-                    self._toggle_theater()
+            if not key_blocked and _is_physical_letter(event, "I"):
+                self._open_iptv()
+                return True
+            if not key_blocked and _is_physical_letter(event, "T"):
+                self._toggle_theater()
                 return True
             # F как T: глобально через фильтр главного окна, а не только
             # когда фокус на видео-экране (иначе клавиша мертва до клика по видео)

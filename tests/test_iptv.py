@@ -505,3 +505,62 @@ def test_failed_save_does_not_mark_builtin_version(tmp_path, monkeypatch):
     main.ensure_iptv_builtin(settings)
     assert settings.value("iptv_builtin_version", "") == ""
     assert main.save_iptv_library([{"url": "http://x"}]) is False
+
+
+class _FakeStreamEngine:
+    def __init__(self):
+        self.props = {}
+
+    def set_property(self, name, value):
+        self.props[name] = value
+
+
+def test_live_stream_buffering_tuned_against_stalls():
+    """IPTV нарочно отстаёт от эфира с запасом: без этого поток едет по краю
+    и картинка замирает на каждом джиттере сети."""
+    live = _FakeStreamEngine()
+    main.apply_stream_buffering(live, live=True)
+    assert live.props["cache-secs"] == 30
+    assert live.props["demuxer-readahead-secs"] == 30
+    assert live.props["cache-pause"] is True
+    assert live.props["cache-pause-wait"] == 5
+    assert live.props["network-timeout"] == 30
+    assert "reconnect_at_eof=1" in live.props["stream-lavf-o"]
+    assert live.props["demuxer-max-back-bytes"] == "8MiB"
+    assert live.props["video-sync"] == "audio"
+
+    plain = _FakeStreamEngine()
+    main.apply_stream_buffering(plain, live=False)
+    assert plain.props["cache-secs"] == 15
+    assert plain.props["demuxer-readahead-secs"] == 15
+    assert plain.props["cache-pause"] is False  # не таскать live-паузу в обычные потоки
+    assert plain.props["video-sync"] == "display-resample"
+
+    # потолок демюксерного кэша должен держать запас вперёд и на UHD-битрейтах
+    args = main.mpv_launch_args("mpv.exe", None, "pipe", weak_gpu=True)
+    assert "--demuxer-max-bytes=256MiB" in args
+
+
+def test_i_key_opens_iptv_and_t_no_longer_does(qapp):
+    """I открывает список IPTV; T в плеере IPTV больше не открывает его
+    (T остаётся клавишей театрального режима главного окна)."""
+    screen = main.LyricsScreen(lambda: 0)
+    try:
+        screen._video_active = True
+        screen.set_iptv_mode(True)
+        opened = []
+        screen.iptv_requested.connect(lambda: opened.append(True))
+
+        i_event = QKeyEvent(
+            QEvent.Type.KeyPress, Qt.Key.Key_I, Qt.KeyboardModifier.NoModifier
+        )
+        screen.keyPressEvent(i_event)
+        assert opened == [True]
+
+        t_event = QKeyEvent(
+            QEvent.Type.KeyPress, Qt.Key.Key_T, Qt.KeyboardModifier.NoModifier
+        )
+        screen.keyPressEvent(t_event)
+        assert opened == [True]  # T список IPTV не открывает
+    finally:
+        screen.close()
