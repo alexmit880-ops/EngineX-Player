@@ -8295,16 +8295,17 @@ def _fetch_hls_variants(url: str, headers=None) -> list[dict]:
     """
     import urllib.request
 
-    request_headers = {
-        "User-Agent": _header_value(headers, "User-Agent")
-        or (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 Chrome/120 Safari/537.36"
-        )
-    }
-    referer = _header_value(headers, "Referer") or _header_value(headers, "Referrer")
-    if referer:
-        request_headers["Referer"] = referer
+    # все заголовки потока (UA/Referer/Cookie/...), не только UA/Referer
+    request_headers: dict[str, str] = {}
+    for header in headers or []:
+        name, sep, value = str(header).partition(":")
+        if sep and name.strip() and value.strip():
+            request_headers[name.strip()] = value.strip()
+    request_headers.setdefault(
+        "User-Agent",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 Chrome/120 Safari/537.36",
+    )
     try:
         request = urllib.request.Request(url, headers=request_headers)
         with urllib.request.urlopen(request, timeout=8) as response:
@@ -9836,6 +9837,7 @@ def _cached_captions_path(video_id: str, youtube_style: bool = None) -> str:
             srv3 = _captions_srv3_cache_path(video_id)
             if srv3.is_file() and srv3.stat().st_size > 0:
                 return str(srv3)
+            return ""  # в стиле YouTube ASS-кэш не подсовываем: SRV3 нужен свежий
         target = _captions_cache_path(video_id)
         if target.is_file() and target.stat().st_size > 0:
             return str(target)
@@ -9904,6 +9906,11 @@ def _prepare_captions(info: dict, video_id: str, youtube_style: bool = None) -> 
                 _CAPTIONS_COOLDOWN_UNTIL = time.time() + 120.0
                 return ""
             log_video(f"captions srv3 failed, fallback vtt: {exc}")
+    if youtube_style:
+        # SRV3 недоступен: прежний ASS-кэш лучше, чем скачивать VTT заново
+        ass_cached = _cached_captions_path(video_id, youtube_style=False)
+        if ass_cached:
+            return ass_cached
     track = pick_subtitle(info)
     if track is None:
         return ""
@@ -11475,10 +11482,10 @@ def _tls_handshake_status(host: str, port: int, timeout: float = 4.0) -> str:
         return "other"
 
 
-def iptv_tls_cert_bad_hosts(urls, timeout: float = 4.0, workers: int = 16) -> set:
-    """Хосты (https), чей сертификат не проходит проверку: истёк, не тому выдан, нет издателя.
+def iptv_tls_host_statuses(urls, timeout: float = 4.0, workers: int = 16) -> dict:
+    """Статус TLS по каждому https-хосту: 'ok' | 'cert' | 'other' (сеть/таймаут).
 
-    Сетевые и прочие сбои сюда не попадают - помечаем ровно проблему сертификата.
+    Различать важно: недопроверенный ('other') хост НЕ равен починенному ('ok').
     """
     from concurrent.futures import ThreadPoolExecutor
     from urllib.parse import urlparse
@@ -11487,18 +11494,47 @@ def iptv_tls_cert_bad_hosts(urls, timeout: float = 4.0, workers: int = 16) -> se
     for url in urls or []:
         parsed = urlparse(str(url or ""))
         if parsed.scheme == "https" and parsed.hostname:
-            hosts.add((parsed.hostname, parsed.port or 443))
+            hosts.add((parsed.hostname.lower(), parsed.port or 443))
     if not hosts:
-        return set()
-    bad: set[str] = set()
+        return {}
+    rank = {"ok": 0, "other": 1, "cert": 2}
+    statuses: dict[str, str] = {}
     with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
         for (host, port), status in zip(
             hosts,
             pool.map(lambda hp: _tls_handshake_status(hp[0], hp[1], timeout), hosts),
         ):
-            if status == "cert":
-                bad.add(host)
-    return bad
+            current = statuses.get(host)
+            if current is None or rank.get(status, 1) > rank.get(current, 1):
+                statuses[host] = status
+    return statuses
+
+
+def iptv_tls_cert_bad_hosts(urls, timeout: float = 4.0, workers: int = 16) -> set:
+    """Хосты (https), чей сертификат не проходит проверку: истёк, не тому выдан, нет издателя.
+
+    Сетевые и прочие сбои сюда не попадают - помечаем ровно проблему сертификата.
+    """
+    return {
+        host
+        for host, status in iptv_tls_host_statuses(urls, timeout, workers).items()
+        if status == "cert"
+    }
+
+
+def merge_tls_check_results(old_bad, statuses: dict) -> tuple[set, set]:
+    """Слияние свежей проверки в кэш плохих хостов.
+
+    Возвращает (new_bad, fixed): fixed - хосты, где сертификат теперь точно в
+    порядке ('ok'); недоступные ('other') старые записи не трогаем, хосты вне
+    этой проверки тоже сохраняем.
+    """
+    old = {str(h).lower() for h in (old_bad or set())}
+    normalized = {str(h).lower(): s for h, s in (statuses or {}).items()}
+    fresh_bad = {h for h, s in normalized.items() if s == "cert"}
+    fixed = {h for h, s in normalized.items() if s == "ok"} & old
+    # 'other' (недостижим сейчас) прежний статус не меняет: плохой остаётся плохим
+    return (old - fixed) | fresh_bad, fixed
 
 
 def _iptv_tls_hosts_setting(settings, key: str) -> set:
@@ -11531,8 +11567,9 @@ def _tls_bypass_allowed(url: str, settings=None) -> bool:
         return False
     if settings is None:
         settings = QSettings("SubQ", "YouTubeMusicWidget")
-    return host in _iptv_tls_hosts_setting(
-        settings, "iptv_tls_bad_hosts"
+    # плохой кэш старше TTL для обхода не годится: сначала перепроверка в диалоге
+    return host in load_iptv_tls_bad_hosts(
+        settings
     ) and host in _iptv_tls_hosts_setting(settings, "iptv_tls_approved_hosts")
 
 
@@ -11573,7 +11610,7 @@ def load_iptv_tls_bad_hosts(settings, now=None) -> set:
         return set()  # без даты кэш не доверяем
     if now is None:
         now = datetime.datetime.now()
-    if (now - checked_at).days >= TLS_BAD_HOSTS_TTL_DAYS:
+    if (now - checked_at).total_seconds() >= TLS_BAD_HOSTS_TTL_DAYS * 86400:
         return set()
     return hosts
 
@@ -12777,10 +12814,10 @@ class IptvTlsWorker(QThread):
 
     def run(self) -> None:
         try:
-            bad = iptv_tls_cert_bad_hosts(self._urls)
+            statuses = iptv_tls_host_statuses(self._urls)
         except Exception:
-            bad = set()
-        self.finished.emit(bad)
+            statuses = None  # ошибка проверки - не «всё хорошо»: обработчик игнорирует
+        self.finished.emit(statuses)
 
 
 class YtdlpUpdateCheckWorker(QThread):
@@ -12801,8 +12838,8 @@ class YtdlpUpdateExecWorker(QThread):
 
     finished = pyqtSignal(bool, str)  # успех, хвост вывода для статуса
 
-    def __init__(self, command) -> None:
-        super().__init__()
+    def __init__(self, command, parent=None) -> None:
+        super().__init__(parent)
         self._command = [str(part) for part in command]
 
     def run(self) -> None:
@@ -17294,11 +17331,15 @@ class LyricsScreen(QWidget):
         if not path:
             return
         pos_ms = int(getattr(self._mpv, "_position_ms", 0) or 0) if self._mpv else 0
+        live = bool(getattr(self, "_stream_live", False))
         self._play_mpv(
             path,
-            live=getattr(self, "_stream_live", False),
+            audio_source=getattr(self, "_stream_audio_source", ""),
+            headers=getattr(self, "_stream_headers", None),
+            live=live,
             captions=getattr(self, "_stream_subtitle_path", ""),
-            start_pos=pos_ms / 1000.0 if pos_ms > 1500 else 0.0,
+            # позиция - только VOD: у живого эфира time-pos не смещение от начала
+            start_pos=0.0 if live else (pos_ms / 1000.0 if pos_ms > 1500 else 0.0),
             keep_hls_bitrate=True,
         )
 
@@ -17471,6 +17512,8 @@ class LyricsScreen(QWidget):
         self._video_stopping = False  # новый запуск отменяет предыдущий stop
         self._stream_live = live
         self._stream_subtitle_path = captions
+        self._stream_audio_source = audio_source
+        self._stream_headers = list(headers or [])
         self._current_path = path
         if not keep_hls_bitrate:
             # новый канал/файл: лимит качества HLS с прошлой загрузки не наследуется
@@ -17876,9 +17919,9 @@ class LyricsScreen(QWidget):
             "cscale": getattr(self, "_enhance_cscale", "bilinear"),
             "dscale": getattr(self, "_enhance_dscale", "bilinear"),
         }
-        mpv = getattr(self, "_mpv", None)
-        if mpv is not None:
-            mpv.set_property("interpolation", self._gov_base["interpolation"])
+        if getattr(self, "_mpv", None) is not None:
+            # шаг 0: вернуть базовые шейдеры/vf/масштабы, снятые регулятором
+            self._apply_governor_step()
         timer = getattr(self, "_gov_timer", None)
         if timer is None:
             timer = self._gov_timer = QTimer(self)
@@ -19900,14 +19943,16 @@ class IptvDialog(QDialog):
         self._tls_checked_urls = urls
         worker = IptvTlsWorker(sorted(urls))
         worker.finished.connect(self._on_tls_checked)
+        _IPTV_CHECKERS.add(worker)  # живёт до finished, даже если диалог закроют
+        worker.finished.connect(lambda _s, w=worker: _IPTV_CHECKERS.discard(w))
         self._tls_worker = worker
         worker.start()
 
-    def _on_tls_checked(self, bad_hosts) -> None:
-        fresh = {str(h).lower() for h in (bad_hosts or set())}
-        checked_hosts = {iptv_tls_host_of(u) for u in self._tls_checked_urls}
-        # сертификат починили: хост снова хороший - согласие больше не нужно
-        fixed = (self._tls_bad_hosts & checked_hosts) - fresh
+    def _on_tls_checked(self, statuses) -> None:
+        if statuses is None:
+            return  # проверка не состоялась: кэш и согласия не трогаем
+        fresh, fixed = merge_tls_check_results(self._tls_bad_hosts, statuses)
+        # сертификат починили ('ok'): согласие на этом хосте больше не нужно
         revoked = fixed & self._tls_approved_hosts
         if revoked:
             self._tls_approved_hosts -= revoked
@@ -19923,7 +19968,12 @@ class IptvDialog(QDialog):
     def _stop_tls_worker(self) -> None:
         worker = getattr(self, "_tls_worker", None)
         if worker is not None and worker.isRunning():
-            worker.wait(2000)
+            # не ждём: воркер доживёт в _IPTV_CHECKERS, результат просто потеряем
+            try:
+                worker.finished.disconnect(self._on_tls_checked)
+            except (RuntimeError, TypeError):
+                pass
+            _IPTV_CHECKERS.add(worker)
 
     def _fill_list(self, *_args) -> None:
         self._kick_tls_check()
@@ -21970,6 +22020,8 @@ class MusicWidget(QMainWindow):
         # при запуске нет ни видео, ни текста - панель не должна занимать место
         QTimer.singleShot(0, self._lyrics_screen._sync_presence)
         self._build_tray()
+        # автопроверка yt-dlp - вне _build_tray: трея может не быть
+        QTimer.singleShot(5000, self._kick_ytdlp_update_check)
         self._check_dependencies()
         self._show_history()
         # радио: следим за окончанием трека
@@ -23218,7 +23270,6 @@ class MusicWidget(QMainWindow):
         tray.show()
         self._tray = tray
         self._tray_hint_shown = False
-        QTimer.singleShot(5000, self._kick_ytdlp_update_check)
 
     def _kick_ytdlp_update_check(self, force: bool = False) -> None:
         """Фоновая проверка релиза yt-dlp (авто - раз в сутки, вручную - всегда)."""
@@ -23239,14 +23290,15 @@ class MusicWidget(QMainWindow):
 
     def _on_ytdlp_latest(self, latest) -> None:
         latest = str(latest or "")
-        mark_ytdlp_check(self.settings, latest)
         installed = installed_yt_dlp_version()
         manual = bool(getattr(self, "_ytdlp_manual", False))
         self._ytdlp_manual = False
         if not latest:
+            # проверка не состоялась: суточный интервал не взводим, повторим в след. запуск
             if manual:
                 self.lbl_status.setText("Не удалось проверить обновление yt-dlp")
             return
+        mark_ytdlp_check(self.settings, latest)
         if not yt_dlp_remote_is_newer(installed, latest):
             if manual:
                 self.lbl_status.setText(f"yt-dlp актуален ({installed})")
@@ -23277,6 +23329,10 @@ class MusicWidget(QMainWindow):
                 )
 
     def _run_ytdlp_update(self) -> None:
+        running = getattr(self, "_ytdlp_exec_worker", None)
+        if running is not None and running.isRunning():
+            self.lbl_status.setText("Обновление yt-dlp уже выполняется…")
+            return
         self.lbl_status.setText("Обновляю yt-dlp…")
         uv_exe = shutil.which("uv") or "uv"
         worker = YtdlpUpdateExecWorker(

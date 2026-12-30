@@ -6994,13 +6994,66 @@ def test_iptv_tls_bad_hosts_and_bypass(monkeypatch) -> None:
     settings = FakeSettings()
     url = "https://bad.example/a.m3u8"
     assert main._tls_bypass_allowed(url, settings) is False
-    main._store_iptv_tls_hosts_setting(settings, "iptv_tls_bad_hosts", bad)
+    main.store_iptv_tls_bad_hosts(settings, bad)
     assert main._tls_bypass_allowed(url, settings) is False  # ещё не одобрен
     main._store_iptv_tls_hosts_setting(
         settings, "iptv_tls_approved_hosts", {"BAD.example"}
     )
     assert main._tls_bypass_allowed(url, settings) is True
     assert main._tls_bypass_allowed("https://ok.example/c.m3u8", settings) is False
+
+
+def test_merge_tls_check_results() -> None:
+    """'other' не равен 'ok': недоступный хост не теряет запись и согласие."""
+    new_bad, fixed = main.merge_tls_check_results(
+        {"a.example", "b.example", "c.example"},
+        {"a.example": "ok", "b.example": "other", "d.example": "cert"},
+    )
+    assert fixed == {"a.example"}  # починен только подтверждённо рабочий
+    assert new_bad == {
+        "b.example",
+        "c.example",
+        "d.example",
+    }  # c вне проверки - сохранён
+
+
+def test_ytdlp_exec_worker_accepts_parent(qapp) -> None:
+    """Регрессия: конструктор обязан принимать родителя (иначе обновление не стартует)."""
+    worker = main.YtdlpUpdateExecWorker(["uv", "--version"], None)
+    assert worker._command == ["uv", "--version"]
+
+
+def test_cached_captions_youtube_style_never_returns_ass(tmp_path, monkeypatch) -> None:
+    """Стиль YouTube: ASS-кэш не подсовывается вместо SRV3; mine - наоборот."""
+    srv3_file = tmp_path / "v.captions.srv3"
+    ass_file = tmp_path / "v.captions.ass"
+    monkeypatch.setattr(main, "_captions_srv3_cache_path", lambda _vid: srv3_file)
+    monkeypatch.setattr(main, "_captions_cache_path", lambda _vid: ass_file)
+    ass_file.write_text("ass", encoding="utf-8")
+    assert main._cached_captions_path("v", youtube_style=True) == ""  # srv3 ещё нет
+    assert main._cached_captions_path("v", youtube_style=False) == str(ass_file)
+    srv3_file.write_text("<timedtext/>", encoding="utf-8")
+    assert main._cached_captions_path("v", youtube_style=True) == str(srv3_file)
+
+
+def test_prepare_captions_youtube_falls_back_to_ass_cache(
+    tmp_path, monkeypatch
+) -> None:
+    """SRV3 недоступен - берём прежний ASS-кэш, а не качаем VTT заново."""
+    ass_file = tmp_path / "v.captions.ass"
+    ass_file.write_text("ass", encoding="utf-8")
+    monkeypatch.setattr(
+        main, "_captions_srv3_cache_path", lambda _vid: tmp_path / "no.srv3"
+    )
+    monkeypatch.setattr(main, "_captions_cache_path", lambda _vid: ass_file)
+    monkeypatch.setattr(main, "pick_subtitle_srv3", lambda _info: None)
+    monkeypatch.setattr(
+        main,
+        "pick_subtitle",
+        lambda _info: (_ for _ in ()).throw(AssertionError("VTT не нужен")),
+    )
+    monkeypatch.setattr(main, "_CAPTIONS_COOLDOWN_UNTIL", 0.0)
+    assert main._prepare_captions({}, "v", youtube_style=True) == str(ass_file)
 
 
 # --- обновление yt-dlp: сравнение версий, троттлинг, команда ---
