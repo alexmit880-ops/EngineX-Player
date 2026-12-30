@@ -7056,6 +7056,21 @@ def test_prepare_captions_youtube_falls_back_to_ass_cache(
     assert main._prepare_captions({}, "v", youtube_style=True) == str(ass_file)
 
 
+def test_mpv_launch_args_tscale_valid_for_weak_gpu() -> None:
+    """Регрессия: --tscale=bilinear не существует в mpv 0.42, mpv падал на старте видео."""
+    args = main.mpv_launch_args(
+        r"C:\mpv\mpv.exe", 1234, r"\\.\pipe\test", weak_gpu=True
+    )
+    tscale = [a for a in args if a.startswith("--tscale=")]
+    assert tscale == ["--tscale=linear"]
+    args_strong = main.mpv_launch_args(
+        r"C:\mpv\mpv.exe", 1234, r"\\.\pipe\test", weak_gpu=False
+    )
+    assert [a for a in args_strong if a.startswith("--tscale=")] == [
+        "--tscale=mitchell"
+    ]
+
+
 # --- обновление yt-dlp: сравнение версий, троттлинг, команда ---
 
 

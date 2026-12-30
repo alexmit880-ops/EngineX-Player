@@ -7420,7 +7420,8 @@ def mpv_launch_args(
         "--dscale=bilinear" if weak_gpu else "--dscale=mitchell",
         "--video-sync=display-resample",
         "--interpolation=no",
-        "--tscale=bilinear" if weak_gpu else "--tscale=mitchell",
+        # tscale: у mpv 0.42 нет значения bilinear (есть linear) - с ним mpv падает на старте
+        "--tscale=linear" if weak_gpu else "--tscale=mitchell",
         "--deband=no",
         "--tone-mapping=bt.2390",
         "--hdr-compute-peak=no",
@@ -15368,12 +15369,21 @@ class MpvEngine(QObject):
         if self._config_dir:
             args.append(f"--config-dir={self._config_dir}")
         env = rife_runtime_env()
+        # stderr mpv - в файл (хвост - в video.log при падении): иначе фатальные
+        # ошибки запуска (неверный аргумент и т.п.) невидимы в принципе
+        self._close_stderr_capture()
+        try:
+            self._stderr_fh = open(_video_cache_dir() / "mpv_stderr.log", "wb")
+        except OSError:
+            self._stderr_fh = None
         try:
             self._process = subprocess.Popen(
                 args,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=self._stderr_fh
+                if self._stderr_fh is not None
+                else subprocess.DEVNULL,
                 env=env,
                 creationflags=_hidden_process_flags(),
             )
@@ -15452,9 +15462,39 @@ class MpvEngine(QObject):
         if getattr(self, "_idle_quitting", False):
             # штатный выход простаивающего движка — не авария
             self._idle_quitting = False
+            self._close_stderr_capture()
             log_video("mpv idle-quit завершён")
         else:
+            self._log_stderr_tail()
             self.failed.emit(f"mpv завершился (код {code})")
+
+    def _close_stderr_capture(self) -> None:
+        fh = self.__dict__.get("_stderr_fh")
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+            self.__dict__["_stderr_fh"] = None
+
+    def _log_stderr_tail(self) -> None:
+        fh = self.__dict__.get("_stderr_fh")
+        if fh is None:
+            return
+        tail = ""
+        try:
+            fh.flush()
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - 8192))
+            tail = fh.read().decode("utf-8", "replace")
+        except (OSError, ValueError):
+            tail = ""
+        self._close_stderr_capture()
+        for line in tail.splitlines()[-8:]:
+            line = line.strip()
+            if line:
+                log_video(f"mpv stderr: {line[:200]}")
 
     def is_running(self) -> bool:
         return self._process is not None and self._process.poll() is None
