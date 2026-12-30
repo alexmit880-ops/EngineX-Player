@@ -7003,6 +7003,72 @@ def test_iptv_tls_bad_hosts_and_bypass(monkeypatch) -> None:
     assert main._tls_bypass_allowed("https://ok.example/c.m3u8", settings) is False
 
 
+# --- обновление yt-dlp: сравнение версий, троттлинг, команда ---
+
+
+class _FakeSettingsYtdlp:
+    def __init__(self) -> None:
+        self.data: dict = {}
+
+    def value(self, key, default=None):
+        return self.data.get(key, default)
+
+    def setValue(self, key, value) -> None:
+        self.data[key] = value
+
+
+def test_yt_dlp_remote_is_newer() -> None:
+    assert main.yt_dlp_remote_is_newer("2026.12.12", "2026.12.13") is True
+    assert main.yt_dlp_remote_is_newer("2026.12.12", "2026.12.12") is False
+    assert main.yt_dlp_remote_is_newer("2026.12.13", "2026.12.12") is False
+    assert main.yt_dlp_remote_is_newer("2027.01.01", "2026.12.12") is False
+    assert main.yt_dlp_remote_is_newer("", "2026.12.12") is True
+    assert main.yt_dlp_remote_is_newer("2026.12.12", "") is False
+
+
+def test_ytdlp_update_check_throttle() -> None:
+    settings = _FakeSettingsYtdlp()
+    assert main.ytdlp_update_check_due(settings, now=1000.0) is True  # нет метки
+    main.mark_ytdlp_check(settings, "2026.12.13", now=1000.0)
+    assert main.ytdlp_update_check_due(settings, now=1000.0 + 3600) is False
+    assert (
+        main.ytdlp_update_check_due(settings, now=1000.0 + main.YTDLP_CHECK_INTERVAL_S)
+        is True
+    )
+    assert settings.value("ytdlp_latest_seen") == "2026.12.13"
+
+
+def test_fetch_yt_dlp_latest_version(monkeypatch) -> None:
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"tag_name": "2026.12.13"}
+
+    class FakeSession:
+        def get(self, url, headers=None, timeout=None):
+            assert url == main.YTDLP_RELEASES_URL
+            return FakeResponse()
+
+    monkeypatch.setattr(main, "http_session", lambda: FakeSession())
+    assert main.fetch_yt_dlp_latest_version() == "2026.12.13"
+
+
+def test_yt_dlp_update_command_and_inplace_gate() -> None:
+    assert main.yt_dlp_update_command(r"C:\proj\.venv\Scripts\python.exe", "uv") == [
+        "uv",
+        "pip",
+        "install",
+        "--python",
+        r"C:\proj\.venv\Scripts\python.exe",
+        "-U",
+        "yt-dlp",
+    ]
+    assert main.yt_dlp_update_inplace_allowed(frozen=False) is True
+    assert main.yt_dlp_update_inplace_allowed(frozen=True) is False
+
+
 def test_tls_verify_value_resets_and_revoke() -> None:
     """tls-verify=no только для одобренного хоста; следующий канал - снова с проверкой."""
 

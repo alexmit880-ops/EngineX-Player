@@ -9744,6 +9744,89 @@ def set_sub_style_youtube(enabled: bool, settings=None) -> bool:
     return bool(enabled)
 
 
+YTDLP_RELEASES_URL = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"
+YTDLP_CHECK_INTERVAL_S = 24 * 3600
+
+
+def installed_yt_dlp_version() -> str:
+    try:
+        from yt_dlp.version import __version__
+
+        return str(__version__)
+    except Exception:
+        return ""
+
+
+def _yt_dlp_version_core(version: str) -> tuple:
+    parts = []
+    for chunk in str(version or "").split("."):
+        digits = ""
+        for char in chunk:
+            if char.isdigit():
+                digits += char
+            else:
+                break
+        parts.append(int(digits) if digits else 0)
+    return tuple(parts)
+
+
+def yt_dlp_remote_is_newer(installed: str, remote: str) -> bool:
+    """Релиз yt-dlp новее установленного (версии вида 2026.12.12 сравниваем по ядру)."""
+    if not remote:
+        return False
+    if not installed:
+        return True
+    return _yt_dlp_version_core(remote) > _yt_dlp_version_core(installed)
+
+
+def fetch_yt_dlp_latest_version(timeout=(5, 10)) -> str:
+    """Тег последнего релиза yt-dlp с GitHub; исключение - наверх вызывающему."""
+    response = http_session().get(
+        YTDLP_RELEASES_URL,
+        headers={"Accept": "application/vnd.github+json"},
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    return str(response.json().get("tag_name") or "")
+
+
+def ytdlp_update_check_due(settings=None, now: float = None) -> bool:
+    """Автопроверка - не чаще раза в сутки (ключ ytdlp_checked_at, эпоха)."""
+    if settings is None:
+        settings = QSettings("SubQ", "YouTubeMusicWidget")
+    if now is None:
+        now = time.time()
+    raw = str(settings.value("ytdlp_checked_at", "") or "")
+    if not raw:
+        return True
+    try:
+        last = float(raw)
+    except (TypeError, ValueError):
+        return True
+    return now - last >= YTDLP_CHECK_INTERVAL_S
+
+
+def mark_ytdlp_check(settings=None, latest: str = "", now: float = None) -> None:
+    if settings is None:
+        settings = QSettings("SubQ", "YouTubeMusicWidget")
+    if now is None:
+        now = time.time()
+    settings.setValue("ytdlp_checked_at", repr(float(now)))
+    settings.setValue("ytdlp_latest_seen", str(latest or ""))
+
+
+def yt_dlp_update_inplace_allowed(frozen: bool = None) -> bool:
+    """Обновить yt-dlp на месте можно только в запуске из исходников (не в exe)."""
+    if frozen is None:
+        frozen = bool(getattr(sys, "frozen", False))
+    return not frozen
+
+
+def yt_dlp_update_command(python_exe: str, uv_exe: str = "uv") -> list:
+    """Команда обновления yt-dlp в окружении (как при ручном обновлении)."""
+    return [uv_exe, "pip", "install", "--python", str(python_exe), "-U", "yt-dlp"]
+
+
 def _cached_captions_path(video_id: str, youtube_style: bool = None) -> str:
     """Готовые субтитры из кэша: SRV3 - при стиле YouTube, иначе только ASS."""
     if youtube_style is None:
@@ -12698,6 +12781,39 @@ class IptvTlsWorker(QThread):
         except Exception:
             bad = set()
         self.finished.emit(bad)
+
+
+class YtdlpUpdateCheckWorker(QThread):
+    """Фоновая проверка свежего релиза yt-dlp на GitHub."""
+
+    finished = pyqtSignal(str)  # тег последнего релиза или "" при ошибке
+
+    def run(self) -> None:
+        try:
+            latest = fetch_yt_dlp_latest_version()
+        except Exception:
+            latest = ""
+        self.finished.emit(latest)
+
+
+class YtdlpUpdateExecWorker(QThread):
+    """Выполняет команду обновления yt-dlp (только запуск из исходников)."""
+
+    finished = pyqtSignal(bool, str)  # успех, хвост вывода для статуса
+
+    def __init__(self, command) -> None:
+        super().__init__()
+        self._command = [str(part) for part in command]
+
+    def run(self) -> None:
+        try:
+            result = subprocess.run(
+                self._command, capture_output=True, text=True, timeout=600
+            )
+            tail = ((result.stdout or "") + (result.stderr or "")).strip()[-300:]
+            self.finished.emit(result.returncode == 0, tail)
+        except Exception as exc:
+            self.finished.emit(False, str(exc)[:300])
 
 
 class ArchiveSearchWorker(QThread):
@@ -23102,6 +23218,85 @@ class MusicWidget(QMainWindow):
         tray.show()
         self._tray = tray
         self._tray_hint_shown = False
+        QTimer.singleShot(5000, self._kick_ytdlp_update_check)
+
+    def _kick_ytdlp_update_check(self, force: bool = False) -> None:
+        """Фоновая проверка релиза yt-dlp (авто - раз в сутки, вручную - всегда)."""
+        if not force and not ytdlp_update_check_due(self.settings):
+            return
+        worker = getattr(self, "_ytdlp_worker", None)
+        if worker is not None and worker.isRunning():
+            return
+        worker = YtdlpUpdateCheckWorker(self)
+        worker.finished.connect(self._on_ytdlp_latest)
+        self._ytdlp_worker = worker
+        worker.start()
+
+    def _check_ytdlp_update_now(self) -> None:
+        self._ytdlp_manual = True
+        self.lbl_status.setText("Проверяю обновление yt-dlp…")
+        self._kick_ytdlp_update_check(force=True)
+
+    def _on_ytdlp_latest(self, latest) -> None:
+        latest = str(latest or "")
+        mark_ytdlp_check(self.settings, latest)
+        installed = installed_yt_dlp_version()
+        manual = bool(getattr(self, "_ytdlp_manual", False))
+        self._ytdlp_manual = False
+        if not latest:
+            if manual:
+                self.lbl_status.setText("Не удалось проверить обновление yt-dlp")
+            return
+        if not yt_dlp_remote_is_newer(installed, latest):
+            if manual:
+                self.lbl_status.setText(f"yt-dlp актуален ({installed})")
+            return
+        text = f"Вышел yt-dlp {latest} (у вас {installed})"
+        if yt_dlp_update_inplace_allowed():
+            answer = QMessageBox.question(
+                self,
+                "Обновление yt-dlp",
+                text
+                + ".\nОбновить сейчас? После обновления приложение нужно перезапустить.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if answer == QMessageBox.StandardButton.Yes:
+                self._run_ytdlp_update()
+            else:
+                self.lbl_status.setText(text + " — обновите позже в этом меню")
+        else:
+            # в собранном exe yt-dlp вшит в приложение: обновление - с новой версией
+            self.lbl_status.setText(
+                text + ": обновление придёт с новой версией приложения"
+            )
+            tray = getattr(self, "_tray", None)
+            if tray is not None:
+                tray.showMessage(
+                    APP_TITLE, text + ". Обновление — в новой версии приложения."
+                )
+
+    def _run_ytdlp_update(self) -> None:
+        self.lbl_status.setText("Обновляю yt-dlp…")
+        uv_exe = shutil.which("uv") or "uv"
+        worker = YtdlpUpdateExecWorker(
+            yt_dlp_update_command(sys.executable, uv_exe), self
+        )
+        worker.finished.connect(self._on_ytdlp_updated)
+        self._ytdlp_exec_worker = worker
+        worker.start()
+
+    def _on_ytdlp_updated(self, ok, tail) -> None:
+        if ok:
+            self.lbl_status.setText("yt-dlp обновлён — перезапустите приложение")
+            QMessageBox.information(
+                self,
+                "yt-dlp",
+                "yt-dlp обновлён. Перезапустите приложение, чтобы подхватить новую версию.",
+            )
+        else:
+            self.lbl_status.setText("Ошибка обновления yt-dlp")
+            QMessageBox.warning(self, "yt-dlp", f"Не удалось обновить yt-dlp:\n{tail}")
 
     def _on_tray_activated(self, reason) -> None:
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
@@ -27875,6 +28070,8 @@ class MusicWidget(QMainWindow):
         ryd_toggle.setCheckable(True)
         ryd_toggle.setChecked(self._ryd_enabled())
         ryd_toggle.toggled.connect(self._set_ryd_enabled)
+        ytdlp_check = menu.addAction("Проверить обновление yt-dlp")
+        ytdlp_check.triggered.connect(self._check_ytdlp_update_now)
         sleep_menu = menu.addMenu("Таймер сна")
         for mins, label in (
             (0, "Выкл"),
