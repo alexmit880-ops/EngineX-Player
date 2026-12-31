@@ -2828,7 +2828,12 @@ class YTMusicService:
         try:
             data = self.yt.get_charts(country="RU")
         except Exception:
-            data = self.yt.get_charts()
+            try:
+                data = self.yt.get_charts()
+            except Exception:
+                # upstream поменял формат ответа (ytmusicapi падает на парсинге) -
+                # чарты недоступны, но это не повод ронять подборки и главную
+                return [], []
         playlists: list[dict] = []
         for entry in (data.get("videos") or [])[:limit]:
             playlist_id = entry.get("playlistId")
@@ -12619,8 +12624,13 @@ class HomeFeedWorker(QThread):
 
     def run(self) -> None:
         try:
-            songs, playlists = self.service.get_charts_overview()
-            merged = list(playlists)
+            try:
+                songs, playlists = self.service.get_charts_overview()
+            except Exception as exc:
+                # чарты легли - подборки ниже всё равно нужны пользователю
+                log_video(f"picks charts failed: {exc}")
+                songs, playlists = [], []
+            merged = list(playlists or [])
             known = {p["id"] for p in merged}
             try:
                 for pick in self.service.get_home_playlists():
@@ -12642,7 +12652,7 @@ class HomeFeedWorker(QThread):
                 picks = picks + soundcloud_official_sets()
             except Exception as exc:
                 log_video(f"picks soundcloud failed: {exc}")
-            self.finished.emit((songs, picks))
+            self.finished.emit((list(songs or []), picks))
         except Exception as exc:
             self.finished.emit(exc)
 

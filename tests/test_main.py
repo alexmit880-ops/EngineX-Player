@@ -7220,6 +7220,48 @@ def test_audio_tracks_button_replaces_tv_and_picks_track(qapp) -> None:
         screen.close()
 
 
+def test_charts_overview_returns_empty_on_upstream_failure() -> None:
+    """ytmusicapi падает на новом формате ответа - сервис отдаёт пусто, не исключение."""
+
+    class BrokenYt:
+        def get_charts(self, country=None):
+            raise KeyError("musicShelfRenderer")
+
+    svc = main.YTMusicService.__new__(main.YTMusicService)
+    svc.yt = BrokenYt()
+    assert svc.get_charts_overview() == ([], [])
+
+
+def test_home_feed_worker_still_emits_picks_when_charts_fail(monkeypatch) -> None:
+    """Чарты/главная легли - подборки категорий всё равно собираются и эмитятся."""
+
+    class BrokenService:
+        def get_charts_overview(self):
+            raise KeyError("musicShelfRenderer")
+
+        def get_home_playlists(self):
+            raise RuntimeError("home down")
+
+    monkeypatch.setattr(
+        main, "youtube_category_picks", lambda: [{"id": "ytcat:x", "title": "Cat"}]
+    )
+    monkeypatch.setattr(
+        main, "rutube_categories", lambda: [{"id": "rt:1", "title": "RU"}]
+    )
+    monkeypatch.setattr(
+        main, "soundcloud_official_sets", lambda: [{"id": "sc:1", "title": "SC"}]
+    )
+    got: list = []
+    worker = main.HomeFeedWorker(BrokenService())
+    worker.finished.connect(got.append)
+    worker.run()
+    assert len(got) == 1
+    songs, picks = got[0]
+    assert songs == []
+    ids = {p["id"] for p in picks}
+    assert {"ytcat:x", "rt:1", "sc:1"} <= ids
+
+
 def test_mpv_launch_args_tscale_valid_for_weak_gpu() -> None:
     """Регрессия: --tscale=bilinear не существует в mpv 0.42, mpv падал на старте видео."""
     args = main.mpv_launch_args(
