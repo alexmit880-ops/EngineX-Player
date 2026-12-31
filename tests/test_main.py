@@ -7056,6 +7056,45 @@ def test_prepare_captions_youtube_falls_back_to_ass_cache(
     assert main._prepare_captions({}, "v", youtube_style=True) == str(ass_file)
 
 
+def test_audio_pick_prefers_original_over_spanish_autodub() -> None:
+    """Автодубляж на испанском не должен обыгрывать оригинальную дорожку."""
+    original = {
+        "lang": "en",
+        "title": "English (original)",
+        "codec": "aac",
+        "default": True,
+    }
+    spanish = {"lang": "es", "title": "Spanish (auto-dubbed)", "codec": "aac"}
+    assert main.audio_track_score(original) > main.audio_track_score(spanish)
+    # и память по серии не должна приклеивать чужой дубляж
+    mem = ("es", "Spanish (auto-dubbed)")
+    assert main.audio_track_score(original, mem) > main.audio_track_score(spanish, mem)
+
+
+def test_audio_pick_ru_dub_still_wins() -> None:
+    """Русский дубляж по-прежнему лучше оригинала."""
+    original = {
+        "lang": "en",
+        "title": "English (original)",
+        "codec": "aac",
+        "default": True,
+    }
+    russian = {"lang": "ru", "title": "Русский (дубляж)", "codec": "aac"}
+    assert main.audio_track_score(russian) > main.audio_track_score(original)
+
+
+def test_songrow_long_title_fits_and_has_tooltip(qapp) -> None:
+    """Длинное название не налезает на подпись: строке хватает высоты, есть тултип."""
+    song = Song(
+        video_id="abc123",
+        title="RAID: Длинное название видео которое никак не помещается в одну строку списка",
+        artists="Канал",
+    )
+    row = main.SongRow(song)
+    assert row.height() >= 60
+    assert row.title.toolTip() == song.title
+
+
 def test_mpv_launch_args_tscale_valid_for_weak_gpu() -> None:
     """Регрессия: --tscale=bilinear не существует в mpv 0.42, mpv падал на старте видео."""
     args = main.mpv_launch_args(

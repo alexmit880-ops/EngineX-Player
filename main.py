@@ -6728,15 +6728,30 @@ def _dub_keywords_score(title) -> int:
 
 
 def audio_track_score(track: dict, memory=None) -> int:
-    """Рейтинг аудиодорожки: русская озвучка прежде всего."""
+    """Рейтинг аудиодорожки: русская озвучка прежде всего.
+
+    Бонус за «дубляж» в названии - только русским дорожкам: иначе чужой
+    автодубляж (напр. «Spanish (auto-dubbed)») обгонял оригинал по ключевому
+    слову dub, и видео само переводилось на испанский.
+    """
     lang = normalize_lang(track.get("lang"))
     title = str(track.get("title") or "")
-    score = _dub_keywords_score(title)
+    low = title.lower()
+    is_ru = lang == "ru" or "русск" in low or "russian" in low
+    score = _dub_keywords_score(title) if is_ru else 0
+    if not is_ru and ("auto-dub" in low or "auto dub" in low or "автодуб" in low):
+        score -= 1000  # чужой автодубляж хуже оригинала на любом языке
     if lang == "ru":
         score += 1000
-    elif "русск" in title.lower() or "russian" in title.lower():
+    elif "русск" in low or "russian" in low:
         score += 800
-    if memory and lang == memory[0] and _norm_title(title) == memory[1] and memory[1]:
+    if (
+        memory
+        and normalize_lang(memory[0]) == "ru"  # память не приклеивает чужой дубляж
+        and lang == memory[0]
+        and _norm_title(title) == memory[1]
+        and memory[1]
+    ):
         score += 10000
     channels = int(track.get("demux-channel-count") or track.get("channels") or 0)
     if channels > 2:
@@ -13881,7 +13896,8 @@ class SongRow(QFrame):
         self.song = song
         self._playing = False
         self._alt = alt
-        self.setFixedHeight(44)
+        # 64px: заголовок в 2 строки (13px) + подпись (11px) без налезания текста
+        self.setFixedHeight(64)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._set_style(hover=False)
         lay = QHBoxLayout(self)
@@ -13915,6 +13931,7 @@ class SongRow(QFrame):
         self.title = QLabel(song.title)
         self.title.setStyleSheet("color: #fff; font-weight: 600; font-size: 13px;")
         self.title.setWordWrap(True)
+        self.title.setToolTip(song.title)
 
         self.sub = QLabel(
             f"{song.artists}" + (f" · {song.album}" if song.album else "")
