@@ -11296,8 +11296,7 @@ SERVICE_ICONS = {
 
 ARCHIVE_AUDIO_EXTS = (".mp3", ".flac", ".ogg", ".m4a", ".opus", ".wav")
 IPTV_SHOW_LIMIT = 5000
-IPTV_BUILTIN_ASSET = "assets/iptv_builtin.json"
-IPTV_BUILTIN_VERSION = "2026-12-28-tricolor-3"
+# В релиз каналы НЕ вшиваем: пользователь сам добавляет плейлист в диалоге IPTV.
 
 # Канонические имена/группы/идентификаторы для каналов из подписки Триколор:
 # старые записи пользователя (без tvg_id) склеиваются с проверенными источниками.
@@ -11828,68 +11827,8 @@ _IPTV_LIBRARY_LOCK = (
 )  # RLock: save_iptv_library зовут из locked-секций
 
 
-def load_iptv_builtin() -> tuple[str, list[dict]]:
-    """Проверенный набор каналов из подписки Триколор, встроенный в приложение."""
-    try:
-        data = json.loads(_asset_path(IPTV_BUILTIN_ASSET).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return "", []
-    if not isinstance(data, dict):
-        return "", []
-    version = str(data.get("version") or "")
-    channels = [
-        {**item, "probe_v": PROBE_VERSION}
-        for item in (data.get("channels") or [])
-        if isinstance(item, dict) and item.get("url")
-    ]
-    return version, channels
-
-
-def ensure_iptv_builtin(settings) -> tuple[list[dict], int]:
-    """Один раз добавляет встроенные каналы Триколора и связывает старые записи.
-
-    Пользовательская библиотека, источники и история (last_played) сохраняются;
-    добавленные источники помечаются проверенными.
-    """
-    version, builtin = load_iptv_builtin()
-    if not version or not builtin:
-        return load_iptv_library(), 0
-    applied = ""
-    if settings is not None:
-        applied = str(settings.value("iptv_builtin_version", "") or "")
-    if applied == version:
-        return load_iptv_library(), 0
-    with _IPTV_LIBRARY_LOCK:
-        # ключи избранного мигрируем по старым именам до канонизации
-        fav_map: dict[str, str] = {}
-        existing: list[dict] = []
-        for item in load_iptv_library():
-            tid = str(item.get("tvg_id") or "").strip().casefold()
-            legacy_key = (
-                f"id:{tid}"
-                if tid
-                else "name:" + " ".join(str(item.get("name") or "").casefold().split())
-            )
-            canon = canonicalize_iptv_channel(item)
-            new_key = iptv_channel_key(
-                str(canon.get("name") or ""), str(canon.get("tvg_id") or "")
-            )
-            if legacy_key != new_key:
-                fav_map[legacy_key] = new_key
-            existing.append(canon)
-        if fav_map and settings is not None:
-            favorites = load_iptv_favorites(settings)
-            migrated = {fav_map.get(key, key) for key in favorites}
-            if migrated != favorites:
-                save_iptv_favorites(settings, migrated)
-        # лимит не должен отрезать встроенные каналы в конце списка
-        merged, stats = merge_iptv_library(
-            existing, builtin, limit=max(5000, len(existing) + len(builtin))
-        )
-        # версия - только после успешной записи, иначе сид потерян навсегда
-        if save_iptv_library(merged) and settings is not None:
-            settings.setValue("iptv_builtin_version", version)
-    return merged, int(stats.get("added") or 0)
+# Встроенных каналов в приложении нет: ensure/load builtin-сидинга не существует,
+# диалог IPTV показывает только пользовательскую библиотеку (load_iptv_library).
 
 
 def save_iptv_check_results(
@@ -19861,7 +19800,7 @@ class IptvDialog(QDialog):
                 )
                 if self._channels:
                     save_iptv_library(self._channels)
-        self._channels, _seeded = ensure_iptv_builtin(self.settings)
+        self._channels = load_iptv_library()  # только библиотека пользователя
         self._favorites = load_iptv_favorites(self.settings)
         self._refresh_group_filter()
         self._fill_list()

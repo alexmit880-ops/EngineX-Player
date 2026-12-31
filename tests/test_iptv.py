@@ -6,6 +6,8 @@ Written before implementation; these checks describe user-visible behavior.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from PyQt6.QtCore import QEvent, Qt
 from PyQt6.QtGui import QKeyEvent
@@ -357,69 +359,22 @@ def test_iptv_step_cycles_filtered_queue(qapp):
     assert stub._iptv_index == 1 and stub.calls[-1] == ("Второй", "http://b")
 
 
-def test_builtin_seed_adds_tricolor_channels_and_links_zhivi(
-    qapp, tmp_path, monkeypatch
-):
+def test_release_ships_no_builtin_channels(qapp, tmp_path, monkeypatch):
+    """В релизе нет встроенных каналов: пользователь добавляет плейлист сам."""
+    repo_asset = Path(main.__file__).parent / "assets" / "iptv_builtin.json"
+    assert not repo_asset.exists()
+    assert not hasattr(main, "ensure_iptv_builtin")
+    assert not hasattr(main, "load_iptv_builtin")
     monkeypatch.setattr(main, "_app_data_dir", lambda: tmp_path)
-    version, builtin = main.load_iptv_builtin()
-    assert version and builtin
-    by_name = {c["name"]: c for c in builtin}
-    zhivi = by_name["Живи! (Спортивный)"]
-    assert zhivi["group"] == "Спортивные"
-    assert zhivi["url"] == "http://176.113.48.221:8986/55"
-    for required in (
-        "Живи Активно",
-        "Волейбол",
-        "Спортивный",
-        "Матч ТВ HD",
-        "Матч! Арена",
-        "Матч! Игра",
-        "Матч! Страна",
-        "Матч Премьер",
-        "КХЛ",
-        "CGTN Русский",
-        "Магас",
-        "Ямал Медиа",
-        "TV Губерния",
-        "Чаваш Ен",
-        "Буряад ТВ",
-    ):
-        assert required in by_name, f"нет канала {required} в наборе Триколор"
-    urls = [c["url"] for c in builtin]
-    assert len(urls) == len(set(urls))
-    assert all(c.get("alive") is True for c in builtin)
-    assert all(c.get("probe_v") == main.PROBE_VERSION for c in builtin)
-
-    # existing old library gets new live sources, legacy dead Zhivi links to seed
-    old = [
-        {
-            "name": "Живи",
-            "group": "Развлекательные",
-            "url": "http://195.18.23.20:8000/play/10/index.m3u8",
-            "alive": None,
-            "last_played": "2026-12-01T12:00:00",
-        }
-    ]
-    main.save_iptv_library(old)
-    settings = FakeSettings()
-    added_channels, added = main.ensure_iptv_builtin(settings)
-    assert added >= len(builtin)
-    stored = {c["url"]: c for c in added_channels}
-    legacy = stored["http://195.18.23.20:8000/play/10/index.m3u8"]
-    assert legacy["tvg_id"] == "zhivi"
-    assert legacy["group"] == "Спортивные"
-    assert legacy["name"] == "Живи! (Спортивный)"
-    assert legacy["last_played"] == "2026-12-01T12:00:00"  # user history kept
-    assert zhivi["url"] in stored
-
-    # mirror selection prefers live seeded URL over old unknown one
-    mirrors = [legacy, stored[zhivi["url"]]]
-    assert main.iptv_pick_primary(mirrors)["url"] == zhivi["url"]
-
-    # second run is idempotent
-    again, added_again = main.ensure_iptv_builtin(settings)
-    assert added_again == 0
-    assert len(again) == len(added_channels)
+    main.save_iptv_library(
+        [{"name": "Мой канал", "url": "http://live.test/mine", "alive": True}]
+    )
+    dialog = main.IptvDialog(FakeSettings())
+    try:
+        assert dialog.list.count() == 1
+        assert "Мой канал" in dialog.list.item(0).text()
+    finally:
+        dialog.close()
 
 
 def test_queue_index_resolves_by_channel_key_for_mirror_urls(qapp):
@@ -492,18 +447,14 @@ def test_dialog_done_stops_check_worker_on_accept(qapp, tmp_path, monkeypatch):
         dialog.close()
 
 
-def test_failed_save_does_not_mark_builtin_version(tmp_path, monkeypatch):
-    """Неудавшаяся запись библиотеки не помечает сид применённым."""
+def test_save_failure_returns_false(tmp_path, monkeypatch):
+    """Неудавшаяся запись библиотеки честно возвращает False."""
     monkeypatch.setattr(main, "_app_data_dir", lambda: tmp_path)
-    main.save_iptv_library([{"name": "Живи", "url": "http://old.test/zhivi"}])
 
     def boom(*_args, **_kwargs):
         raise OSError("disk full")
 
     monkeypatch.setattr(main.os, "replace", boom)
-    settings = FakeSettings()
-    main.ensure_iptv_builtin(settings)
-    assert settings.value("iptv_builtin_version", "") == ""
     assert main.save_iptv_library([{"url": "http://x"}]) is False
 
 
