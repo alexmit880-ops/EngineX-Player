@@ -7427,7 +7427,7 @@ def mpv_launch_args(
     без interpolation/deband/динамического tone-mapping — тяжёлый профиль
     на gpu-next давал перекомпиляции шейдеров по 4–14 с и перегруз в fullscreen.
     На слабом GPU (weak_gpu) скейлеры упрощаем до bilinear — spline36 на
-    Polaris даёт рваный пейсинг кадров. Аудиобуфер 0.4 с вместо умолчания
+    Polaris даёт рваный пейсинг кадров. Аудиобуфер 0.8 с вместо умолчания
     mpv заметно реже даёт WASAPI-андераны.
     rtx=True (только для окна): нативное d3d11va-декодирование под d3d11vpp.
     """
@@ -7459,7 +7459,7 @@ def mpv_launch_args(
         "--demuxer-readahead-secs=30",
         "--network-timeout=15",
         "--audio-samplerate=48000",
-        "--audio-buffer=0.4",
+        "--audio-buffer=0.8",
         f"--scale={scale}",
         f"--cscale={scale}",
         "--dscale=bilinear" if weak_gpu else "--dscale=mitchell",
@@ -13514,8 +13514,9 @@ def apply_stream_buffering(engine, live: bool) -> None:
     (cache-pause до 30 с кэша, ожидание до 5 с), иначе он едет по краю
     окна HLS и замирает на каждом джиттере сети. Назад держать почти
     нечего: место в общем потолке демюксера отдаём запасу вперёд.
-    Обычный поток: короткий буфер и без cache-pause (свойство живёт
+    Обычный поток: запас 40 с вперёд и без cache-pause (свойство живёт
     на сессии движка и не должно переезжать в следующие загрузки).
+    15 с не хватало при рывках прокси/Invidious: аудио-подрывы и тормоза.
     """
     engine.set_property("stream-lavf-o", STREAM_RECONNECT_OPTS)
     engine.set_property("network-timeout", 30)
@@ -13527,8 +13528,8 @@ def apply_stream_buffering(engine, live: bool) -> None:
         engine.set_property("cache-pause-wait", 5)
         engine.set_property("video-sync", "audio")
     else:
-        engine.set_property("cache-secs", 15)
-        engine.set_property("demuxer-readahead-secs", 15)
+        engine.set_property("cache-secs", 40)
+        engine.set_property("demuxer-readahead-secs", 40)
         engine.set_property("demuxer-max-back-bytes", "32MiB")
         engine.set_property("cache-pause", False)
         engine.set_property("video-sync", "display-resample")

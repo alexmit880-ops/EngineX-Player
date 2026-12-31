@@ -101,10 +101,10 @@ def test_launch_args_weak_gpu_uses_cheap_scalers():
     args = main.mpv_launch_args("mpv.exe", 1234, "pipe", weak_gpu=True)
     assert "--scale=bilinear" in args
     assert "--scale=spline36" not in args
-    assert "--audio-buffer=0.4" in args
+    assert "--audio-buffer=0.8" in args
 
 
 def test_launch_args_strong_gpu_keeps_quality_scalers():
     args = main.mpv_launch_args("mpv.exe", 1234, "pipe", weak_gpu=False)
     assert "--scale=spline36" in args
-    assert "--audio-buffer=0.4" in args
+    assert "--audio-buffer=0.8" in args

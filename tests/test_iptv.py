@@ -487,8 +487,8 @@ def test_live_stream_buffering_tuned_against_stalls():
 
     plain = _FakeStreamEngine()
     main.apply_stream_buffering(plain, live=False)
-    assert plain.props["cache-secs"] == 15
-    assert plain.props["demuxer-readahead-secs"] == 15
+    assert plain.props["cache-secs"] == 40
+    assert plain.props["demuxer-readahead-secs"] == 40
     assert plain.props["cache-pause"] is False  # не таскать live-паузу в обычные потоки
     assert plain.props["video-sync"] == "display-resample"
 
