@@ -7095,6 +7095,131 @@ def test_songrow_long_title_fits_and_has_tooltip(qapp) -> None:
     assert row.title.toolTip() == song.title
 
 
+def test_invidious_pick_skips_dub_itag_repeats() -> None:
+    """Invidious: дубляжи - повторы тех же itag с большим битрейтом; берём оригиналы (первые)."""
+    data = {
+        "adaptiveFormats": [
+            {
+                "type": "video/mp4",
+                "url": "http://v1",
+                "height": "720",
+                "bitrate": "1000",
+            },
+            {
+                "type": "audio/webm",
+                "url": "http://orig251",
+                "itag": "251",
+                "bitrate": "157186",
+            },
+            {
+                "type": "audio/webm",
+                "url": "http://orig140",
+                "itag": "140",
+                "bitrate": "131318",
+            },
+            {
+                "type": "audio/webm",
+                "url": "http://dub251-es",
+                "itag": "251",
+                "bitrate": "159874",
+            },
+            {
+                "type": "audio/webm",
+                "url": "http://dub140-es",
+                "itag": "140",
+                "bitrate": "200000",
+            },
+            {
+                "type": "audio/webm",
+                "url": "http://dub251-pt",
+                "itag": "251",
+                "bitrate": "180000",
+            },
+        ],
+        "formatStreams": [],
+    }
+    _video, audio = main._pick_invidious_streams(data)
+    assert audio == "http://orig251"
+
+
+def test_audio_track_choices_labels() -> None:
+    """Меню дорожек: человеческие подписи и отметка выбранной."""
+    tracks = [
+        {"id": 1, "type": "video", "lang": "en", "title": "video"},
+        {
+            "id": 2,
+            "type": "audio",
+            "lang": "en",
+            "title": "English (original)",
+            "codec": "aac",
+            "demux-channel-count": 2,
+            "selected": True,
+        },
+        {
+            "id": 3,
+            "type": "audio",
+            "lang": "ru",
+            "title": "Русский (дубляж)",
+            "codec": "aac",
+            "demux-channel-count": 6,
+        },
+        {
+            "id": 4,
+            "type": "audio",
+            "lang": "es",
+            "title": "Spanish (auto-dubbed)",
+            "codec": "opus",
+            "demux-channel-count": 2,
+        },
+    ]
+    items = main.audio_track_choices(tracks)
+    assert [t.get("id") for _label, t, _sel in items] == [2, 3, 4]
+    assert items[0][2] is True and items[1][2] is False
+    assert "English (original)" in items[0][0]
+    assert "Русский (дубляж)" in items[1][0]
+    assert "5.1" in items[1][0]
+
+
+def test_audio_tracks_button_replaces_tv_and_picks_track(qapp) -> None:
+    """На полосе управления кнопка дорожек вместо «ТВ»; выбор ставит aid движку."""
+    from types import SimpleNamespace
+
+    screen = main.LyricsScreen(lambda: 0)
+    try:
+        assert hasattr(screen, "btn_audio_tracks")
+        assert not hasattr(screen, "btn_iptv_channels")
+        sent: list = []
+        memory: list = []
+        track = {
+            "id": 3,
+            "type": "audio",
+            "lang": "ru",
+            "title": "Русский (дубляж)",
+            "selected": False,
+        }
+        fake_engine = SimpleNamespace(
+            set_property=lambda name, value: sent.append((name, value)),
+            _dub_memory_put=lambda tr, key=None: memory.append(tr),
+            _last_tracks=[
+                {
+                    "id": 2,
+                    "type": "audio",
+                    "lang": "en",
+                    "title": "English",
+                    "selected": True,
+                },
+                track,
+            ],
+        )
+        screen._mpv = fake_engine
+        screen._pick_audio_track(track)
+        assert sent == [("aid", 3)]
+        assert memory == [track]
+    finally:
+        screen._mpv = None  # фейковый движок не переживёт closeEvent
+        screen.close()
+
+
 def test_mpv_launch_args_tscale_valid_for_weak_gpu() -> None:
     """Регрессия: --tscale=bilinear не существует в mpv 0.42, mpv падал на старте видео."""
     args = main.mpv_launch_args(

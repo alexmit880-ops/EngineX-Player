@@ -318,8 +318,13 @@ def test_player_arrow_keys_switch_channels_and_show_osd(qapp):
         assert "Живи!" in screen.lbl_channel_osd.text()
         assert not screen.lbl_channel_osd.isHidden()
 
-        # "Каналы" button in video controls opens the channel picker
-        screen.btn_iptv_channels.click()
+        # кнопки «ТВ» на полосе больше нет (её сменила кнопка дорожек):
+        # список каналов по-прежнему открывается клавишей I
+        assert hasattr(screen, "btn_audio_tracks")
+        i_event = QKeyEvent(
+            QEvent.Type.KeyPress, Qt.Key.Key_I, Qt.KeyboardModifier.NoModifier
+        )
+        screen.keyPressEvent(i_event)
         assert opened == [True]
 
         # normal video (not IPTV) keeps seek behaviour

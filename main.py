@@ -6825,6 +6825,36 @@ def dub_badge(tracks) -> str:
     return " · ".join(parts)
 
 
+def audio_track_choices(tracks) -> list[tuple[str, dict, bool]]:
+    """Пункты меню дорожек: (подпись, дорожка, выбрана ли).
+
+    Подпись вида «RU · Русский (дубляж) · AAC · 5.1» — по формату mpv track-list.
+    """
+    items: list[tuple[str, dict, bool]] = []
+    for track in tracks or []:
+        if not isinstance(track, dict) or track.get("type") != "audio":
+            continue
+        lang = str(track.get("lang") or "").strip()
+        title = str(track.get("title") or "").strip()
+        parts: list[str] = []
+        if lang:
+            parts.append(lang.upper())
+        if title and title.casefold() not in " ".join(parts).casefold():
+            parts.append(title)
+        codec = str(track.get("codec") or "").strip()
+        if codec:
+            parts.append(codec.upper())
+        channels = int(track.get("demux-channel-count") or track.get("channels") or 0)
+        ch_label = {6: "5.1", 8: "7.1"}.get(channels, "")
+        if not ch_label and channels > 2:
+            ch_label = f"{channels} кан."
+        if ch_label:
+            parts.append(ch_label)
+        label = " · ".join(parts) or f"Дорожка {track.get('id')}"
+        items.append((label, track, bool(track.get("selected"))))
+    return items
+
+
 def probe_audio_tracks(path: str) -> list[dict]:
     """Аудиодорожки файла через ffprobe (пустой список при ошибке)."""
     ffprobe = _ffprobe_bin()
@@ -10742,7 +10772,9 @@ def _pick_invidious_streams(data, max_height: int = 0):
         for f in (data or {}).get("formatStreams") or []
         if isinstance(f, dict) and f.get("url")
     ]
-    audios = [f for f in adaptive if str(f.get("type") or "").startswith("audio/")]
+    audios = _invidious_original_audios(
+        [f for f in adaptive if str(f.get("type") or "").startswith("audio/")]
+    )
     videos = [f for f in adaptive if str(f.get("type") or "").startswith("video/")]
     audio_url = (
         str(max(audios, key=lambda f: int(f.get("bitrate") or 0))["url"])
@@ -10769,6 +10801,26 @@ def _pick_invidious_streams(data, max_height: int = 0):
     if video_fmt is None:
         return None, audio_url
     return str(video_fmt["url"]), audio_url
+
+
+def _invidious_original_audios(audios: list[dict]) -> list[dict]:
+    """Только первые вхождения каждого itag.
+
+    Invidious не отдаёт язык/название дорожки: автодубляжи приходят повторами
+    тех же itag (139/140/251...) следом за оригинальным набором, иногда с
+    большим битрейтом. Максимум битрейта по всему списку хватает дубляж;
+    первые вхождения - оригинальные дорожки.
+    """
+    seen: set[str] = set()
+    out: list[dict] = []
+    for f in audios or []:
+        itag = str(f.get("itag") or "")
+        if itag:
+            if itag in seen:
+                continue
+            seen.add(itag)
+        out.append(f)
+    return out
 
 
 def resolve_via_invidious(
@@ -10850,7 +10902,9 @@ def _download_via_invidious(
         if isinstance(f, dict) and f.get("url")
     ]
     if kind == "audio":
-        audios = [f for f in adaptive if str(f.get("type") or "").startswith("audio/")]
+        audios = _invidious_original_audios(
+            [f for f in adaptive if str(f.get("type") or "").startswith("audio/")]
+        )
         if not audios:
             return None
         best = max(audios, key=lambda f: int(f.get("bitrate") or 0))
@@ -16686,11 +16740,13 @@ class LyricsScreen(QWidget):
         self.btn_settings.setFixedSize(28, 24)
         self.btn_settings.setToolTip("Настройки видео: качество, скорость, субтитры")
         self.btn_settings.clicked.connect(self._show_video_menu)
-        self.btn_iptv_channels = QPushButton("ТВ")
-        self.btn_iptv_channels.setFixedSize(30, 24)
-        self.btn_iptv_channels.setToolTip("Список IPTV-каналов (I)")
-        self.btn_iptv_channels.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.btn_iptv_channels.clicked.connect(self.iptv_requested.emit)
+        # вместо бывшей кнопки «ТВ» (список IPTV остался на клавише I) - дорожки звука
+        self.btn_audio_tracks = QPushButton("Дорожка")
+        self.btn_audio_tracks.setObjectName("btn_audio_tracks")
+        self.btn_audio_tracks.setFixedSize(58, 24)
+        self.btn_audio_tracks.setToolTip("Аудиодорожка: смена языка озвучки")
+        self.btn_audio_tracks.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_audio_tracks.clicked.connect(self._show_audio_tracks_menu)
         self.btn_comments = QPushButton("")
         self.btn_comments.setCheckable(True)
         self.btn_comments.setFixedSize(28, 24)
@@ -16718,7 +16774,7 @@ class LyricsScreen(QWidget):
             self.btn_full,
             self.btn_autoplay,
             self.btn_settings,
-            self.btn_iptv_channels,
+            self.btn_audio_tracks,
             self.btn_comments,
             self.btn_similar,
             self.btn_dialogue,
@@ -16755,7 +16811,7 @@ class LyricsScreen(QWidget):
         vc.addWidget(self.btn_comments)
         vc.addWidget(self.btn_similar)
         vc.addWidget(self.btn_dialogue)
-        vc.addWidget(self.btn_iptv_channels)
+        vc.addWidget(self.btn_audio_tracks)
         vc.addWidget(self.btn_settings)
         vc.addWidget(self.btn_full)
         outer = QVBoxLayout(self.video_controls)
@@ -17611,6 +17667,41 @@ class LyricsScreen(QWidget):
     def _toggle_sub_style(self, checked: bool) -> None:
         """Стиль субтитров: SRV3 (subrandr) либо наш ASS. Действует со следующего видео."""
         set_sub_style_youtube(bool(checked))
+
+    def _show_audio_tracks_menu(self) -> None:
+        """Меню аудиодорожек текущего медиа (track-list движка, кэш _last_tracks)."""
+        tracks = []
+        if self._mpv is not None:
+            tracks = getattr(self._mpv, "_last_tracks", []) or []
+        items = audio_track_choices(tracks)
+        menu = QMenu(self)
+        if not items:
+            empty = menu.addAction("Аудиодорожки ещё не загружены")
+            empty.setEnabled(False)
+        else:
+            for label, track, selected in items:
+                action = menu.addAction(("✓ " if selected else "") + label)
+                action.triggered.connect(
+                    lambda _checked=False, tr=track: self._pick_audio_track(tr)
+                )
+        menu.exec(
+            self.btn_audio_tracks.mapToGlobal(self.btn_audio_tracks.rect().topLeft())
+        )
+
+    def _pick_audio_track(self, track) -> None:
+        """Ручной выбор дорожки: aid движку + запоминаем выбор для серии."""
+        if self._mpv is None or not isinstance(track, dict):
+            return
+        aid = track.get("id")
+        if aid is None:
+            return
+        self._mpv.set_property("aid", aid)
+        put = getattr(self._mpv, "_dub_memory_put", None)
+        if callable(put):
+            try:
+                put(track)
+            except Exception:
+                pass
 
     def _toggle_smooth_interp(self, checked: bool) -> None:
         """«Плавность»: интерполяция кадров, по умолчанию выкл, только локальные файлы."""
