@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 from PyQt6.QtCore import QEvent, Qt
+from PyQt6.QtTest import QTest
 from PyQt6.QtGui import QKeyEvent
 from PyQt6.QtWidgets import QApplication
 
@@ -108,7 +109,7 @@ def test_name_search_finds_channels_and_shows_more_than_500(
 
         # search is strictly by channel name, not by group
         dialog.ed_search.setText("живи")
-        qapp.processEvents()
+        QTest.qWait(300)  # дебаунс поиска 220 мс
         assert dialog.list.count() >= 2
         texts = [dialog.list.item(i).text() for i in range(dialog.list.count())]
         assert all("живи" in text.casefold() for text in texts)
@@ -118,12 +119,12 @@ def test_name_search_finds_channels_and_shows_more_than_500(
 
         # multi-word query works regardless of punctuation/case
         dialog.ed_search.setText("ЖИВИ СПОРТИВНЫЙ")
-        qapp.processEvents()
+        QTest.qWait(300)
         assert dialog.list.count() == 1
         assert "Живи! (Спортивный)" in dialog.list.item(0).text()
 
         dialog.ed_search.setText("нет такого канала")
-        qapp.processEvents()
+        QTest.qWait(300)
         assert dialog.list.count() == 0
         assert (
             "ничего" in dialog.lbl_info.text().casefold()
@@ -533,3 +534,46 @@ def test_channel_key_unifies_provider_local_ids():
     assert main.iptv_channel_key("X", "ID9") == "id:id9"
     assert main.iptv_channel_key("Живи! (Спортивный)", "ch999") == "id:zhivi"
     assert main.iptv_channel_key("Живи", "") == "id:zhivi"
+
+
+def test_fill_list_rebuilds_with_updates_disabled(qapp, tmp_path, monkeypatch):
+    """Перестройка списка на видимом диалоге не дёргает перерисовку по каждому пункту."""
+    monkeypatch.setattr(main, "_app_data_dir", lambda: tmp_path)
+    main.save_iptv_library(_channels_650())
+    calls: list[bool] = []
+    orig = main.QListWidget.setUpdatesEnabled
+
+    def spy(self, enabled):
+        calls.append(bool(enabled))
+        return orig(self, enabled)
+
+    monkeypatch.setattr(main.QListWidget, "setUpdatesEnabled", spy)
+    dialog = main.IptvDialog(_seedless_settings())
+    try:
+        dialog.show()
+        calls.clear()
+        dialog._fill_list()
+        assert False in calls  # выключили на время пересборки
+        assert calls[-1] is True  # и включили обратно
+        assert dialog.list.count() > 500
+    finally:
+        dialog.close()
+
+
+def test_search_input_is_debounced(qapp, tmp_path, monkeypatch):
+    """Каждая буква поиска не пересобирает весь список: дебаунс-таймер."""
+    monkeypatch.setattr(main, "_app_data_dir", lambda: tmp_path)
+    main.save_iptv_library(_channels_650())
+    dialog = main.IptvDialog(_seedless_settings())
+    try:
+        timer = dialog._search_debounce
+        assert timer.isSingleShot()
+        assert timer.interval() >= 150
+        dialog.ed_search.setText("zzz-no-match")
+        assert timer.isActive()
+        QTest.qWait(50)
+        assert dialog.list.count() > 500  # ещё не перестроился
+        QTest.qWait(400)
+        assert dialog.list.count() == 0  # после паузы перестроился
+    finally:
+        dialog.close()

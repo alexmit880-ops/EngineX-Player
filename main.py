@@ -17,6 +17,7 @@ import subprocess
 import tempfile
 import webbrowser
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Optional
 from io import BytesIO
 from pathlib import Path
@@ -11411,6 +11412,7 @@ IPTV_CANONICAL_CHANNELS = {
 }
 
 
+@lru_cache(maxsize=None)
 def _iptv_norm_name(text: str) -> str:
     """Нормализация названия канала для поиска и сопоставления."""
     value = str(text or "").casefold().replace("ё", "е")
@@ -11625,6 +11627,7 @@ def _store_iptv_tls_hosts_setting(settings, key: str, hosts) -> None:
     settings.setValue(key, json.dumps(sorted({str(h).lower() for h in hosts})))
 
 
+@lru_cache(maxsize=None)
 def iptv_tls_host_of(url: str) -> str:
     from urllib.parse import urlparse
 
@@ -19776,7 +19779,12 @@ class IptvDialog(QDialog):
         self.ed_search.setToolTip(
             "Поиск по имени канала (Ctrl+F). Можно несколько слов."
         )
-        self.ed_search.textChanged.connect(self._fill_list)
+        # поиск не пересобирает список на каждую букву: дебаунс 220 мс
+        self._search_debounce = QTimer(self)
+        self._search_debounce.setSingleShot(True)
+        self._search_debounce.setInterval(220)
+        self._search_debounce.timeout.connect(self._fill_list)
+        self.ed_search.textChanged.connect(lambda _t: self._search_debounce.start())
         lay.addWidget(self.ed_search)
         search_shortcut = QShortcut(QKeySequence("Ctrl+F"), self)
         search_shortcut.activated.connect(self._focus_search)
@@ -20046,6 +20054,8 @@ class IptvDialog(QDialog):
         return text
 
     def _tls_marked_base(self, base_text: str, url: str) -> str:
+        if not self._tls_bad_hosts:
+            return base_text  # частый случай: не парсим URL на каждый пункт списка
         host = iptv_tls_host_of(url)
         if host and host in self._tls_bad_hosts:
             return base_text + "  ⚠ сертификат"
@@ -20123,36 +20133,48 @@ class IptvDialog(QDialog):
             if query and not iptv_name_matches(name, query):
                 continue
             grouped.setdefault(key, []).append(channel)
-        self.list.clear()
-        shown = 0
-        for key, items in grouped.items():
-            if shown >= IPTV_SHOW_LIMIT:
-                break
-            primary = iptv_pick_primary(items)
-            if primary.get("alive") is False and not show_dead:
-                continue
-            base_text = self._item_base_text(primary, items)
-            star = key in self._favorites
-            marked = self._tls_marked_base(base_text, str(primary.get("url") or ""))
-            item = QListWidgetItem(("★ " if star else "") + marked)
-            if marked != base_text:
-                item.setToolTip(
-                    "Сертификат этого хоста не проходит проверку. "
-                    "При открытии спросим, открывать ли без проверки."
+        # пересборка тысяч пунктов с включёнными обновлениями окна = секунды
+        # перерисовок (открытие «зависает»); глушим repaint на время заполнения
+        self.list.setUpdatesEnabled(False)
+        try:
+            self.list.clear()
+            shown = 0
+            for key, items in grouped.items():
+                if shown >= IPTV_SHOW_LIMIT:
+                    break
+                primary = iptv_pick_primary(items)
+                if primary.get("alive") is False and not show_dead:
+                    continue
+                base_text = self._item_base_text(primary, items)
+                star = key in self._favorites
+                marked = self._tls_marked_base(base_text, str(primary.get("url") or ""))
+                item = QListWidgetItem(("★ " if star else "") + marked)
+                if marked != base_text:
+                    item.setToolTip(
+                        "Сертификат этого хоста не проходит проверку. "
+                        "При открытии спросим, открывать ли без проверки."
+                    )
+                if primary.get("alive") is False:
+                    item.setForeground(QColor("#70707d"))
+                item.setData(Qt.ItemDataRole.UserRole, primary.get("url"))
+                item.setData(
+                    Qt.ItemDataRole.UserRole + 1, list(primary.get("headers") or [])
                 )
-            if primary.get("alive") is False:
-                item.setForeground(QColor("#70707d"))
-            item.setData(Qt.ItemDataRole.UserRole, primary.get("url"))
-            item.setData(
-                Qt.ItemDataRole.UserRole + 1, list(primary.get("headers") or [])
-            )
-            item.setData(Qt.ItemDataRole.UserRole + 2, str(primary.get("tvg_id") or ""))
-            item.setData(Qt.ItemDataRole.UserRole + 3, key)
-            item.setData(Qt.ItemDataRole.UserRole + 4, str(primary.get("group") or ""))
-            item.setData(Qt.ItemDataRole.UserRole + 5, str(primary.get("name") or ""))
-            item.setData(Qt.ItemDataRole.UserRole + 6, base_text)
-            self.list.addItem(item)
-            shown += 1
+                item.setData(
+                    Qt.ItemDataRole.UserRole + 2, str(primary.get("tvg_id") or "")
+                )
+                item.setData(Qt.ItemDataRole.UserRole + 3, key)
+                item.setData(
+                    Qt.ItemDataRole.UserRole + 4, str(primary.get("group") or "")
+                )
+                item.setData(
+                    Qt.ItemDataRole.UserRole + 5, str(primary.get("name") or "")
+                )
+                item.setData(Qt.ItemDataRole.UserRole + 6, base_text)
+                self.list.addItem(item)
+                shown += 1
+        finally:
+            self.list.setUpdatesEnabled(True)
         if self.list.count() and self.list.currentRow() < 0:
             self.list.setCurrentRow(0)
         else:
