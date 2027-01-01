@@ -7262,6 +7262,85 @@ def test_home_feed_worker_still_emits_picks_when_charts_fail(monkeypatch) -> Non
     assert {"ytcat:x", "rt:1", "sc:1"} <= ids
 
 
+def test_cache_dirs_follow_app_data_dir(tmp_path, monkeypatch) -> None:
+    """Кэши обязаны жить в _app_data_dir: иначе тесты пишут в реальный профиль."""
+    monkeypatch.setattr(main, "_app_data_dir", lambda: tmp_path)
+    assert main._video_cache_dir().parent == tmp_path
+    assert main._audio_cache_dir().parent == tmp_path
+
+
+def test_home_feed_worker_fills_songs_from_search_when_charts_empty(
+    monkeypatch,
+) -> None:
+    """Чарты мертвы - главная добирается поиском клипов, а не остаётся пустой."""
+
+    class FallbackService:
+        def get_charts_overview(self):
+            return [], []
+
+        def get_home_playlists(self):
+            return []
+
+        def search_youtube_videos(self, query, limit=20):
+            assert query == "популярные музыкальные клипы"
+            return ["song1", "song2"]
+
+    monkeypatch.setattr(main, "youtube_category_picks", lambda: [])
+    monkeypatch.setattr(main, "rutube_categories", lambda: [])
+    monkeypatch.setattr(main, "soundcloud_official_sets", lambda: [])
+    got: list = []
+    worker = main.HomeFeedWorker(FallbackService())
+    worker.finished.connect(got.append)
+    worker.run()
+    songs, _picks = got[0]
+    assert songs == ["song1", "song2"]
+
+
+def test_stream_retry_limit_fails_fast_before_first_frame() -> None:
+    """Поток не открылся вовсе (pos=0): 2 попытки, а не 5; начавшийся поток - прежние 5."""
+    assert main.stream_retry_limit(0) == 2
+    assert main.stream_retry_limit(1) == 5
+    assert main.stream_retry_limit(120000) == 5
+
+
+def test_tv_failure_does_not_fallback_to_audio(monkeypatch) -> None:
+    """ТВ-канал без зеркал: честный отказ, а не звук без картинки."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(main, "log_video", lambda *a, **k: None)
+    w = main.MusicWidget.__new__(main.MusicWidget)
+    statuses: list = []
+    w.lbl_status = SimpleNamespace(setText=lambda t: statuses.append(t))
+    w._lyrics_screen = SimpleNamespace(
+        btn_video=SimpleNamespace(
+            blockSignals=lambda _b: None, setChecked=lambda _c: None
+        ),
+        stop_video=lambda: None,
+    )
+    w._try_iptv_mirror = lambda: False
+    w._quality_fallback_available = lambda: False
+    w._mark_channel_dead = lambda: None
+    audio_starts: list = []
+    w._start_audio = lambda song: audio_starts.append(song)
+
+    tv_song = main.Song(
+        video_id="tv:http://x/1",
+        title="Живи Актив",
+        source="tv",
+        source_url="http://x/1",
+    )
+    w.current_song = tv_song
+    w._on_video_failed()
+    assert audio_starts == []
+    assert any("недоступен" in s.lower() for s in statuses)
+
+    audio_starts.clear()
+    statuses.clear()
+    w.current_song = main.Song(video_id="abc123", title="T", source="youtube")
+    w._on_video_failed()
+    assert len(audio_starts) == 1  # обычное видео: прежний аудио-фолбэк
+
+
 def test_mpv_launch_args_tscale_valid_for_weak_gpu() -> None:
     """Регрессия: --tscale=bilinear не существует в mpv 0.42, mpv падал на старте видео."""
     args = main.mpv_launch_args(

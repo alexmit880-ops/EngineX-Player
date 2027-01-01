@@ -12630,6 +12630,17 @@ class HomeFeedWorker(QThread):
                 # чарты легли - подборки ниже всё равно нужны пользователю
                 log_video(f"picks charts failed: {exc}")
                 songs, playlists = [], []
+            if not songs:
+                # чарты пусты (апстрим сломан): добираем главную поиском клипов
+                music_query = next(
+                    (q for label, q in YOUTUBE_CATEGORY_QUERIES if label == "Музыка"),
+                    "популярные музыкальные клипы",
+                )
+                try:
+                    songs = self.service.search_youtube_videos(music_query, limit=25)
+                except Exception as exc:
+                    log_video(f"picks home fallback search failed: {exc}")
+                    songs = []
             merged = list(playlists or [])
             known = {p["id"] for p in merged}
             try:
@@ -13544,6 +13555,16 @@ def apply_stream_buffering(engine, live: bool) -> None:
         engine.set_property("cache-pause", False)
         engine.set_property("video-sync", "display-resample")
     engine.set_property("interpolation", "no")
+
+
+def stream_retry_limit(position_ms: int) -> int:
+    """Потолок переподключений потока.
+
+    Поток не открылся вовсе (позиция 0): гонять его 5 раз по полному таймауту
+    сети - минуты «переподключения». Хватит двух попыток; начавшийся поток
+    переподключаем прежние пять раз.
+    """
+    return 2 if int(position_ms or 0) <= 0 else 5
 
 
 # --------------------------------------------------------------------------- #
@@ -18225,11 +18246,16 @@ class LyricsScreen(QWidget):
 
     def _on_mpv_failed(self, message: str) -> None:
         log_video(f"mpv failed: {message}")
-        if self._stream_source and self._stream_retries < 5:
+        position = self._mpv.position_ms() if self._mpv is not None else 0
+        limit = stream_retry_limit(position)
+        if self._stream_source and self._stream_retries < limit:
             self._stream_retries += 1
-            position = self._mpv.position_ms() if self._mpv is not None else 0
-            log_video(f"video stream retry {self._stream_retries}/5 at {position} ms")
-            self.set_video_status(f"Переподключаю поток ({self._stream_retries}/5)…")
+            log_video(
+                f"video stream retry {self._stream_retries}/{limit} at {position} ms"
+            )
+            self.set_video_status(
+                f"Переподключаю поток ({self._stream_retries}/{limit})…"
+            )
             self.stream_retry.emit(position)
             return
         self.set_video_status("mpv: видео не открылось")
@@ -19895,11 +19921,7 @@ class IptvDialog(QDialog):
         )
 
     def _cache_path(self) -> Path:
-        folder = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / (
-            "SubQ/YouTubeMusicWidget"
-        )
-        folder.mkdir(parents=True, exist_ok=True)
-        return folder / "iptv_cache.json"
+        return _app_data_dir() / "iptv_cache.json"
 
     def _load_cache(self) -> None:
         source = str(self.settings.value("iptv_source", "") or "")
@@ -27745,7 +27767,9 @@ class MusicWidget(QMainWindow):
         if self._quality_fallback_available():
             return
         self._mark_channel_dead()
-        log_video("video_failed -> fallback to audio")
+        is_tv = self.current_song is not None and str(
+            self.current_song.video_id or ""
+        ).startswith("tv:")
         self._video_active = False
         # сбой воспроизведения одного трека не отключает видео навсегда:
         # следующий трек снова попробует видео (как в _on_video_downloaded)
@@ -27754,6 +27778,12 @@ class MusicWidget(QMainWindow):
             self._lyrics_screen.btn_video.setChecked(False)
             self._lyrics_screen.btn_video.blockSignals(False)
             self._lyrics_screen.stop_video()
+        if is_tv:
+            # ТВ без зеркал: звук без картинки только путает - честный отказ
+            log_video("video_failed tv -> no audio fallback")
+            self.lbl_status.setText("Канал недоступен — нет рабочих источников")
+            return
+        log_video("video_failed -> fallback to audio")
         self.lbl_status.setText("Видео не воспроизвелось — играет звук")
         if self.current_song:
             self._start_audio(self.current_song)
@@ -30488,18 +30518,14 @@ def downloaded_songs(cache_dir=None, events_db=None) -> list[Song]:
 
 def _audio_cache_dir() -> Path:
     """Постоянный кэш оригиналов звука (Opus/m4a, без перекодирования)."""
-    folder = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / (
-        "SubQ/YouTubeMusicWidget/audio_cache"
-    )
+    folder = _app_data_dir() / "audio_cache"
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 
 
 def _video_cache_dir() -> Path:
     """Постоянный кэш скачанных видео (переживает перезапуск)."""
-    folder = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / (
-        "SubQ/YouTubeMusicWidget/video_cache"
-    )
+    folder = _app_data_dir() / "video_cache"
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 
